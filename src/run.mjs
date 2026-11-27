@@ -86,6 +86,7 @@ export async function newRun({ project, brief, agents, interactive = process.std
     version: 2, runId, project: root, base, branch: `devcrew/${runId}`, status: 'running', brief,
     started: new Date().toISOString(), budget: budget ?? null, nodes: {}, units: {}, unitStates: {},
     handoffs: {}, replanCount: {}, learn: { corrections: [], replans: [], findings: [] }, skipped: [],
+    pid: process.pid,
   }
   writeText(path.join(runDir, 'brief.txt'), brief)
   writeJson(path.join(runDir, 'state.json'), state)
@@ -97,7 +98,7 @@ export async function newRun({ project, brief, agents, interactive = process.std
 
 // Continue a failed or interrupted run. Finished nodes come back from their saved outputs;
 // units keep their worktrees, sessions, returns and attempt history.
-export async function resume(runId, { agents, interactive = process.stdin.isTTY, ask } = {}) {
+export async function resume(runId, { agents, interactive = process.stdin.isTTY, ask, force = false } = {}) {
   const state = loadState(runId)
   if (state.status === 'shipped' || state.status === 'dropped') throw new Error(`Run ${runId} is ${state.status}; there is nothing to resume.`)
   if (state.status === 'awaiting-approval') {
@@ -105,7 +106,11 @@ export async function resume(runId, { agents, interactive = process.stdin.isTTY,
     say(`Run ${runId} already finished. Ship it with devcrew ship ${runId}.`)
     return state
   }
+  if (!force && state.status === 'running' && state.pid !== process.pid && isAlive(state.pid)) {
+    throw new Error(`Run ${runId} is still running in process ${state.pid}. Wait for it, or pass --force if that process is something else.`)
+  }
   state.status = 'running'
+  state.pid = process.pid
   state.resumes = (state.resumes ?? 0) + 1
   say(`Resuming ${runId} (resume ${state.resumes}).`)
   return execute({ state, agents, interactive, ask })
@@ -752,11 +757,18 @@ export function traceSummary(runId) {
   return formatTraceSummary(summarizeTrace(readText(path.join(runDirOf(runId), 'trace.jsonl'))))
 }
 
+function isAlive(pid) {
+  if (!pid) return false
+  try { process.kill(pid, 0); return true } catch (err) { return err.code === 'EPERM' }
+}
+
+// A run whose process died without recording an outcome shows as interrupted.
 export function runs(limit = 15) {
   const root = runsRoot()
   return fs.readdirSync(root)
     .map(id => readJson(path.join(root, id, 'state.json')))
     .filter(Boolean)
+    .map(s => (s.status === 'running' && s.pid !== process.pid && !isAlive(s.pid) ? { ...s, status: 'interrupted' } : s))
     .sort((a, b) => String(b.started).localeCompare(String(a.started)))
     .slice(0, limit)
 }

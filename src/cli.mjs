@@ -6,7 +6,7 @@ import { say } from './util.mjs'
 
 const HELP = `devcrew new [brief] [--folder <dir>] [--budget-usd <n>] [--budget-codex-tokens <n>]
                                        Build from one brief, then ask you to ship it.
-devcrew resume <run>                   Continue a failed or interrupted run.
+devcrew resume <run> [--force]         Continue a failed or interrupted run.
 devcrew trace <run>                    Show the path a run took: nodes, attempts, gates, cost.
 devcrew ship <run>                     Squash the run's merged work onto your branch.
 devcrew drop <run>                     Discard the run's branches and worktrees.
@@ -19,6 +19,7 @@ function parse(argv) {
     if (a === '--folder' || a === '-Folder' || a === '-f') out.folder = argv[++i]
     else if (a === '--budget-usd') out.budgetUsd = Number(argv[++i])
     else if (a === '--budget-codex-tokens') out.budgetTokens = Number(argv[++i])
+    else if (a === '--force') out.force = true
     else if (a === '-h' || a === '--help') out.help = true
     else out._.push(a)
   }
@@ -49,7 +50,7 @@ async function main() {
     if (Number.isFinite(args.budgetTokens)) budget.codexTokens = args.budgetTokens
     await newRun({ project, brief, ask, budget: Object.keys(budget).length ? budget : undefined })
   } else if (command === 'resume') {
-    await resume(needRun(), { ask })
+    await resume(needRun(), { ask, force: Boolean(args.force) })
   } else if (command === 'trace') {
     say(traceSummary(needRun()))
   } else if (command === 'ship') {

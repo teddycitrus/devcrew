@@ -11,6 +11,8 @@ param(
 
     [long]$BudgetCodexTokens,
 
+    [switch]$Force,
+
     [ValidateSet('codex', 'claude', 'claude2')]
     [string]$Session,
 
@@ -29,7 +31,7 @@ Build from one brief (automatic):
   dc new -BudgetUsd 3 -BudgetCodexTokens 500000 "..."
                                  Cap spend; no new work starts past the cap.
   dc runs                        List recent runs.
-  dc resume <run>                Continue a failed or interrupted run.
+  dc resume <run> [-Force]       Continue a failed or interrupted run.
   dc trace <run>                 Nodes, attempts, gate decisions and cost.
   dc ship <run>                  Squash a finished run onto your branch.
   dc drop <run>                  Discard a run's branches and worktrees.
@@ -63,6 +65,7 @@ if ($Mode -in 'new', 'resume', 'trace', 'ship', 'drop', 'runs') {
     }
     if ($PSBoundParameters.ContainsKey('BudgetUsd')) { $nodeArgs += @('--budget-usd', [string]$BudgetUsd) }
     if ($PSBoundParameters.ContainsKey('BudgetCodexTokens')) { $nodeArgs += @('--budget-codex-tokens', [string]$BudgetCodexTokens) }
+    if ($Force) { $nodeArgs += '--force' }
     & node @nodeArgs
     exit $LASTEXITCODE
 }

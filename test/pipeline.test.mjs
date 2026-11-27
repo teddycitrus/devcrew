@@ -195,3 +195,17 @@ test('e: the run budget stops new work and reports what was skipped', { timeout:
   const report = fs.readFileSync(path.join(home, 'runs', state.runId, 'report.md'), 'utf8')
   assert.match(report, /## Skipped[\s\S]*cap/)
 })
+
+test('a: a dead run shows as interrupted, and a live one cannot be resumed twice', async () => {
+  const dir = path.join(home, 'runs')
+  const put = (id, pid) => {
+    fs.mkdirSync(path.join(dir, id), { recursive: true })
+    fs.writeFileSync(path.join(dir, id, 'state.json'), JSON.stringify({ runId: id, status: 'running', pid, started: `9999-${id}`, project: 'x' }))
+  }
+  put('zz-dead', 2147483000)
+  put('zz-live', process.ppid)
+  const listed = Object.fromEntries(runs(50).map(r => [r.runId, r.status]))
+  assert.equal(listed['zz-dead'], 'interrupted')
+  assert.equal(listed['zz-live'], 'running')
+  await assert.rejects(resume('zz-live', { agents: fakeAgents([]), interactive: false }), /still running in process/)
+})
