@@ -1,0 +1,318 @@
+import { list, isWindows } from './util.mjs'
+
+// Layer 1 (prompt): every node gets a role, the task, its constraints, a definition of done
+// and the output shape. Layer 2 (context): every node gets only the inputs it consumes.
+
+export const SHELL = isWindows
+  ? 'Check commands run from the repository root in Windows PowerShell 5.1 (powershell.exe -File). Use commands that work there, for example `python -m pytest tests/test_x.py -q`, `node --test`, `npm test`. A check passes only when it exits 0.'
+  : 'Check commands run from the repository root with sh -c. A check passes only when it exits 0.'
+
+const GREEN_RULES = `A check is something a program can evaluate.
+GREEN: the test suite exits 0. GREEN: the CLI prints the exact expected output. GREEN: the file parses.
+NOT A CHECK: the output looks good. NOT A CHECK: the model is confident. NOT A CHECK: no errors were raised.`
+
+const LANES = `Lanes, by what a mistake costs to undo:
+- contained: reversible and contained. A copy change, a test, an isolated function with coverage. Merges automatically when its checks pass.
+- wide: reversible but wide. A shared utility, a schema addition, anything many callers touch. Merges after checks, a clean trajectory and a review.
+- hard: hard to reverse. Migrations, deleting user data, production writes, credentials, moving money. Never runs automatically; a person does it.`
+
+function constraintBlock(constraints) {
+  return constraints.length
+    ? `Constraints learned from accepted work in earlier runs. Apply them:\n${list(constraints)}`
+    : 'No constraints from earlier runs yet.'
+}
+
+export function spec({ brief, constraints, files }) {
+  return `You are the spec writer for an automated build. Another engineer will build from your spec without asking questions, and a program will judge the result.
+
+Read the repository in the working directory for its conventions (language, test runner, layout). Do not implement anything.
+
+Rules:
+- Keep every explicit requirement from the user's request. Do not drop or soften any.
+- Label assumptions. Leave choices open when several implementations satisfy the user.
+- Scope the first runnable version. Put the rest under out of scope in main_prompt.
+- definition_of_done lists conditions a program can evaluate.
+${GREEN_RULES}
+- global_checks are commands that verify the finished project end to end. Each must exit 0 only when the project is correct. ${SHELL}
+- pro_goal goes to a separate account that never sees source code, secrets or private repository contents. Write it for a product reviewer.
+- commit_message is one line, at most 72 characters, lowercase, in the form "added x, fixed y", using only the verbs that apply.
+
+${constraintBlock(constraints)}
+
+Repository files (truncated):
+${files || '(empty repository)'}
+
+The user's request:
+${brief}
+
+Return:
+- title: at most six words.
+- main_prompt: the refined brief. Purpose, user, inputs and outputs, user flows, constraints, failure behavior, out of scope.
+- max_goal: the implementer's goal. Deliverable, constraints, definition of done.
+- pro_goal: the product reviewer's goal. Who the user is, which acceptance questions matter, priorities.
+- definition_of_done, global_checks, assumptions, commit_message as above.`
+}
+
+export function acceptance({ brief, specOut }) {
+  return `You are the product reviewer for a build you cannot see. You get the brief only, never the code.
+
+Original request:
+${brief}
+
+Refined brief:
+${specOut.main_prompt}
+
+Your goal:
+${specOut.pro_goal}
+
+Return:
+- criteria: observable acceptance criteria. Mark each "requirement" when the user asked for it and "suggestion" otherwise. Each one must be checkable by running the product.
+- journey: the main user journey in one or two sentences.
+- tradeoff: the most important scope tradeoff.
+- gaps: ambiguities or missing requirements in the refined brief. Empty if none.`
+}
+
+export function split({ specOut, criteria, constraints, files, previousErrors, previousPlan }) {
+  const retry = previousErrors?.length
+    ? `\n\nYour previous plan was rejected by the validator. Fix exactly these problems and keep the rest:\n${list(previousErrors)}\n\nPrevious plan:\n${JSON.stringify(previousPlan, null, 2)}`
+    : ''
+  return `You are the splitter. You decide which units of work exist, what each owns, what runs in parallel and what waits. You do not write code.
+
+How to cut:
+- A unit is one bounded job with one input and one output. Cut by blast radius, not by folder, so each unit sees something the others cannot.
+- An edge means the next unit reads the previous unit's output. For every edge, name in "consumes" exactly what crosses (a function signature, a module path, a schema, a file format). If you cannot name it, there is no edge, and both units run in parallel. "And then" is not an edge.
+- owns lists the files or globs a unit may change. Units that can run in parallel must not own overlapping files.
+- Each unit has its own checks, written before any work starts. They must fail now and pass once the unit is done. Prefer test commands that target the unit's own test file.
+${GREEN_RULES}
+- test_files lists every test file a separate step will write before workers start, so each check command has something to run. Units must not own test files.
+- handoff says what a unit exports for its dependents.
+- Merging, sorting, deduplicating and diffing are done by the harness in code. Do not create units for them.
+- Use one unit for small projects. Use at most six.
+${LANES}
+${SHELL}
+
+${constraintBlock(constraints)}
+
+Refined brief:
+${specOut.main_prompt}
+
+Implementer goal:
+${specOut.max_goal}
+
+Definition of done:
+${list(specOut.definition_of_done)}
+
+Acceptance criteria:
+${list(criteria)}
+
+Repository files (truncated):
+${files || '(empty repository)'}${retry}
+
+Return units, test_files and a short rationale for the cut.`
+}
+
+export function replan({ unit, envelopes, specOut, constraints, existingIds }) {
+  return `You are the splitter. A unit failed its checks three times in a row. When a unit fails three corrections, the problem is in the plan that produced it, not in the worker. Replace this one unit with a better cut.
+
+Failed unit:
+${JSON.stringify(unit, null, 2)}
+
+Returns it received, in order:
+${envelopes.join('\n\n')}
+
+Refined brief:
+${specOut.main_prompt}
+
+${constraintBlock(constraints)}
+
+Rules:
+- Return 1 to 3 replacement units. Use new ids that are not in: ${existingIds.join(', ')}.
+- Replacements may depend on each other and on units in that list. Name what crosses on every edge.
+- Keep ownership within the failed unit's files unless the evidence shows the cut itself was wrong.
+- No new tests will be written. Reuse existing check commands, and return test_files empty.
+- If a check is wrong, a replacement may own a fix to the code under test, never the test file.
+${LANES}
+${SHELL}
+
+Return units, test_files (empty unless new tests are needed) and a rationale.`
+}
+
+export function tests({ specOut, criteria, plan }) {
+  return `You write the checks before anyone builds. Write the condition first, so something can fail the work while nobody is watching.
+
+Create the test files listed below so that every unit's check commands run and currently fail because the feature is missing. A failure caused by a syntax error or a missing test file does not count. Test observable behavior from the acceptance criteria and the definition of done. Do not implement features. Change only test files and the minimum test configuration needed to run them.
+
+Run every check command after writing the tests and report each outcome.
+
+Test files to create:
+${list(plan.test_files)}
+
+Units and their checks:
+${plan.units.map(u => `- ${u.id}: ${u.goal}\n  checks: ${u.checks.map(c => c.command).join(' ; ')}`).join('\n')}
+
+Definition of done:
+${list(specOut.definition_of_done)}
+
+Acceptance criteria:
+${list(criteria)}
+
+${SHELL}
+
+Return the files you wrote, each check command's outcome, and notes.`
+}
+
+export function scenarios({ brief, specOut, criteria }) {
+  return `You are an independent QA designer. You cannot see the code. Design black-box scenarios a tester will run against the finished product.
+
+Original request:
+${brief}
+
+Refined brief:
+${specOut.main_prompt}
+
+Acceptance criteria:
+${list(criteria)}
+
+Return 4 to 10 scenarios across happy, edge and failure paths. Give exact inputs and exact expected results. These are proposals; do not claim anything was run.`
+}
+
+export function worker({ unit, specOut, constraints, deps, protectedFiles }) {
+  return `You implement one unit of a larger build. Other units are being built in parallel in separate checkouts. You see only yours.
+
+Unit: ${unit.id}
+Goal: ${unit.goal}
+Lens: ${unit.lens}
+
+Files you may change:
+${list(unit.owns)}
+
+Files you must not change (they judge your work):
+${list(protectedFiles)}
+
+Your work is accepted only when these commands exit 0. The harness runs them after you finish. Run them yourself before you answer.
+${list(unit.checks.map(c => c.command))}
+
+What your dependencies already built for you:
+${deps.length ? deps.map(d => `- ${d.unit} provides ${d.consumes}: ${d.handoff}`).join('\n') : '(nothing; this unit starts from the base)'}
+
+What your dependents will rely on from you:
+${unit.handoff || '(nothing specific)'}
+
+Project context:
+${specOut.main_prompt}
+
+Implementer goal:
+${specOut.max_goal}
+
+${constraintBlock(constraints)}
+
+Rules:
+- Change only the files you may change. Read anything you need.
+- Do not commit; the harness commits your work.
+- Do not install packages or call the network unless the project context requires it.
+- If a check is itself wrong, do not edit it. Explain in check_dispute with evidence. Leave check_dispute empty otherwise.
+
+Return summary (what you changed), handoff (exact names, signatures and paths dependents can rely on) and check_dispute.`
+}
+
+export function retry(env) {
+  return `Your unit came back from the gate.
+
+${env}
+
+Fix this unit only. Stay inside the scope line. Rerun the failing check before you answer. Return summary, handoff and check_dispute as before.`
+}
+
+export function unitReview({ unit, diff, checks }) {
+  return `You are the last piece of evidence a gate reads, after deterministic checks, trajectory and rollback history. The checks below already pass and the diff stays inside the unit's files.
+
+Look only for concrete defects the checks could miss: callers this breaks, a contract dependents rely on that changed, data loss, a security hole. Return pass unless you can name a defect with evidence. Optional polish is not a defect.
+
+Unit ${unit.id}: ${unit.goal}
+It promised dependents: ${unit.handoff || '(nothing specific)'}
+
+Checks that passed:
+${list(checks.map(c => c.command))}
+
+Diff:
+${diff}
+
+Return verdict, reason, evidence (file and line, expected versus actual) and scope (the smallest change that fixes it). Use empty strings when you pass.`
+}
+
+export function review({ brief, specOut, criteria, scenarioList, units, checkResults, round }) {
+  return `You are the integration reviewer and tester. All units are merged into the working directory, a scratch checkout you may modify freely; nothing you change here is kept.
+
+Inspect the files, then run real build, test and smoke commands yourself. Exercise the main user path, the edge cases and one failure path. Use the QA scenarios below. Record the actual commands and outcomes. Verify every claim yourself.
+
+The original request governs acceptance. Request changes only for a user requirement, a material correctness issue or an established project constraint. Put optional polish in optional_polish. Accept equivalent platform-native behavior unless the user required an exact representation.
+
+Verdicts:
+- pass: requirements are met and meaningful checks actually ran successfully.
+- fix: actionable defects. Each finding names the unit whose files contain the defect (use its id), or "new" when no unit owns the files, plus reason, evidence (command, expected, actual, file and line) and scope (the smallest fix, and what not to touch). Return the unit, not the batch: one finding per defect.
+- blocked: a missing external prerequisite prevents verification.
+
+user_facing_summary: verified behavior, how to run it, limitations. It goes to a separate account, so include no source code, logs or credentials.
+
+Review round ${round}.
+
+Original request:
+${brief}
+
+Refined brief:
+${specOut.main_prompt}
+
+Acceptance criteria:
+${list(criteria)}
+
+QA scenarios:
+${scenarioList.length ? scenarioList.map(s => `- [${s.kind}] ${s.name}: ${s.steps} => ${s.expected}`).join('\n') : '(none)'}
+
+Units and the files they own:
+${units.map(u => `- ${u.id} (${u.lane}): ${u.goal}; owns ${u.owns.join(', ')}`).join('\n')}
+
+Deterministic checks the harness just ran:
+${checkResults.map(c => `- ${c.ok ? 'GREEN' : 'RED'} ${c.command}${c.ok ? '' : ` (exit ${c.code}): ${c.output.trim().split('\n').slice(-4).join(' | ')}`}`).join('\n')}
+
+${SHELL}`
+}
+
+export function walkthrough({ brief, specOut, criteria, summary }) {
+  return `You write the final quickstart for the intended user. You cannot see the project files, so do not look for them. The verified report below is the source of truth.
+
+Original request:
+${brief}
+
+Your goal:
+${specOut.pro_goal}
+
+Acceptance criteria:
+${list(criteria)}
+
+Verified outcomes and limitations:
+${summary}
+
+Return:
+- walkthrough: a concise quickstart or demo script with exact run steps when the report gives them, and material limitations. Describe only verified behavior. Mark polish ideas as optional.
+- uncovered: each acceptance criterion the verified outcomes do not cover. Empty when all are covered.`
+}
+
+export function learn({ corrections, replans, findings, constraints }) {
+  return `You derive constraints for future runs. A constraint is a rule the splitter applies to every later run in this project, derived from a confirmed cause in this run. It is not a description of what happened.
+
+Example:
+ACCEPTED  utils slice ported, green on second attempt after a keyword-argument mismatch
+DERIVED   adapters preserve keyword arguments exactly
+
+Only derive a rule when the evidence shows the cause was confirmed by a fix that then passed. Return 0 to 5 rules. Skip anything already covered here:
+${list(constraints)}
+
+Units that were returned and then accepted:
+${corrections.length ? corrections.join('\n\n') : '(none)'}
+
+Units that were replanned:
+${replans.length ? replans.join('\n\n') : '(none)'}
+
+Integration findings that were fixed:
+${findings.length ? findings.join('\n\n') : '(none)'}`
+}

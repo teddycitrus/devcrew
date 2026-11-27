@@ -1,0 +1,13 @@
+{
+  "name": "devcrew",
+  "version": "2.0.0",
+  "description": "Codex, Claude Max and Claude Pro working one brief as a verified graph of units",
+  "author": "teddycitrus",
+  "license": "MIT",
+  "type": "module",
+  "bin": { "devcrew": "src/cli.mjs" },
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "test": "node --test"
+  }
+}

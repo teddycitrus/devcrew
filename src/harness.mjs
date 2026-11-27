@@ -1,0 +1,166 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import { spawn, execFileSync } from 'node:child_process'
+import { ensureDir, isWindows, readText, tail, writeText } from './util.mjs'
+
+const resolved = new Map()
+
+// npm installs `.cmd` shims on Windows. Spawning the real target avoids cmd.exe argument mangling.
+export function resolveCli(name) {
+  if (resolved.has(name)) return resolved.get(name)
+  let cmd = [name]
+  if (isWindows) {
+    try {
+      const shim = execFileSync('where', [`${name}.cmd`], { encoding: 'utf8', windowsHide: true }).split(/\r?\n/)[0].trim()
+      const found = [...readText(shim).matchAll(/"%dp0%\\([^"]+)"/g)].pop()
+      if (found) {
+        const target = path.join(path.dirname(shim), found[1])
+        cmd = target.endsWith('.js') ? [process.execPath, target] : [target]
+      }
+    } catch {
+      cmd = [name]
+    }
+  }
+  resolved.set(name, cmd)
+  return cmd
+}
+
+function killTree(pid) {
+  try {
+    if (isWindows) spawn('taskkill', ['/pid', String(pid), '/T', '/F'], { windowsHide: true })
+    else process.kill(-pid, 'SIGKILL')
+  } catch { /* already gone */ }
+}
+
+export function runProcess([file, ...pre], args, { cwd, input, env, timeoutMs } = {}) {
+  return new Promise(resolve => {
+    let stdout = ''
+    let stderr = ''
+    let timedOut = false
+    let child
+    try {
+      child = spawn(file, [...pre, ...args], { cwd, env: { ...process.env, ...env }, windowsHide: true, detached: !isWindows })
+    } catch (err) {
+      resolve({ code: -1, stdout, stderr: String(err), timedOut })
+      return
+    }
+    const timer = timeoutMs ? setTimeout(() => { timedOut = true; killTree(child.pid) }, timeoutMs) : null
+    child.stdout.setEncoding('utf8').on('data', d => { stdout += d })
+    child.stderr.setEncoding('utf8').on('data', d => { stderr += d })
+    child.on('error', err => { stderr += String(err) })
+    child.on('close', code => {
+      if (timer) clearTimeout(timer)
+      resolve({ code: code ?? -1, stdout, stderr, timedOut })
+    })
+    child.stdin.on('error', () => {})
+    child.stdin.end(input ?? '')
+  })
+}
+
+export class AgentError extends Error {
+  constructor(message, stage) {
+    super(`${message} See ${stage}`)
+    this.stage = stage
+  }
+}
+
+// One trace per run: every node start, finish, attempt, verdict and cost lands here.
+export class Trace {
+  constructor(dir) {
+    this.file = path.join(ensureDir(dir), 'trace.jsonl')
+    this.costUsd = 0
+    this.codexTokens = 0
+  }
+
+  log(event) {
+    fs.appendFileSync(this.file, `${JSON.stringify({ t: new Date().toISOString(), ...event })}\n`)
+  }
+}
+
+function parseCodexEvents(text) {
+  const commands = []
+  let tokens = 0
+  for (const line of text.split(/\r?\n/)) {
+    if (!line.trim()) continue
+    let ev
+    try { ev = JSON.parse(line.replace(/^﻿/, '')) } catch { continue }
+    if (ev.type === 'item.completed' && ev.item?.type === 'command_execution') {
+      commands.push({ command: ev.item.command, exitCode: ev.item.exit_code })
+    }
+    if (ev.type === 'turn.completed' && ev.usage) {
+      tokens += (ev.usage.input_tokens ?? 0) + (ev.usage.output_tokens ?? 0)
+    }
+  }
+  return { commands, tokens }
+}
+
+export function makeAgents({ cfg, trace }) {
+  const minutes = m => m * 60 * 1000
+
+  async function codex({ node, stageDir, cwd, prompt, schema, sandbox = 'read-only', effort = 'medium' }) {
+    const schemaFile = path.join(stageDir, 'schema.json')
+    const answerFile = path.join(stageDir, 'answer.json')
+    writeText(path.join(stageDir, 'request.txt'), prompt)
+    writeText(schemaFile, JSON.stringify(schema))
+    const args = ['exec', '--cd', cwd, '--skip-git-repo-check', '--sandbox', sandbox, '--json',
+      '--output-schema', schemaFile, '-o', answerFile, '-c', `model_reasoning_effort="${effort}"`]
+    if (cfg.codex.model) args.push('-m', cfg.codex.model)
+    args.push('-')
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      const started = Date.now()
+      try { fs.rmSync(answerFile, { force: true }) } catch { /* fine */ }
+      const r = await runProcess(resolveCli('codex'), args, { cwd, input: prompt, timeoutMs: minutes(cfg.timeoutMinutes.codex) })
+      writeText(path.join(stageDir, 'events.jsonl'), r.stdout)
+      writeText(path.join(stageDir, 'stderr.log'), r.stderr)
+      const { commands, tokens } = parseCodexEvents(r.stdout)
+      trace.codexTokens += tokens
+      const ok = r.code === 0 && fs.existsSync(answerFile)
+      trace.log({ node, agent: 'codex', attempt, ok, ms: Date.now() - started, tokens, effort, timedOut: r.timedOut })
+      if (ok) {
+        try {
+          return { answer: JSON.parse(readText(answerFile)), commands }
+        } catch { /* malformed answer: retry */ }
+      }
+      if (attempt === 2) throw new AgentError(`Codex failed at ${node} (exit ${r.code}${r.timedOut ? ', timed out' : ''}).`, stageDir)
+    }
+  }
+
+  async function claude({ node, stageDir, account, cwd, prompt, schema, tools, allowedTools, permissionMode, addDirs = [], resume, effort }) {
+    writeText(path.join(stageDir, 'request.txt'), prompt)
+    const args = ['-p', '--output-format', 'json', '--strict-mcp-config']
+    if (effort) args.push('--effort', effort)
+    if (schema) args.push('--json-schema', JSON.stringify(schema))
+    if (tools !== undefined) args.push('--tools', tools)
+    if (allowedTools?.length) args.push('--allowedTools', ...allowedTools)
+    if (permissionMode) args.push('--permission-mode', permissionMode)
+    for (const dir of addDirs) args.push('--add-dir', dir)
+    if (resume) args.push('--resume', resume)
+    const model = account === 'pro' ? cfg.pro.model : cfg.max.model
+    if (model) args.push('--model', model)
+    const env = account === 'pro' ? { CLAUDE_CONFIG_DIR: cfg.pro.configDir } : {}
+    const timeoutMs = minutes(account === 'pro' ? cfg.timeoutMinutes.pro : cfg.timeoutMinutes.max)
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      const started = Date.now()
+      const r = await runProcess(resolveCli('claude'), args, { cwd, input: prompt, env, timeoutMs })
+      writeText(path.join(stageDir, 'result.json'), r.stdout)
+      writeText(path.join(stageDir, 'stderr.log'), r.stderr)
+      let result = null
+      for (const line of r.stdout.trim().split(/\r?\n/).reverse()) {
+        try { result = JSON.parse(line); break } catch { /* keep looking */ }
+      }
+      const answer = result && !result.is_error ? (schema ? result.structured_output : result.result) : null
+      const cost = result?.total_cost_usd ?? 0
+      trace.costUsd += cost
+      trace.log({ node, agent: account, attempt, ok: answer != null, ms: Date.now() - started, costUsd: cost, turns: result?.num_turns, timedOut: r.timedOut })
+      if (answer != null) {
+        writeText(path.join(stageDir, 'handoff.txt'), typeof answer === 'string' ? answer : JSON.stringify(answer, null, 2))
+        return { answer, sessionId: result.session_id }
+      }
+      if (attempt === 2) {
+        throw new AgentError(`${account === 'pro' ? 'Pro' : 'Max'} failed at ${node} (exit ${r.code}${r.timedOut ? ', timed out' : ''}): ${tail(r.stderr || result?.result || '', 300)}.`, stageDir)
+      }
+    }
+  }
+
+  return { codex, claude }
+}
