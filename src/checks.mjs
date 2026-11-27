@@ -120,7 +120,7 @@ function normalizeSlash(p) {
 
 // Never allow these, even when a check command names them: they delete, fetch, commit or open
 // another shell, which would let a worker do anything.
-const RISKY = /^(rm|del|erase|rmdir|rd|remove-item|ri|format|git|curl|wget|invoke-webrequest|iwr|invoke-restmethod|irm|sudo|powershell|pwsh|cmd|sh|bash|start-process|set-executionpolicy)$/i
+const RISKY = /^(rm|del|erase|rmdir|rd|remove-item|ri|format|git|curl|wget|pip|pip3|winget|choco|scoop|install-module|install-package|invoke-webrequest|iwr|invoke-restmethod|irm|sudo|powershell|pwsh|cmd|sh|bash|start-process|set-executionpolicy)$/i
 
 // Harness permissions: the allow rules a headless worker needs to run its own checks, and no more.
 // Each segment of a chained command needs its own rule; a leading call operator needs its own form.
@@ -138,6 +138,24 @@ export function allowRules(checks) {
       rules.add(`PowerShell(${first}:*)`)
       if (callOp) rules.add(`PowerShell(& ${first}:*)`)
     }
+  }
+  return [...rules]
+}
+
+// Allowing "python:*" would also allow "python -m pip install". A worker must never change the
+// user's environment, so every allowed tool's install subcommands are denied (deny beats allow).
+const INSTALLS = {
+  python: ['-m pip', '-m ensurepip', '-m venv'], python3: ['-m pip', '-m ensurepip', '-m venv'], py: ['-m pip', '-m ensurepip', '-m venv'],
+  node: [], npm: ['install', 'i', 'ci', 'add', 'uninstall', 'update', 'link'], npx: [''], pnpm: ['add', 'install', 'i', 'remove'], yarn: ['add', 'install', 'remove'],
+  uv: ['pip', 'add', 'sync', 'tool'], poetry: ['add', 'install', 'remove'], cargo: ['install'], go: ['install', 'get'], gem: ['install'], dotnet: ['add', 'tool'],
+}
+
+export function denyRules(allowed) {
+  const rules = new Set()
+  for (const rule of allowed) {
+    const m = rule.match(/^(Bash|PowerShell)\((?:& )?([^:]+):\*\)$/)
+    if (!m) continue
+    for (const sub of INSTALLS[m[2].toLowerCase().replace(/\.exe$/, '')] ?? []) rules.add(`${m[1]}(${`${m[2]} ${sub}`.trim()}:*)`)
   }
   return [...rules]
 }

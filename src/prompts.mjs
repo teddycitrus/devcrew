@@ -208,7 +208,7 @@ ${specOut.max_goal}
 Rules:
 - Change only the files you may change. Read anything you need.
 - Do not commit; the harness commits your work.
-- Do not install packages or call the network unless the project context requires it.
+- Never install packages, create virtual environments or call the network; the harness denies it. If a check needs a package that is not installed, stop and name it in check_dispute.
 - If a check is itself wrong, do not edit it. Explain in check_dispute with evidence. Leave check_dispute empty otherwise.
 
 Return summary (what you changed), handoff (exact names, signatures and paths dependents can rely on) and check_dispute.`

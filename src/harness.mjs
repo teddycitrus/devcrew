@@ -153,13 +153,14 @@ export function makeAgents({ cfg, trace }) {
     }
   }
 
-  async function claude({ node, stageDir, account, cwd, prompt, schema, tools, allowedTools, permissionMode, addDirs = [], resume, effort }) {
+  async function claude({ node, stageDir, account, cwd, prompt, schema, tools, allowedTools, disallowedTools, permissionMode, addDirs = [], resume, effort }) {
     writeText(path.join(stageDir, 'request.txt'), prompt)
     const args = ['-p', '--output-format', 'json', '--strict-mcp-config']
     if (effort) args.push('--effort', effort)
     if (schema) args.push('--json-schema', JSON.stringify(schema))
     if (tools !== undefined) args.push('--tools', tools)
     if (allowedTools?.length) args.push('--allowedTools', ...allowedTools)
+    if (disallowedTools?.length) args.push('--disallowedTools', ...disallowedTools)
     if (permissionMode) args.push('--permission-mode', permissionMode)
     for (const dir of addDirs) args.push('--add-dir', dir)
     if (resume) args.push('--resume', resume)

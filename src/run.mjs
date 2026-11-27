@@ -5,7 +5,7 @@ import * as S from './schemas.mjs'
 import { loadConfig } from './config.mjs'
 import { validatePlan, schedule } from './graph.mjs'
 import { gate, envelope } from './gate.mjs'
-import { runChecks, scopeCheck, allowRules, commitMessage, classifyRed, TEST_FILE } from './checks.mjs'
+import { runChecks, scopeCheck, allowRules, denyRules, commitMessage, classifyRed, TEST_FILE } from './checks.mjs'
 import { git, gitTry, isRepoRoot, isClean, commitAll, changedFiles, excludeArtifacts } from './git.mjs'
 import { readConstraints, addConstraints, appendHistory, unitRollbacks, rollbackRateFor } from './memory.mjs'
 import { Trace, makeAgents, runProcess, resolveCli } from './harness.mjs'
@@ -317,6 +317,17 @@ async function execute({ state, agents: injected, interactive, ask }) {
       save()
       if (!problems.length) break
       problems.forEach(p => say(`  ${p.command} fails for the wrong reason: ${p.why}.`))
+      // A missing package is the environment, not the test. Someone who is there can install it
+      // (asked once); otherwise the test writer replaces it, and the report says so.
+      const missing = [...new Set(problems.map(p => p.why.match(/not installed \((.+)\)$/)?.[1] ?? (/framework itself/.test(p.why) ? 'the test framework' : null)).filter(Boolean))]
+      if (missing.length && state.depsAnswer === undefined) {
+        state.depsAnswer = interactive && ask
+          ? (await ask(`The checks need packages that are not installed: ${missing.join(', ')}. Install them and press Enter to recheck, or type replace to have the test writer avoid them: `)).trim().toLowerCase()
+          : 'replace'
+        if (state.depsAnswer === 'replace') (state.assumptions ??= []).push(`Not installed, so the checks avoid them: ${missing.join(', ')}.`)
+        save()
+        if (state.depsAnswer !== 'replace') { fix--; continue }
+      }
       if (fix >= 2) { say('  The test writer could not fix these. Affected units will likely be held.'); break }
       if (budgetNow().over) { skip('test repair'); break }
       say('Returning the broken checks to the test writer.')
@@ -391,7 +402,7 @@ async function execute({ state, agents: injected, interactive, ask }) {
               node: `unit:${u.id}`, stageDir: dir, account: 'max', cwd: st.wt,
               prompt: compact ? P.compactBrief({ unit: u, protectedFiles, env: st.envelopes.at(-1) }) : prompt,
               schema: S.WORKER, resume: compact ? undefined : st.session, permissionMode: 'acceptEdits',
-              allowedTools: allowRules(u.checks), effort: cfg.max.effort,
+              allowedTools: allowRules(u.checks), disallowedTools: denyRules(allowRules(u.checks)), effort: cfg.max.effort,
             }), { cache: false })
           } catch (err) {
             if (err.limited) return pause(err)

@@ -28,7 +28,7 @@ const CLI_STRICT = "const { double } = require('./double.js')\nconst n = Number(
 
 // opts: brokenTest, doubleWrongTimes, strayEdit, reviewFindsOnce, crashReview, cost, gaps, limitCli,
 // limitUnitReview, cliBreaksOnCorrection, doubleAlwaysWrong, reviewFindsTestGap, reviewFindsNew, limitFix,
-// ownsTestConfig
+// ownsTestConfig, missingDep
 function fakeAgents(calls, opts = {}) {
   const count = {}
   const n = key => (count[key] = (count[key] ?? 0) + 1)
@@ -61,7 +61,7 @@ function fakeAgents(calls, opts = {}) {
       if (node === 'tests') {
         write(cwd, 'test/double.test.js', DOUBLE_TEST)
         if (opts.ownsTestConfig) write(cwd, 'requirements-test.txt', 'none\n')
-        write(cwd, 'test/cli.test.js', opts.brokenTest ? "const assert = require('assert'\nassert.ok(\n" : CLI_TEST)
+        write(cwd, 'test/cli.test.js', opts.brokenTest ? "const assert = require('assert'\nassert.ok(\n" : opts.missingDep ? `require('leftpad')\n${CLI_TEST}` : CLI_TEST)
         return codexOut({ files: ['test/double.test.js', 'test/cli.test.js'], results: [], notes: '' })
       }
       if (node === 'tests-revise') {
@@ -358,4 +358,20 @@ test('a file the test writer wrote leaves the owning unit, so its brief never co
   assert.ok(state.protectedFiles.includes('requirements-test.txt'))
   const brief = Object.entries(agents.prompts).find(([k]) => k.startsWith('unit:cli#'))[1]
   assert.doesNotMatch(brief.split(/must not change/i)[0], /requirements-test\.txt/, 'not listed as a file it may change')
+})
+
+test('a missing package is asked about once, rechecked, then replaced and recorded as an assumption', { timeout: 300000 }, async () => {
+  const project = freshProject()
+  const calls = []
+  const asked = []
+  const ask = async q => { asked.push(q); return '' }
+  const state = await newRun({ project, brief: 'Build a doubling CLI', agents: fakeAgents(calls, { missingDep: true }), interactive: true, ask })
+  assert.equal(asked.filter(q => /packages that are not installed: leftpad/.test(q)).length, 1, 'asked once')
+  const trace = fs.readFileSync(path.join(home, 'runs', state.runId, 'trace.jsonl'), 'utf8')
+  assert.ok(trace.split('\n').filter(l => l.includes('"node":"precheck-1"')).length >= 2, 'Enter rechecks without spending a test repair')
+  assert.ok(calls.includes('codex:tests-fix'), 'still missing after the recheck, so the test writer replaced it')
+  assert.equal(state.units.cli.status, 'merged')
+
+  const quiet = await newRun({ project: freshProject(), brief: 'Build a doubling CLI', agents: fakeAgents([], { missingDep: true }), interactive: false })
+  assert.ok(quiet.assumptions.some(a => /avoid them: leftpad/.test(a)))
 })

@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { classifyRed, allowRules, TEST_FILE } from '../src/checks.mjs'
+import { classifyRed, allowRules, denyRules, TEST_FILE } from '../src/checks.mjs'
 import { failureSignature, diffLines, summarize, trajectoryProblems, stuck } from '../src/trajectory.mjs'
 import { budgetStatus, usageFromTrace } from '../src/budget.mjs'
 import { assessCut, validatePlan, schedule } from '../src/graph.mjs'
@@ -156,6 +156,16 @@ test('j: allow rules let a worker run its own checks and nothing risky', () => {
   assert.deepEqual(allowRules([{ command: 'rm -rf x && git commit -am y' }]), [])
   assert.ok(!allowRules([{ command: '& foo' }]).includes('PowerShell(&:*)'))
   assert.match(P.worker({ unit: unit('a'), specOut: { main_prompt: '', max_goal: '' }, deps: [], protectedFiles: [] }), /on its own/)
+})
+
+test('j: a worker allowed to run python or npm still cannot install packages', () => {
+  const py = denyRules(allowRules([{ command: 'python -m pytest -q' }]))
+  for (const r of ['Bash(python -m pip:*)', 'PowerShell(python -m pip:*)', 'Bash(python -m venv:*)']) assert.ok(py.includes(r), r)
+  const npm = denyRules(allowRules([{ command: 'npm test' }]))
+  for (const r of ['Bash(npm install:*)', 'Bash(npm i:*)', 'PowerShell(npm ci:*)']) assert.ok(npm.includes(r), r)
+  assert.deepEqual(denyRules(allowRules([{ command: 'node --test' }])), [])
+  assert.deepEqual(allowRules([{ command: 'pip install hypothesis' }, { command: 'winget install x' }]), [], 'installers are never allowed')
+  assert.match(P.worker({ unit: unit('a'), specOut: { main_prompt: '', max_goal: '' }, deps: [], protectedFiles: [] }), /Never install packages/)
 })
 
 test('measure the path: trace summary counts nodes, attempts, gates and cost', () => {
