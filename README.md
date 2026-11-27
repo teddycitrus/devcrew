@@ -109,7 +109,8 @@ Rules the harness always applies:
 8. Rollback history is per unit: a shipped unit counts as rolled back when its run was reverted or every file it changed is back to its pre-ship content. Similar past units (same lane, overlapping or same-folder ownership) are preferred over the lane as a whole.
 9. Once the budget is reached no new unit, replan, correction, review or learning step starts; running units finish, and the report lists what was skipped.
 10. Every node's output is saved. `dc resume <run>` reuses finished nodes, keeps merged and held units, and reopens unfinished units in their worktrees with their sessions and envelopes. A run whose process died shows as `interrupted` in `dc runs`; a run whose process is still alive cannot be resumed a second time (`-Force` overrides). Resuming with a larger budget (`dc resume <run> -BudgetUsd 10`) reopens the units and steps the old budget skipped.
-11. The only human step is `ship`. Shipping takes merged work only; held, failed, blocked and skipped units are listed in the report.
+11. A provider usage limit is never retried and never counts as a verdict: the unit is paused, nothing new starts, and the run stops with a message to resume once the limit resets. Resume reopens paused and skipped units and units held only because a review step crashed.
+12. The only human step is `ship`. Shipping takes merged work only; held, failed, blocked and skipped units are listed in the report.
 
 Limits and defaults (override in `<project>/.devcrew/config.json`):
 

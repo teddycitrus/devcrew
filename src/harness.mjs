@@ -59,11 +59,16 @@ export function runProcess([file, ...pre], args, { cwd, input, env, timeoutMs } 
   })
 }
 
+// Provider quota messages. A call that hits one cannot succeed on retry; the run pauses instead.
+export const USAGE_LIMIT = /usage limit|rate[ _-]?limit|limit reached|hit your (usage )?limit|out of (extra )?usage/i
+
 export class AgentError extends Error {
-  constructor(message, stage, tokens = 0) {
+  constructor(message, stage, { tokens = 0, costUsd = 0, limited = false } = {}) {
     super(`${message} See ${stage}`)
     this.stage = stage
     this.tokens = tokens
+    this.costUsd = costUsd
+    this.limited = limited
   }
 }
 
@@ -92,11 +97,14 @@ function parseCodexEvents(text) {
   const commands = []
   let tokens = 0
   let threadId = null
+  let error = ''
   for (const line of text.split(/\r?\n/)) {
     if (!line.trim()) continue
     let ev
     try { ev = JSON.parse(line.replace(/^﻿/, '')) } catch { continue }
     if (ev.type === 'thread.started') threadId = ev.thread_id
+    if (ev.type === 'error' && ev.message) error = ev.message
+    if (ev.type === 'turn.failed' && ev.error?.message) error = ev.error.message
     if (ev.type === 'item.completed' && ev.item?.type === 'command_execution') {
       commands.push({ command: ev.item.command, exitCode: ev.item.exit_code })
     }
@@ -104,7 +112,7 @@ function parseCodexEvents(text) {
       tokens += (ev.usage.input_tokens ?? 0) + (ev.usage.output_tokens ?? 0)
     }
   }
-  return { commands, tokens, threadId }
+  return { commands, tokens, threadId, error }
 }
 
 export function makeAgents({ cfg, trace }) {
@@ -139,7 +147,9 @@ export function makeAgents({ cfg, trace }) {
           return { answer: JSON.parse(readText(answerFile)), commands, tokens: used }
         } catch { /* malformed answer: retry */ }
       }
-      if (attempt === 2) throw new AgentError(`Codex failed at ${node} (exit ${r.code}${r.timedOut ? ', timed out' : ''}).`, stageDir, used)
+      const why = parsed.error || tail(r.stderr, 300)
+      if (USAGE_LIMIT.test(why)) throw new AgentError(`Codex hit its usage limit at ${node}: ${why}`, stageDir, { tokens: used, limited: true })
+      if (attempt === 2) throw new AgentError(`Codex failed at ${node} (exit ${r.code}${r.timedOut ? ', timed out' : ''}): ${why}`, stageDir, { tokens: used })
     }
   }
 
@@ -157,6 +167,7 @@ export function makeAgents({ cfg, trace }) {
     if (model) args.push('--model', model)
     const env = account === 'pro' ? { CLAUDE_CONFIG_DIR: cfg.pro.configDir } : {}
     const timeoutMs = minutes(account === 'pro' ? cfg.timeoutMinutes.pro : cfg.timeoutMinutes.max)
+    let spent = 0
     for (let attempt = 1; attempt <= 2; attempt++) {
       const started = Date.now()
       const r = await runProcess(resolveCli('claude'), args, { cwd, input: prompt, env, timeoutMs })
@@ -172,10 +183,14 @@ export function makeAgents({ cfg, trace }) {
       trace.log({ node, agent: account, attempt, ok: answer != null, ms: Date.now() - started, costUsd: cost, turns: result?.num_turns, denials, timedOut: r.timedOut })
       if (answer != null) {
         writeText(path.join(stageDir, 'handoff.txt'), typeof answer === 'string' ? answer : JSON.stringify(answer, null, 2))
-        return { answer, sessionId: result.session_id, costUsd: cost, turns: result.num_turns ?? 0, denials }
+        return { answer, sessionId: result.session_id, costUsd: spent + cost, turns: result.num_turns ?? 0, denials }
       }
+      spent += cost
+      const who = account === 'pro' ? 'Pro' : 'Max'
+      const why = tail(`${result?.result ?? ''} ${r.stderr}`.trim(), 300)
+      if (USAGE_LIMIT.test(why)) throw new AgentError(`${who} hit its usage limit at ${node}: ${why}`, stageDir, { costUsd: spent, limited: true })
       if (attempt === 2) {
-        throw new AgentError(`${account === 'pro' ? 'Pro' : 'Max'} failed at ${node} (exit ${r.code}${r.timedOut ? ', timed out' : ''}): ${tail(r.stderr || result?.result || '', 300)}.`, stageDir)
+        throw new AgentError(`${who} failed at ${node} (exit ${r.code}${r.timedOut ? ', timed out' : ''}): ${why}.`, stageDir, { costUsd: spent })
       }
     }
   }

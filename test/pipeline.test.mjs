@@ -12,6 +12,7 @@ const home = fs.mkdtempSync(path.join(os.tmpdir(), 'devcrew-home-'))
 process.env.DEVCREW_HOME = home
 const { newRun, resume, ship, runs, traceSummary } = await import('../src/run.mjs')
 const { unitRollbacks } = await import('../src/memory.mjs')
+const { AgentError, USAGE_LIMIT } = await import('../src/harness.mjs')
 
 const write = (dir, file, text) => {
   fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true })
@@ -25,7 +26,7 @@ const CLI_TEST = "const assert = require('assert')\nconst { execFileSync } = req
 const CLI_PLAIN = "const { double } = require('./double.js')\nprocess.stdout.write(double(Number(process.argv[2])) + '\\n')\n"
 const CLI_STRICT = "const { double } = require('./double.js')\nconst n = Number(process.argv[2])\nif (!Number.isInteger(n)) { process.stderr.write('usage: cli <int>\\n'); process.exit(2) }\nprocess.stdout.write(double(n) + '\\n')\n"
 
-// opts: brokenTest, doubleWrongTimes, strayEdit, reviewFindsOnce, crashReview, cost, gaps
+// opts: brokenTest, doubleWrongTimes, strayEdit, reviewFindsOnce, crashReview, cost, gaps, limitCli
 function fakeAgents(calls, opts = {}) {
   const count = {}
   const n = key => (count[key] = (count[key] ?? 0) + 1)
@@ -94,6 +95,7 @@ function fakeAgents(calls, opts = {}) {
         return claudeOut({ summary: 'double', handoff: 'double(n) in src/double.js', check_dispute: '' }, `sess-double-${k}`)
       }
       if (node === 'unit:cli') {
+        if (opts.limitCli) throw new AgentError('Max hit its usage limit at unit:cli: You have hit your usage limit.', cwd, { costUsd: 0.02, limited: true })
         const k = n('cli')
         if (opts.strayEdit && k === 1) write(cwd, 'README.md', 'stray edit outside scope\n')
         if (opts.strayEdit && k === 2) fs.rmSync(path.join(cwd, 'README.md'), { force: true })
@@ -218,4 +220,28 @@ test('a: a dead run shows as interrupted, and a live one cannot be resumed twice
   assert.equal(listed['zz-dead'], 'interrupted')
   assert.equal(listed['zz-live'], 'running')
   await assert.rejects(resume('zz-live', { agents: fakeAgents([]), interactive: false }), /still running in process/)
+})
+
+test('a usage limit pauses the run, and resume finishes it', { timeout: 300000 }, async () => {
+  for (const msg of [
+    "You've hit your usage limit. Upgrade to Pro or try again at 6:01 AM.",
+    'Claude AI usage limit reached|1764240000',
+    'Rate limit exceeded',
+  ]) assert.match(msg, USAGE_LIMIT, msg)
+  assert.doesNotMatch('AssertionError: expected 12, got 18', USAGE_LIMIT)
+
+  const project = freshProject()
+  const first = []
+  await assert.rejects(newRun({ project, brief: 'Build a doubling CLI', agents: fakeAgents(first, { limitCli: true }), interactive: false }), /paused/)
+  const paused = runs().find(r => r.project === project)
+  assert.equal(paused.status, 'failed')
+  assert.equal(paused.units.double.status, 'merged')
+  assert.equal(paused.units.cli.status, 'paused', 'paused, not failed or held')
+  assert.ok(!first.includes('codex:review'), 'nothing new started after the limit')
+
+  const second = []
+  const done = await resume(paused.runId, { agents: fakeAgents(second), interactive: false })
+  assert.equal(done.status, 'awaiting-approval')
+  assert.equal(done.units.cli.status, 'merged')
+  assert.ok(!second.some(c => c.startsWith('max:unit:double')), 'merged work is kept')
 })

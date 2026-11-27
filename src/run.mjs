@@ -106,16 +106,18 @@ export async function resume(runId, { agents, interactive = process.stdin.isTTY,
     state.budget = { ...(state.budget ?? {}), ...budget }
     say(`Budget for ${runId} is now ${JSON.stringify(state.budget)}.`)
   }
-  const reopen = Object.entries(state.units ?? {}).filter(([, u]) => u.status === 'skipped' || u.status === 'blocked').map(([id]) => id)
-  if (state.status === 'awaiting-approval' && budget && (reopen.length || state.skipped?.length)) {
-    for (const id of reopen) delete state.units[id]
-    state.skipped = []
-    say(`Reopening ${reopen.length ? reopen.join(', ') : 'the skipped steps'} under the new budget.`)
-  } else if (state.status === 'awaiting-approval') {
+  // Work stopped by the budget, a usage limit or a crashed review step was never judged, so it reopens.
+  const unjudged = u => ['skipped', 'blocked', 'paused'].includes(u.status) || (u.status === 'held' && (u.infra || /^The review step failed/.test(u.reason ?? '')))
+  const reopen = Object.entries(state.units ?? {}).filter(([, u]) => unjudged(u)).map(([id]) => id)
+  if (state.status === 'awaiting-approval' && !(budget && (reopen.length || state.skipped?.length))) {
     say(readText(path.join(runDirOf(runId), 'report.md')))
     say(`Run ${runId} already finished. Ship it with devcrew ship ${runId}.`)
     return state
   }
+  for (const id of reopen) delete state.units[id]
+  if (reopen.length) say(`Reopening ${reopen.join(', ')}.`)
+  state.skipped = []
+  delete state.paused
   if (!force && state.status === 'running' && state.pid !== process.pid && isAlive(state.pid)) {
     throw new Error(`Run ${runId} is still running in process ${state.pid}. Wait for it, or pass --force if that process is something else.`)
   }
@@ -141,7 +143,20 @@ async function execute({ state, agents: injected, interactive, ask }) {
       trace.usage({ node: a.node, tokens: r.tokens ?? 0 })
       return r
     },
-    claude: async a => { const r = await raw.claude(a); trace.usage({ node: a.node, costUsd: r.costUsd ?? 0 }); return r },
+    claude: async a => {
+      let r
+      try { r = await raw.claude(a) } catch (err) { trace.usage({ node: a.node, costUsd: err.costUsd ?? 0 }); throw err }
+      trace.usage({ node: a.node, costUsd: r.costUsd ?? 0 })
+      return r
+    },
+  }
+  // A provider usage limit pauses the run: nothing new starts, and the run stops once in-flight work ends.
+  const pause = err => {
+    if (!state.paused) { state.paused = err.message; save(); say(`Paused: ${err.message}`) }
+    return { status: 'paused', reason: err.message }
+  }
+  const stopIfPaused = () => {
+    if (state.paused) throw new Error(`${state.paused}\nThe run is paused. Continue it with devcrew resume ${runId} once the limit resets.`)
   }
   const save = () => writeJson(path.join(runDir, 'state.json'), state)
   const stage = name => ensureDir(path.join(runDir, name))
@@ -314,7 +329,7 @@ async function execute({ state, agents: injected, interactive, ask }) {
     const record = (u, st, res) => {
       const prior = state.units[u.id] ?? {}
       state.units[u.id] = {
-        status: res.status, reason: res.reason ?? '', lane: u.lane, owns: u.owns,
+        status: res.status, reason: res.reason ?? '', infra: Boolean(res.infra), lane: u.lane, owns: u.owns,
         attempts: st?.history.length ?? 0, files: st?.files ?? prior.files ?? [],
         diffLines: st?.history.at(-1)?.diffLines ?? 0,
         turns: st?.history.reduce((s, a) => s + (a.turns ?? 0), 0) ?? 0,
@@ -348,6 +363,7 @@ async function execute({ state, agents: injected, interactive, ask }) {
             allowedTools: allowRules(u.checks), effort: cfg.max.effort,
           }), { cache: false })
         } catch (err) {
+          if (err.limited) return pause(err)
           return { status: 'failed', reason: err.message }
         }
         st.session = out.sessionId
@@ -375,7 +391,8 @@ async function execute({ state, agents: injected, interactive, ask }) {
             }), { cache: false })
             verdict = gate({ ...evidence, review: r.answer })
           } catch (err) {
-            verdict = { decision: 'hold', reason: `The review step failed, so the gate stays shut. ${err.message}` }
+            if (err.limited) { st.history.pop(); unitState[u.id] = st; save(); return pause(err) }
+            verdict = { decision: 'hold', infra: true, reason: `The review step failed, so the gate stays shut. ${err.message}` }
           }
         }
         trace.log({
@@ -395,7 +412,7 @@ async function execute({ state, agents: injected, interactive, ask }) {
         }
         if (verdict.decision === 'hold') {
           say(`  ${u.id}: held for you. ${verdict.reason}`)
-          return { status: 'held', reason: verdict.reason }
+          return { status: 'held', reason: verdict.reason, infra: Boolean(verdict.infra) }
         }
         if (out.answer.check_dispute?.trim() && n >= 2) {
           return { status: 'held', reason: `Max disputes a check: ${out.answer.check_dispute}` }
@@ -487,6 +504,7 @@ async function execute({ state, agents: injected, interactive, ask }) {
       concurrency: cfg.maxParallel,
       initial,
       canStart: () => {
+        if (state.paused) return 'paused by a usage limit'
         const b = budgetNow()
         return b.over ? `budget reached (${b.reasons.join('; ')})` : null
       },
@@ -502,6 +520,8 @@ async function execute({ state, agents: injected, interactive, ask }) {
         }
       },
     })
+
+    stopIfPaused()
 
     // Integration: deterministic checks first, then Codex tests and reviews the merged build.
     const merged = () => known.filter(u => state.units[u.id]?.status === 'merged')
@@ -580,7 +600,9 @@ async function execute({ state, agents: injected, interactive, ask }) {
             return
           }
           const u = { id: `fix-${round}-${++fixCounter}`, goal: group.map(f => f.reason).join('; '), lens: 'integration fix', lane: 'wide', owns, depends_on: [], checks, handoff: '' }
-          known.push(u)
+          const prior = known.findIndex(k => k.id === u.id)
+          if (prior === -1) known.push(u)
+          else known[prior] = u
           const res = await runUnit(u)
           if (res.status === 'merged') { progressed = true; learnLog.findings.push(`${env}\nACCEPTED  fixed by ${u.id}`) }
           return
@@ -601,6 +623,7 @@ async function execute({ state, agents: injected, interactive, ask }) {
         if (res.status === 'merged') { progressed = true; learnLog.findings.push(`${env}\nACCEPTED  ${id} fixed`) }
       })
       save()
+      stopIfPaused()
       if (!progressed) break
     }
 
