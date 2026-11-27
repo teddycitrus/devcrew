@@ -150,7 +150,7 @@ Run the tests:
 npm test
 ```
 
-The end-to-end tests build a small CLI in temporary repositories with real git, worktrees, checks, gate, merges, learning, rollback detection and ship, then crash and resume a run and cap one by budget. Only the model calls are faked.
+The end-to-end tests build a small CLI in temporary repositories with real git, worktrees, checks, gate, merges, learning, rollback detection and ship. They also crash and resume a run, cap one by budget and reopen it with more, pause one on a usage limit, replan a unit that keeps failing, and keep a unit merged when its integration correction fails. Only the model calls are faked.
 
 ## License
 
