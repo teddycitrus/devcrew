@@ -6,18 +6,23 @@ import { isWindows, tail, writeText } from './util.mjs'
 
 let counter = 0
 
+// A PowerShell check that reads $LASTEXITCODE or has an exit statement (not python's exit(3)).
+export const DECIDES_ITSELF = /\$LASTEXITCODE|(?:^|[;{}])\s*exit\b(?!\s*\()/i
+
 // Code node: a check is green only when its command exits 0. Nothing a model says counts here.
 export async function runCheck(cwd, check, { scratchDir, timeoutMs }) {
   let cmd
   if (isWindows) {
     const file = path.join(scratchDir, `check-${process.pid}-${++counter}.ps1`)
+    // Like sh -c: a check that reads $LASTEXITCODE or calls exit decides its own result, so
+    // "python x.py abc; if ($LASTEXITCODE -ne 2) { exit 1 }" passes when x.py exits 2.
+    // Any other check fails on the last native command's nonzero exit code.
+    const decidesItself = DECIDES_ITSELF.test(check.command)
     const script = [
       "$ErrorActionPreference = 'Continue'",
       '$global:LASTEXITCODE = 0',
       check.command,
-      '$ok = $?',
-      'if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }',
-      'if (-not $ok) { exit 1 }',
+      ...(decidesItself ? [] : ['$ok = $?', 'if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }', 'if (-not $ok) { exit 1 }']),
       'exit 0',
     ].join('\r\n')
     writeText(file, `﻿${script}`)

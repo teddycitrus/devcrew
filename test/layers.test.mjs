@@ -217,3 +217,17 @@ test('e: Codex subagent tokens are metered from its session files', async () => 
   assert.equal(subagentTokens(null, { root }), 0)
   assert.equal(subagentTokens('t1', { root: path.join(root, 'missing') }), 0)
 })
+
+test('a PowerShell check that reads $LASTEXITCODE decides its own result, like sh -c', { skip: process.platform !== 'win32' }, async () => {
+  const { runCheck, DECIDES_ITSELF } = await import('../src/checks.mjs')
+  const { default: fs } = await import('node:fs')
+  const { default: os } = await import('node:os')
+  const { default: path } = await import('node:path')
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'devcrew-check-'))
+  const run = command => runCheck(cwd, { command }, { scratchDir: cwd, timeoutMs: 60000 })
+  assert.equal((await run('node -e "process.exit(2)" 2>$null; if ($LASTEXITCODE -ne 2) { exit 1 }')).ok, true, 'exits 2 as the check expects')
+  assert.equal((await run('node -e "process.exit(0)"; if ($LASTEXITCODE -ne 2) { exit 1 }')).ok, false)
+  assert.equal((await run('node -e "process.exit(3)"')).code, 3, 'a plain check keeps its exit code')
+  assert.equal((await run('node -e "process.exit(0)"; node -e "process.exit(1)"')).ok, false, 'a plain check fails on the last nonzero exit')
+  assert.ok(!DECIDES_ITSELF.test('python -c "exit(3)"') && DECIDES_ITSELF.test('x; exit $LASTEXITCODE'))
+})
