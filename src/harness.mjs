@@ -60,6 +60,21 @@ export function runProcess([file, ...pre], args, { cwd, input, env, timeoutMs } 
 }
 
 // Provider quota messages. A call that hits one cannot succeed on retry; the run pauses instead.
+// Second layer behind the deny rules: package managers in every agent's environment work offline,
+// so an install that slips past a prefix rule (python -c spawning pip) has no index to fetch from.
+export const OFFLINE_ENV = {
+  PIP_NO_INDEX: '1', PIP_DISABLE_PIP_VERSION_CHECK: '1', UV_OFFLINE: '1', npm_config_offline: 'true',
+  YARN_ENABLE_OFFLINE_MODE: '1', BUN_CONFIG_OFFLINE: '1', CARGO_NET_OFFLINE: 'true', GOPROXY: 'off',
+}
+
+// A headless Claude node may run only plain commands that match its allow rules. Saying so up front
+// saves the turns a chained command would spend on a refusal.
+export function shellNote(allowedTools = []) {
+  const tools = [...new Set(allowedTools.map(r => r.match(/^(?:Bash|PowerShell)\((?:& )?([^:]+):\*\)$/)?.[1]).filter(Boolean))]
+  if (!tools.length) return ''
+  return `\n\nShell: you may run single commands that start with ${tools.join(', ')}. A command with ;, &&, ||, |, $, @( or a redirect is refused, so run one plain command per call, and put multi-step logic in a script file inside the working directory. You cannot write files outside the working directory.`
+}
+
 export const USAGE_LIMIT = /usage limit|rate[ _-]?limit|limit reached|hit your ([\w-]+ ){0,3}limit|out of (extra )?usage/i
 
 export class AgentError extends Error {
@@ -131,7 +146,7 @@ export function makeAgents({ cfg, trace }) {
     for (let attempt = 1; attempt <= 2; attempt++) {
       const started = Date.now()
       try { fs.rmSync(answerFile, { force: true }) } catch { /* fine */ }
-      const r = await runProcess(resolveCli('codex'), args, { cwd, input: prompt, timeoutMs: minutes(cfg.timeoutMinutes.codex) })
+      const r = await runProcess(resolveCli('codex'), args, { cwd, input: prompt, env: OFFLINE_ENV, timeoutMs: minutes(cfg.timeoutMinutes.codex) })
       writeText(path.join(stageDir, 'events.jsonl'), r.stdout)
       writeText(path.join(stageDir, 'stderr.log'), r.stderr)
       const parsed = parseCodexEvents(r.stdout)
@@ -154,6 +169,7 @@ export function makeAgents({ cfg, trace }) {
   }
 
   async function claude({ node, stageDir, account, cwd, prompt, schema, tools, allowedTools, disallowedTools, permissionMode, addDirs = [], resume, effort }) {
+    prompt += shellNote(allowedTools)
     writeText(path.join(stageDir, 'request.txt'), prompt)
     const args = ['-p', '--output-format', 'json', '--strict-mcp-config']
     if (effort) args.push('--effort', effort)
@@ -166,7 +182,7 @@ export function makeAgents({ cfg, trace }) {
     if (resume) args.push('--resume', resume)
     const model = account === 'pro' ? cfg.pro.model : cfg.max.model
     if (model) args.push('--model', model)
-    const env = account === 'pro' ? { CLAUDE_CONFIG_DIR: cfg.pro.configDir } : {}
+    const env = { ...OFFLINE_ENV, ...(account === 'pro' ? { CLAUDE_CONFIG_DIR: cfg.pro.configDir } : {}) }
     const timeoutMs = minutes(account === 'pro' ? cfg.timeoutMinutes.pro : cfg.timeoutMinutes.max)
     let spent = 0
     for (let attempt = 1; attempt <= 2; attempt++) {

@@ -240,3 +240,13 @@ test('the cut validator rejects unit checks a headless worker could not run', as
   }
   assert.ok(!validatePlan([unit('python -m unittest tests.test_double')]).some(e => /plain command/.test(e)))
 })
+
+test('headless nodes are told their shell rules and run with package managers offline', async () => {
+  const { shellNote, OFFLINE_ENV } = await import('../src/harness.mjs')
+  const note = shellNote(['Bash(python:*)', 'PowerShell(python:*)', 'PowerShell(& node:*)'])
+  assert.match(note, /start with python, node\./)
+  assert.match(note, /one plain command per call/)
+  assert.equal(shellNote([]), '', 'a node with no shell gets no note')
+  assert.equal(OFFLINE_ENV.PIP_NO_INDEX, '1')
+  assert.equal(OFFLINE_ENV.npm_config_offline, 'true')
+})
