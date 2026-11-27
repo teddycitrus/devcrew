@@ -84,6 +84,12 @@ function fakeAgents(calls, opts = {}) {
           optional_polish: ['add --help'], user_facing_summary: 'Run node src/cli.js 6 to print 12. Invalid input exits 2.',
         })
       }
+      if (node === 'replan') {
+        return codexOut({
+          units: [unit('double-v2', { lens: 'arithmetic, cut smaller', owns: ['src/double.js'], checks: [{ name: 'double', command: 'node test/double.test.js' }] })],
+          test_files: [], rationale: 'The unit kept failing the same way; a smaller cut.',
+        })
+      }
       throw new Error(`unexpected codex node ${node}`)
     },
     async claude({ node, account, cwd, resume: session, prompt }) {
@@ -91,9 +97,13 @@ function fakeAgents(calls, opts = {}) {
       prompts[`${node}#${calls.length}`] = prompt
       if (node === 'acceptance') return claudeOut({ criteria: [{ id: 'a1', text: 'cli 6 prints 12', kind: 'requirement' }], journey: 'run it', tradeoff: 'none', gaps: opts.gaps ?? [] })
       if (node === 'scenarios') return claudeOut({ scenarios: [{ name: 'six', kind: 'happy', steps: 'node src/cli.js 6', expected: '12' }] })
+      if (node === 'unit:double-v2') {
+        write(cwd, 'src/double.js', 'exports.double = n => n * 2\n')
+        return claudeOut({ summary: 'double v2', handoff: 'double(n) in src/double.js', check_dispute: '' }, 'sess-v2')
+      }
       if (node === 'unit:double') {
         const k = n('double')
-        const factor = k <= (opts.doubleWrongTimes ?? 0) ? 2 + k : 2
+        const factor = opts.doubleAlwaysWrong ? 3 : k <= (opts.doubleWrongTimes ?? 0) ? 2 + k : 2
         write(cwd, 'src/double.js', `exports.double = n => n * ${factor}\n`)
         write(cwd, 'test/__pycache__/double.cpython-314.pyc', 'cache')
         return claudeOut({ summary: 'double', handoff: 'double(n) in src/double.js', check_dispute: '' }, `sess-double-${k}`)
@@ -269,4 +279,17 @@ test('a failed integration correction leaves the unit merged and flagged, since 
   assert.equal(state.units.cli.status, 'merged')
   assert.equal(state.units.cli.correction, 'failed')
   assert.match(state.units.cli.reason, /integration correction failed/)
+})
+
+test('a unit that fails the same way twice is replanned, and its dependents wait on the replacement', { timeout: 300000 }, async () => {
+  const project = freshProject()
+  const calls = []
+  const state = await newRun({ project, brief: 'Build a doubling CLI', agents: fakeAgents(calls, { doubleAlwaysWrong: true }), interactive: false })
+  assert.equal(calls.filter(c => c.startsWith('max:unit:double') && !c.includes('v2')).length, 2, 'stopped after the repeated failure, not after 3')
+  assert.ok(calls.includes('codex:replan'))
+  assert.equal(state.units.double.status, 'replaced')
+  assert.equal(state.units['double-v2'].status, 'merged')
+  assert.equal(state.units.cli.status, 'merged', 'cli was rewired to wait on double-v2')
+  assert.ok(calls.indexOf('max:unit:double-v2') < calls.indexOf('max:unit:cli'))
+  assert.ok(state.learn.replans.some(r => /double was replaced by double-v2/.test(r)), 'the replan feeds the learning edge')
 })
