@@ -680,7 +680,9 @@ async function execute({ state, agents: injected, interactive, ask }) {
           const redChecks = allChecks.filter(c => results.some(r => r.command === c.command && !r.ok))
           const checks = redChecks.length ? redChecks : specOut.global_checks
           if (!owns.length || !checks.length) {
-            say('  A finding names no owned files or checks, so it is left for you.')
+            say(progressed
+              ? '  A finding names no unit files; the next round runs every check again on the revised tests.'
+              : '  A finding names no owned files or checks, so it is left for you.')
             return
           }
           // Ids come from the units already known, so a resumed run never reuses an old fix's worktree.
