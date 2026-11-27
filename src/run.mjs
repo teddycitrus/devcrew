@@ -107,7 +107,8 @@ export async function resume(runId, { agents, interactive = process.stdin.isTTY,
     say(`Budget for ${runId} is now ${JSON.stringify(state.budget)}.`)
   }
   // Work stopped by the budget, a usage limit or a crashed review step was never judged, so it reopens.
-  const unjudged = u => ['skipped', 'blocked', 'paused'].includes(u.status) || (u.status === 'held' && (u.infra || /^The review step failed/.test(u.reason ?? '')))
+  const unjudged = u => ['skipped', 'blocked', 'paused'].includes(u.status) ||
+    ((u.status === 'held' || u.status === 'failed') && (u.infra || /^The review step failed/.test(u.reason ?? '')))
   const reopen = Object.entries(state.units ?? {}).filter(([, u]) => unjudged(u)).map(([id]) => id)
   if (state.status === 'awaiting-approval' && !(budget && (reopen.length || state.skipped?.length))) {
     say(readText(path.join(runDirOf(runId), 'report.md')))
@@ -115,7 +116,12 @@ export async function resume(runId, { agents, interactive = process.stdin.isTTY,
     return state
   }
   for (const id of reopen) delete state.units[id]
-  if (reopen.length) say(`Reopening ${reopen.join(', ')}.`)
+  if (reopen.length) {
+    say(`Reopening ${reopen.join(', ')}.`)
+    // The final touches described the old set of merged units.
+    delete state.nodes['06-walkthrough']
+    delete state.nodes['06-learn']
+  }
   state.skipped = []
   delete state.paused
   if (!force && state.status === 'running' && state.pid !== process.pid && isAlive(state.pid)) {
@@ -227,6 +233,7 @@ async function execute({ state, agents: injected, interactive, ask }) {
         schema: S.ACCEPTANCE, tools: 'WebSearch,WebFetch', effort: cfg.pro.effort,
       }).then(r => r.answer))
     } catch (err) {
+      if (err.limited) { pause(err); stopIfPaused() }
       say(`Pro was unavailable, so the definition of done stands in for acceptance criteria. ${err.message}`)
       acc = { criteria: specOut.definition_of_done.map((text, i) => ({ id: `d${i + 1}`, text, kind: 'requirement' })), journey: '', tradeoff: '', gaps: [] }
     }
@@ -282,8 +289,9 @@ async function execute({ state, agents: injected, interactive, ask }) {
       node('04-scenarios', dir => agents.claude({
         node: 'scenarios', stageDir: dir, account: 'pro', cwd: dir, prompt: P.scenarios({ brief, specOut, criteria }),
         schema: S.SCENARIOS, tools: '', effort: cfg.pro.effort,
-      }).then(r => r.answer.scenarios)).catch(err => { say(`Pro scenarios unavailable: ${err.message}`); return [] }),
+      }).then(r => r.answer.scenarios)).catch(err => { if (err.limited) { pause(err); return [] } say(`Pro scenarios unavailable: ${err.message}`); return [] }),
     ])
+    stopIfPaused()
     await commitAll(integ, 'added acceptance tests')
     const protect = async () => {
       const written = await changedFiles(integ, state.beforeTests)
@@ -295,7 +303,7 @@ async function execute({ state, agents: injected, interactive, ask }) {
 
     // Code node: every check must fail now, and fail because the feature is missing.
     // Checks broken for another reason go back to the test writer (twice at most).
-    for (let fix = 0; ; fix++) {
+    for (let fix = 0; !state.testsChecked && !Object.keys(state.units).length; fix++) {
       const problems = []
       for (const u of plan.units.filter(x => x.lane !== 'hard')) {
         for (const c of await runChecks(integ, u.checks, checkOpts)) {
@@ -319,6 +327,8 @@ async function execute({ state, agents: injected, interactive, ask }) {
       await commitAll(integ, 'fixed acceptance tests')
       protectedFiles = await protect()
     }
+    state.testsChecked = true
+    save()
 
     // The unit graph. Each unit loops inside its own node; the gate decides; merges are code.
     state.known ??= [...plan.units]
@@ -329,7 +339,7 @@ async function execute({ state, agents: injected, interactive, ask }) {
     const record = (u, st, res) => {
       const prior = state.units[u.id] ?? {}
       state.units[u.id] = {
-        status: res.status, reason: res.reason ?? '', infra: Boolean(res.infra), lane: u.lane, owns: u.owns,
+        status: res.status, reason: res.reason ?? '', infra: Boolean(res.infra), correction: res.correction ?? null, lane: u.lane, owns: u.owns,
         attempts: st?.history.length ?? 0, files: st?.files ?? prior.files ?? [],
         diffLines: st?.history.at(-1)?.diffLines ?? 0,
         turns: st?.history.reduce((s, a) => s + (a.turns ?? 0), 0) ?? 0,
@@ -338,11 +348,16 @@ async function execute({ state, agents: injected, interactive, ask }) {
       save()
     }
 
-    const mergeUnit = async (u, st) => {
-      const r = await gitTry(integ, 'merge', '--no-ff', '-q', '-m', `merged unit ${u.id}`, st.branch)
-      if (r.code === 0) return { ok: true }
-      await gitTry(integ, 'merge', '--abort')
-      return { ok: false, reason: `Merge conflict: ${tail(r.stdout + r.stderr, 400)}` }
+    let mergeQueue = Promise.resolve()
+    const mergeUnit = (u, st) => {
+      const run = mergeQueue.then(async () => {
+        const r = await gitTry(integ, 'merge', '--no-ff', '-q', '-m', `merged unit ${u.id}`, st.branch)
+        if (r.code === 0) return { ok: true }
+        await gitTry(integ, 'merge', '--abort')
+        return { ok: false, reason: `Merge conflict: ${tail(r.stdout + r.stderr, 400)}` }
+      })
+      mergeQueue = run.catch(() => {})
+      return run
     }
 
     const attemptLoop = async (u, st, firstPrompt) => {
@@ -352,22 +367,31 @@ async function execute({ state, agents: injected, interactive, ask }) {
         // Context compaction: after two returns, a fresh session with only what matters now.
         const compact = st.envelopes.length >= 2
         const label = `unit-${u.id}-${st.history.length + 1}`
-        say(`  ${u.id}: Max attempt ${n}${compact ? ' (fresh session, compact brief)' : ''}`)
-        if (compact) trace.log({ node: `compact:${u.id}`, returns: st.envelopes.length })
-        let out
-        try {
-          out = await node(label, dir => agents.claude({
-            node: `unit:${u.id}`, stageDir: dir, account: 'max', cwd: st.wt,
-            prompt: compact ? P.compactBrief({ unit: u, protectedFiles, env: st.envelopes.at(-1) }) : prompt,
-            schema: S.WORKER, resume: compact ? undefined : st.session, permissionMode: 'acceptEdits',
-            allowedTools: allowRules(u.checks), effort: cfg.max.effort,
-          }), { cache: false })
-        } catch (err) {
-          if (err.limited) return pause(err)
-          return { status: 'failed', reason: err.message }
+        let out = st.pendingGate
+        if (out) {
+          // The worker finished this attempt before an interruption; only its checks and gate rerun.
+          say(`  ${u.id}: judging attempt ${st.history.length + 1}, which finished before the interruption.`)
+        } else {
+          if (state.paused) return { status: 'paused', reason: state.paused }
+          say(`  ${u.id}: Max attempt ${n}${compact ? ' (fresh session, compact brief)' : ''}`)
+          if (compact) trace.log({ node: `compact:${u.id}`, returns: st.envelopes.length })
+          try {
+            out = await node(label, dir => agents.claude({
+              node: `unit:${u.id}`, stageDir: dir, account: 'max', cwd: st.wt,
+              prompt: compact ? P.compactBrief({ unit: u, protectedFiles, env: st.envelopes.at(-1) }) : prompt,
+              schema: S.WORKER, resume: compact ? undefined : st.session, permissionMode: 'acceptEdits',
+              allowedTools: allowRules(u.checks), effort: cfg.max.effort,
+            }), { cache: false })
+          } catch (err) {
+            if (err.limited) return pause(err)
+            return { status: 'failed', infra: true, reason: err.message }
+          }
+          st.session = out.sessionId
+          await commitAll(st.wt, `unit ${u.id} attempt ${st.history.length + 1}`)
+          st.pendingGate = out
+          unitState[u.id] = st
+          save()
         }
-        st.session = out.sessionId
-        await commitAll(st.wt, `unit ${u.id} attempt ${st.history.length + 1}`)
         const checks = await runChecks(st.wt, u.checks, checkOpts)
         const scope = await scopeCheck(st.wt, st.base, u.owns, protectedFiles)
         const lines = diffLines(await git(st.wt, 'diff', '--numstat', st.base, 'HEAD'))
@@ -400,6 +424,7 @@ async function execute({ state, agents: injected, interactive, ask }) {
           checks: checks.map(c => ({ command: c.command, ok: c.ok })), changed: scope.changed, trajectory,
           rollback,
         })
+        delete st.pendingGate
         unitState[u.id] = st
         save()
         if (verdict.decision === 'merge') {
@@ -462,12 +487,20 @@ async function execute({ state, agents: injected, interactive, ask }) {
       const st = await openWorktree(u)
       const deps = u.depends_on.map(d => ({ ...d, handoff: state.handoffs[d.unit] ?? '(no handoff recorded)' }))
       const first = st.envelopes.length ? P.retry(st.envelopes.at(-1)) : P.worker({ unit: u, specOut, deps, protectedFiles })
-      let res = await attemptLoop(u, st, first)
+      // A unit that exhausted its attempts before an interruption goes straight back to its replan.
+      let res = st.exhausted ? { status: 'exhausted', reason: st.exhausted } : await attemptLoop(u, st, first)
       if (res.status === 'exhausted') {
         // Three failed corrections (or one repeated failure) put the plan under suspicion.
         const root = u.replanOf ?? u.id
-        state.replanCount[root] = (state.replanCount[root] ?? 0) + 1
-        if (state.replanCount[root] > cfg.replansPerUnit) {
+        if (!st.exhausted) {
+          st.exhausted = res.reason
+          state.replanCount[root] = (state.replanCount[root] ?? 0) + 1
+          unitState[u.id] = st
+          save()
+        }
+        if (state.paused) {
+          res = { status: 'paused', reason: state.paused }
+        } else if (state.replanCount[root] > cfg.replansPerUnit) {
           res = { status: 'failed', reason: `Failed after ${res.reason} and a replan. The plan needs a person.` }
         } else if (budgetNow().over) {
           skip(`replanning ${u.id}`)
@@ -490,7 +523,7 @@ async function execute({ state, agents: injected, interactive, ask }) {
               res = { status: 'replaced', reason: `Replanned into ${reps.map(x => x.id).join(', ')}`, replacements: reps }
             }
           } catch (err) {
-            res = { status: 'failed', reason: err.message }
+            res = err.limited ? pause(err) : { status: 'failed', infra: true, reason: err.message }
           }
         }
       }
@@ -526,7 +559,6 @@ async function execute({ state, agents: injected, interactive, ask }) {
     // Integration: deterministic checks first, then Codex tests and reviews the merged build.
     const merged = () => known.filter(u => state.units[u.id]?.status === 'merged')
     let review = null
-    let fixCounter = 0
     for (let round = 1; round <= cfg.integrationRounds + 1; round++) {
       const seen = new Set()
       const allChecks = [...specOut.global_checks, ...merged().flatMap(u => u.checks)].filter(c => !seen.has(c.command) && seen.add(c.command))
@@ -586,6 +618,7 @@ async function execute({ state, agents: injected, interactive, ask }) {
       say(`Returning ${byUnit.size} unit(s) for correction.`)
       let progressed = false
       await pool([...byUnit.entries()], cfg.maxParallel, async ([id, group]) => {
+        if (state.paused) return
         if (budgetNow().over) { skip(`correcting ${id}`); return }
         const env = envelope({
           unit: id, reason: group.map(f => f.reason).join('; '), evidence: group.map(f => f.evidence).join('\n'),
@@ -599,27 +632,35 @@ async function execute({ state, agents: injected, interactive, ask }) {
             say('  A finding names no owned files or checks, so it is left for you.')
             return
           }
-          const u = { id: `fix-${round}-${++fixCounter}`, goal: group.map(f => f.reason).join('; '), lens: 'integration fix', lane: 'wide', owns, depends_on: [], checks, handoff: '' }
-          const prior = known.findIndex(k => k.id === u.id)
-          if (prior === -1) known.push(u)
-          else known[prior] = u
+          // Ids come from the units already known, so a resumed run never reuses an old fix's worktree.
+          let n = 1
+          while (known.some(k => k.id === `fix-${round}-${n}`)) n++
+          const u = { id: `fix-${round}-${n}`, goal: group.map(f => f.reason).join('; '), lens: 'integration fix', lane: 'wide', owns, depends_on: [], checks, handoff: '' }
+          known.push(u)
           const res = await runUnit(u)
           if (res.status === 'merged') { progressed = true; learnLog.findings.push(`${env}\nACCEPTED  fixed by ${u.id}`) }
           return
         }
         const u = known.find(k => k.id === id)
         const st = unitState[id]
+        // The unit's earlier work is already on the integration branch, so a failed correction
+        // leaves it merged and flags it for you instead of pretending it will not ship.
+        const flag = why => record(u, st, { status: 'merged', reason: `Merged, but its integration correction failed: ${why}`, correction: 'failed' })
+        await gitTry(st.wt, 'merge', '--abort')
+        await commitAll(st.wt, `unit ${id} interrupted correction`)
         const sync = await gitTry(st.wt, 'merge', '-q', '--no-edit', state.branch)
         if (sync.code !== 0) {
           await gitTry(st.wt, 'merge', '--abort')
-          record(u, st, { status: 'failed', reason: 'Could not sync the unit with the merged build.' })
+          flag('it could not sync with the merged build.')
           return
         }
         st.base = await git(st.wt, 'rev-parse', 'HEAD')
         st.envelopes.push(env)
         say(`  ${id}: returned from integration.`)
         const res = await attemptLoop(u, st, st.session ? P.retry(env) : `${P.worker({ unit: u, specOut, deps: [], protectedFiles })}\n\n${env}`)
-        record(u, st, res.status === 'exhausted' ? { status: 'failed', reason: `Integration correction failed (${res.reason}).` } : res)
+        if (res.status === 'merged') record(u, st, res)
+        else if (res.status === 'paused') record(u, st, { status: 'merged', reason: `Merged; its integration correction is paused: ${res.reason}`, correction: 'paused' })
+        else flag(`${res.status} (${res.reason}).`)
         if (res.status === 'merged') { progressed = true; learnLog.findings.push(`${env}\nACCEPTED  ${id} fixed`) }
       })
       save()
@@ -640,15 +681,16 @@ async function execute({ state, agents: injected, interactive, ask }) {
         node('06-walkthrough', dir => agents.claude({
           node: 'walkthrough', stageDir: dir, account: 'pro', cwd: dir, prompt: P.walkthrough({ brief, specOut, criteria, summary }),
           schema: S.WALKTHROUGH, tools: '', effort: cfg.pro.effort,
-        }).then(r => r.answer)).catch(err => ({ walkthrough: `Pro was unavailable: ${err.message}`, uncovered: [] })),
+        }).then(r => r.answer)).catch(err => { if (err.limited) pause(err); return { walkthrough: `Pro was unavailable: ${err.message}`, uncovered: [] } }),
         learnable
           ? node('06-learn', dir => agents.claude({
             node: 'learn', stageDir: dir, account: 'max', cwd: dir, tools: '', effort: 'medium',
             prompt: P.learn({ corrections: learnLog.corrections, replans: learnLog.replans, findings: learnLog.findings, constraints }), schema: S.LEARN,
-          }).then(r => r.answer.constraints)).catch(() => [])
+          }).then(r => r.answer.constraints)).catch(err => { if (err.limited) pause(err); return [] })
           : Promise.resolve([]),
       ])
     }
+    stopIfPaused()
     // Learning edge: the derived rules land where the splitter reads them on the next run.
     const added = addConstraints(integ, learned.map(c => c.rule))
     if (added.length) await commitAll(integ, 'updated devcrew constraints')
@@ -715,8 +757,8 @@ async function execute({ state, agents: injected, interactive, ask }) {
     say('')
     say(report)
     say('')
-    const needsYou = known.filter(u => ['held', 'failed', 'blocked', 'skipped'].includes(state.units[u.id]?.status))
-    if (needsYou.length) say(`Needs you: ${needsYou.map(u => `${u.id} (${state.units[u.id].status})`).join(', ')}. Shipping takes only merged work.`)
+    const needsYou = known.filter(u => ['held', 'failed', 'blocked', 'skipped', 'paused'].includes(state.units[u.id]?.status) || state.units[u.id]?.correction)
+    if (needsYou.length) say(`Needs you: ${needsYou.map(u => `${u.id} (${state.units[u.id]?.correction ? `merged, correction ${state.units[u.id].correction}` : state.units[u.id].status})`).join(', ')}. Shipping takes only merged work.`)
     if (state.review !== 'pass') say(`Warning: the review verdict is ${state.review}. Read the report before shipping.`)
 
     if (interactive && ask) {

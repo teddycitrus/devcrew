@@ -26,7 +26,8 @@ const CLI_TEST = "const assert = require('assert')\nconst { execFileSync } = req
 const CLI_PLAIN = "const { double } = require('./double.js')\nprocess.stdout.write(double(Number(process.argv[2])) + '\\n')\n"
 const CLI_STRICT = "const { double } = require('./double.js')\nconst n = Number(process.argv[2])\nif (!Number.isInteger(n)) { process.stderr.write('usage: cli <int>\\n'); process.exit(2) }\nprocess.stdout.write(double(n) + '\\n')\n"
 
-// opts: brokenTest, doubleWrongTimes, strayEdit, reviewFindsOnce, crashReview, cost, gaps, limitCli
+// opts: brokenTest, doubleWrongTimes, strayEdit, reviewFindsOnce, crashReview, cost, gaps, limitCli,
+// limitUnitReview, cliBreaksOnCorrection
 function fakeAgents(calls, opts = {}) {
   const count = {}
   const n = key => (count[key] = (count[key] ?? 0) + 1)
@@ -65,7 +66,10 @@ function fakeAgents(calls, opts = {}) {
         write(cwd, 'test/cli.test.js', CLI_TEST)
         return codexOut({ files: ['test/cli.test.js'], results: [], notes: 'fixed syntax' })
       }
-      if (node.startsWith('unit-review:')) return codexOut({ verdict: 'pass', reason: '', evidence: '', scope: '' })
+      if (node.startsWith('unit-review:')) {
+        if (opts.limitUnitReview && n('limitReview') === 1) throw new AgentError('Codex hit its usage limit at unit-review: You have hit your usage limit.', cwd, { tokens: 10, limited: true })
+        return codexOut({ verdict: 'pass', reason: '', evidence: '', scope: '' })
+      }
       if (node === 'review') {
         if (opts.crashReview && n('crash') === 1) throw new Error('network down')
         if (opts.reviewFindsOnce && n('review') === 1) {
@@ -99,7 +103,7 @@ function fakeAgents(calls, opts = {}) {
         const k = n('cli')
         if (opts.strayEdit && k === 1) write(cwd, 'README.md', 'stray edit outside scope\n')
         if (opts.strayEdit && k === 2) fs.rmSync(path.join(cwd, 'README.md'), { force: true })
-        write(cwd, 'src/cli.js', opts.reviewFindsOnce && k < 3 ? CLI_PLAIN : CLI_STRICT)
+        write(cwd, 'src/cli.js', opts.cliBreaksOnCorrection && k > 1 ? 'syntax error here(\n' : opts.reviewFindsOnce && k < 3 ? CLI_PLAIN : CLI_STRICT)
         return claudeOut({ summary: 'cli', handoff: 'src/cli.js', check_dispute: '' }, `sess-cli-${k}`)
       }
       if (node === 'walkthrough') return claudeOut({ walkthrough: 'node src/cli.js 6', uncovered: [] })
@@ -244,4 +248,25 @@ test('a usage limit pauses the run, and resume finishes it', { timeout: 300000 }
   assert.equal(done.status, 'awaiting-approval')
   assert.equal(done.units.cli.status, 'merged')
   assert.ok(!second.some(c => c.startsWith('max:unit:double')), 'merged work is kept')
+})
+
+test('a limit during a unit review resumes by judging the finished attempt, not by calling Max again', { timeout: 300000 }, async () => {
+  const project = freshProject()
+  await assert.rejects(newRun({ project, brief: 'Build a doubling CLI', agents: fakeAgents([], { limitUnitReview: true }), interactive: false }), /paused/)
+  const paused = runs().find(r => r.project === project)
+  assert.equal(paused.units.cli.status, 'paused')
+  assert.ok(paused.unitStates.cli.pendingGate, 'the finished attempt is saved')
+  const second = []
+  const done = await resume(paused.runId, { agents: fakeAgents(second), interactive: false })
+  assert.equal(done.units.cli.status, 'merged')
+  assert.ok(!second.some(c => c.startsWith('max:unit:cli')), 'Max was not paid again for finished work')
+  assert.ok(second.includes('codex:unit-review:cli'), 'only the review reran')
+})
+
+test('a failed integration correction leaves the unit merged and flagged, since its code ships', { timeout: 300000 }, async () => {
+  const project = freshProject()
+  const state = await newRun({ project, brief: 'Build a doubling CLI', agents: fakeAgents([], { reviewFindsOnce: true, cliBreaksOnCorrection: true }), interactive: false })
+  assert.equal(state.units.cli.status, 'merged')
+  assert.equal(state.units.cli.correction, 'failed')
+  assert.match(state.units.cli.reason, /integration correction failed/)
 })
