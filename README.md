@@ -113,6 +113,7 @@ Rules the harness always applies:
 10. Every node's output is saved. `dc resume <run>` reuses finished nodes, keeps merged and held units, and reopens unfinished units in their worktrees with their sessions and envelopes. A run whose process died shows as `interrupted` in `dc runs`; a run whose process is still alive cannot be resumed a second time (`-Force` overrides). Resuming with a larger budget (`dc resume <run> -BudgetUsd 10`) reopens the units and steps the old budget skipped.
 11. A provider usage limit is never retried and never counts as a verdict. When Codex hits its limit, Max runs Codex's nodes for the rest of the run with the same prompt and schema (read-only tools for the spec and split, the checks' allow and deny rules for nodes that write), and a review pass from Max counts only when every harness check is green; set `codexFallback` to `pause` to wait for Codex instead. When Pro hits its limit, Max takes Pro's nodes with the same inputs (the brief and verified summaries), unless `proFallback` is `pause`. A Max limit pauses the unit, nothing new starts, and the run stops with a message to resume once the limit resets. Resume reopens paused, skipped and blocked units and units held or failed only because an agent call or review step crashed. A worker attempt that finished before an interruption is judged again rather than redone. An unfinished integration fix is dropped on resume, because the integration review runs again and its findings decide what gets fixed. Merges into the integration branch run one at a time.
 12. The only human step is `ship`. Shipping takes merged work only; held, failed, blocked and skipped units are listed in the report, and when any stayed out, the commit message names only the units that shipped.
+13. Nodes ignore your personal instruction files. Claude nodes run with `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1` and get [node-rules.md](node-rules.md) plus the project's own `CLAUDE.md` as an appended system prompt; Codex nodes get node-rules.md at the top of the prompt, ahead of any `AGENTS.md`. So Max, Pro and Codex plan the same scope, and a rule written for interactive work (push when done, add a README section, install what is missing) never reaches a node. Your global files stay as they are.
 
 Limits and defaults (override in `<project>/.devcrew/config.json`):
 
@@ -130,6 +131,7 @@ Limits and defaults (override in `<project>/.devcrew/config.json`):
 | Codex effort | medium for spec, split, tests and unit review; high for integration review |
 | Codex or Pro usage limit | Max takes over its nodes (`codexFallback: max`, `proFallback: max`) |
 | Max effort / Pro effort | high / medium |
+| Personal instruction files | ignored by nodes (`globalInstructions: skip`; `keep` loads them) |
 | Timeouts (minutes) | Codex 25, Max 40, Pro 15, each check 10 |
 
 Run data (state, trace, node outputs, prompts, handoffs, report, worktrees) lives in `%LOCALAPPDATA%\DevCrew\runs\<run>`. Shipping history used for rollback rates lives in `%LOCALAPPDATA%\DevCrew\projects\<hash>`. Learned constraints live in the project at `.devcrew/constraints.md` and ship with the code.

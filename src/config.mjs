@@ -15,6 +15,9 @@ export const DEFAULTS = {
   codexFallback: 'max',
   // The same for Pro's nodes (acceptance, scenarios, walkthrough).
   proFallback: 'max',
+  // 'skip' runs every node on devcrew's node-rules.md and the project's CLAUDE.md instead of your
+  // global CLAUDE.md; 'keep' loads the global file as an interactive session would.
+  globalInstructions: 'skip',
   maxParallel: 2,
   unitAttempts: 3,
   replansPerUnit: 1,

@@ -75,6 +75,21 @@ export function shellNote(allowedTools = []) {
   return `\n\nShell: you may run single commands that start with ${tools.join(', ')}. A command with ;, &&, ||, |, $, @( or a redirect is refused, so run one plain command per call, and put multi-step logic in a script file inside the working directory. You cannot write files outside the working directory.`
 }
 
+// Personal instruction files (the global CLAUDE.md or AGENTS.md) are written for interactive work and
+// can add scope to a plan, such as README sections the brief never asked for. Every node gets
+// devcrew's own rules instead, plus the project's own CLAUDE.md, so Max, Pro and Codex plan alike.
+const RULES_FILE = new URL('../node-rules.md', import.meta.url)
+export function nodeRules(cwd, { withProject = true } = {}) {
+  const parts = [readText(RULES_FILE).trim()]
+  if (withProject) {
+    for (const rel of ['CLAUDE.md', path.join('.claude', 'CLAUDE.md')]) {
+      const text = cwd ? readText(path.join(cwd, rel)).trim() : ''
+      if (text) parts.push(`Project instructions, from the project's ${rel.split(path.sep).join('/')}:\n\n${text.slice(0, 20000)}`)
+    }
+  }
+  return parts.join('\n\n')
+}
+
 export const USAGE_LIMIT = /usage limit|rate[ _-]?limit|limit reached|hit your ([\w-]+ ){0,3}limit|out of (extra )?usage/i
 
 export class AgentError extends Error {
@@ -136,6 +151,12 @@ export function makeAgents({ cfg, trace }) {
   async function codex({ node, stageDir, cwd, prompt, schema, sandbox = 'read-only', effort = 'medium' }) {
     const schemaFile = path.join(stageDir, 'schema.json')
     const answerFile = path.join(stageDir, 'answer.json')
+    // Codex still reads its global AGENTS.md, so devcrew's rules lead the prompt and take precedence.
+    if (cfg.globalInstructions !== 'keep') prompt = `${nodeRules(cwd, { withProject: false })}
+
+These rules take precedence over any AGENTS.md.
+
+${prompt}`
     writeText(path.join(stageDir, 'request.txt'), prompt)
     writeText(schemaFile, JSON.stringify(schema))
     const args = ['exec', '--cd', cwd, '--skip-git-repo-check', '--sandbox', sandbox, '--json',
@@ -183,6 +204,13 @@ export function makeAgents({ cfg, trace }) {
     const model = account === 'pro' ? cfg.pro.model : cfg.max.model
     if (model) args.push('--model', model)
     const env = { ...OFFLINE_ENV, ...(account === 'pro' ? { CLAUDE_CONFIG_DIR: cfg.pro.configDir } : {}) }
+    if (cfg.globalInstructions !== 'keep') {
+      // Hides every CLAUDE.md, the project's too, so nodeRules passes the project's back in.
+      env.CLAUDE_CODE_DISABLE_CLAUDE_MDS = '1'
+      const rulesFile = path.join(stageDir, 'rules.md')
+      writeText(rulesFile, nodeRules(cwd))
+      args.push('--append-system-prompt-file', rulesFile)
+    }
     const timeoutMs = minutes(account === 'pro' ? cfg.timeoutMinutes.pro : cfg.timeoutMinutes.max)
     let spent = 0
     for (let attempt = 1; attempt <= 2; attempt++) {
