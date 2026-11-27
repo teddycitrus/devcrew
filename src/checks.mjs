@@ -84,7 +84,9 @@ export function classifyRed(check, { testFiles = [], owned = null } = {}) {
     const py = out.match(/No module named '([\w.]+)'/)
     const js = out.match(/Cannot find (?:module|package) '([^'.\/][^']*)'/)
     const name = py?.[1] ?? js?.[1]
-    if (name && !ownsModule(owned, name)) return { wrong: true, why: `a test dependency is not installed (${name})` }
+    // Node reports a missing absolute file the same way ("Cannot find module 'C:\...'"); that is a file, not a package.
+    const isPath = /^([a-z]:)?[\\/]/i.test(name ?? '')
+    if (name && !isPath && !ownsModule(owned, name)) return { wrong: true, why: `a test dependency is not installed (${name})` }
   }
   if (/collected 0 items|no tests ran|No tests found|Ran 0 tests|# tests 0\b/i.test(out) || check.code === 5) {
     return { wrong: true, why: 'the check runs no tests' }

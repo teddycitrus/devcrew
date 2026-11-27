@@ -31,6 +31,10 @@ test('b: checks failing for the wrong reason are told apart from a missing featu
   assert.equal(classifyRed(red("ModuleNotFoundError: No module named 'conv.units'"), plan).wrong, false, 'src/** may hold it')
   assert.equal(classifyRed(red("Error: Cannot find module 'lodash'"), plan).wrong, true)
   assert.equal(classifyRed(red("Error: Cannot find module '../lib/cli.js'"), plan).wrong, false)
+  // Node names a missing absolute file like a package; the owned feature file is a right reason.
+  assert.equal(classifyRed(red("Error: Cannot find module 'C:\\wt\\_integration\\lib\\cli.js'"), plan).wrong, false)
+  assert.equal(classifyRed(red("Error: Cannot find module '/tmp/wt/lib/cli.js'"), plan).wrong, false)
+  assert.equal(classifyRed(red("Error: Cannot find module 'C:\\wt\\tests\\test_x.py'"), plan).wrong, true, 'a missing test file is still wrong')
 })
 
 test('test file recognition', () => {
