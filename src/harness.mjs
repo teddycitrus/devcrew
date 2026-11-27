@@ -60,7 +60,7 @@ export function runProcess([file, ...pre], args, { cwd, input, env, timeoutMs } 
 }
 
 // Provider quota messages. A call that hits one cannot succeed on retry; the run pauses instead.
-export const USAGE_LIMIT = /usage limit|rate[ _-]?limit|limit reached|hit your (usage )?limit|out of (extra )?usage/i
+export const USAGE_LIMIT = /usage limit|rate[ _-]?limit|limit reached|hit your ([\w-]+ ){0,3}limit|out of (extra )?usage/i
 
 export class AgentError extends Error {
   constructor(message, stage, { tokens = 0, costUsd = 0, limited = false } = {}) {

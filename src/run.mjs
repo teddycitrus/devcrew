@@ -145,6 +145,7 @@ async function execute({ state, agents: injected, interactive, ask }) {
   // Once Codex hits its usage limit, Max runs Codex's nodes with the same prompt and schema:
   // read-only nodes get read-only tools, writing nodes get the allow and deny rules of the checks.
   let codexDown = null
+  let proDown = null
   let fallbackChecks = []
   const viaMax = async a => {
     const write = a.sandbox === 'workspace-write'
@@ -172,8 +173,17 @@ async function execute({ state, agents: injected, interactive, ask }) {
       return r
     },
     claude: async a => {
+      if (a.account === 'pro' && proDown) a = { ...a, account: 'max' }
       let r
-      try { r = await raw.claude(a) } catch (err) { trace.usage({ node: a.node, costUsd: err.costUsd ?? 0 }); throw err }
+      try { r = await raw.claude(a) } catch (err) {
+        trace.usage({ node: a.node, costUsd: err.costUsd ?? 0 })
+        if (!(err.limited && a.account === 'pro' && cfg.proFallback === 'max')) throw err
+        // Pro's nodes get only the brief and verified summaries, so Max can take them unchanged.
+        proDown = err.message
+        trace.log({ node: 'pro-fallback', at: a.node, reason: err.message })
+        say('Pro hit its usage limit, so Max runs Pro\'s nodes for the rest of this run.')
+        return agents.claude({ ...a, account: 'max' })
+      }
       trace.usage({ node: a.node, costUsd: r.costUsd ?? 0 })
       return r
     },

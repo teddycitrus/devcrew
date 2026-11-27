@@ -28,7 +28,7 @@ const CLI_STRICT = "const { double } = require('./double.js')\nconst n = Number(
 
 // opts: brokenTest, doubleWrongTimes, strayEdit, reviewFindsOnce, crashReview, cost, gaps, limitCli,
 // limitUnitReview, cliBreaksOnCorrection, doubleAlwaysWrong, reviewFindsTestGap, reviewFindsNew, limitFix,
-// ownsTestConfig, missingDep, unitFixture, codexLimitFrom
+// ownsTestConfig, missingDep, unitFixture, codexLimitFrom, proLimitFrom
 function fakeAgents(calls, opts = {}) {
   const count = {}
   const n = key => (count[key] = (count[key] ?? 0) + 1)
@@ -122,6 +122,10 @@ function fakeAgents(calls, opts = {}) {
     },
     async claude({ node, account, cwd, resume: session, prompt, tools, allowedTools, disallowedTools }) {
       calls.push(`${account}:${node}${session ? ':resume' : ''}`)
+      if (opts.proLimitFrom && account === 'pro' && (count.proDown || node === opts.proLimitFrom)) {
+        count.proDown = 1
+        throw new AgentError(`Pro failed at ${node} (exit 1): You've hit your 5-hour limit · resets 12:20pm (America/Toronto)`, cwd, { costUsd: 0, limited: true })
+      }
       if (account === 'max' && /^(spec|split|tests|tests-fix|tests-revise|review|replan|unit-review:)/.test(node)) {
         prompts[`max-for-codex:${node}`] = { tools, allowedTools, disallowedTools }
         const r = await this.codexWork({ node, cwd, prompt })
@@ -287,6 +291,8 @@ test('a usage limit pauses the run, and resume finishes it', { timeout: 300000 }
     "You've hit your usage limit. Upgrade to Pro or try again at 6:01 AM.",
     'Claude AI usage limit reached|1764240000',
     'Rate limit exceeded',
+    "You've hit your 5-hour limit · resets 12:20pm (America/Toronto)",
+    "You've hit your weekly Opus limit",
   ]) assert.match(msg, USAGE_LIMIT, msg)
   assert.doesNotMatch('AssertionError: expected 12, got 18', USAGE_LIMIT)
 
@@ -421,4 +427,14 @@ test('when Codex hits its limit, Max runs the rest of Codex\'s nodes and the run
   // With codexFallback "pause", the same limit pauses the run instead.
   const project = pausingProject()
   await assert.rejects(newRun({ project, brief: 'Build a doubling CLI', agents: fakeAgents([], { codexLimitFrom: 'tests' }), interactive: false }), /paused|usage limit/)
+})
+
+test('when Pro hits its limit, Max runs Pro\'s nodes and the walkthrough is still written', { timeout: 300000 }, async () => {
+  const calls = []
+  const state = await newRun({ project: freshProject(), brief: 'Build a doubling CLI', agents: fakeAgents(calls, { proLimitFrom: 'scenarios' }), interactive: false })
+  assert.equal(state.status, 'awaiting-approval')
+  assert.ok(calls.includes('pro:acceptance') && calls.includes('max:scenarios') && calls.includes('max:walkthrough'))
+  assert.ok(!calls.includes('pro:walkthrough'), 'Pro is not called again once it is down')
+  const report = fs.readFileSync(path.join(home, 'runs', state.runId, 'report.md'), 'utf8')
+  assert.doesNotMatch(report, /Pro was unavailable/)
 })

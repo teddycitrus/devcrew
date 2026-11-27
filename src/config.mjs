@@ -13,6 +13,8 @@ export const DEFAULTS = {
   // When Codex hits its usage limit, Max runs Codex's nodes for the rest of the run ('max'),
   // or the run pauses until the limit resets ('pause').
   codexFallback: 'max',
+  // The same for Pro's nodes (acceptance, scenarios, walkthrough).
+  proFallback: 'max',
   maxParallel: 2,
   unitAttempts: 3,
   replansPerUnit: 1,
