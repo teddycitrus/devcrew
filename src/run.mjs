@@ -333,6 +333,17 @@ async function execute({ state, agents: injected, interactive, ask }) {
     // The unit graph. Each unit loops inside its own node; the gate decides; merges are code.
     state.known ??= [...plan.units]
     const known = state.known
+    // A file the test writer wrote is a check now. A unit that also owned it could never
+    // change it (the scope check forbids it), so ownership goes to the test writer.
+    for (const u of new Set([...known, ...plan.units, ...(state.graph ?? [])])) {
+      const lost = (u.owns ?? []).filter(p => protectedFiles.includes(p))
+      if (!lost.length) continue
+      u.owns = u.owns.filter(p => !lost.includes(p))
+      if (!known.includes(u)) continue
+      trace.log({ node: `disown:${u.id}`, files: lost })
+      say(`  ${u.id} no longer owns ${lost.join(', ')}: the test writer wrote it, so it is a check.`)
+    }
+    save()
     const unitState = state.unitStates
     const learnLog = state.learn
 
@@ -708,7 +719,7 @@ async function execute({ state, agents: injected, interactive, ask }) {
       say('Pro is writing the walkthrough while Max derives constraints for future runs.')
       ;[walk, learned] = await Promise.all([
         node('06-walkthrough', dir => agents.claude({
-          node: 'walkthrough', stageDir: dir, account: 'pro', cwd: dir, prompt: P.walkthrough({ brief, specOut, criteria, summary }),
+          node: 'walkthrough', stageDir: dir, account: 'pro', cwd: dir, prompt: P.walkthrough({ brief, specOut, criteria, summary, verification: review?.criteria ?? [] }),
           schema: S.WALKTHROUGH, tools: '', effort: cfg.pro.effort,
         }).then(r => r.answer)).catch(err => { if (err.limited) pause(err); return { walkthrough: `Pro was unavailable: ${err.message}`, uncovered: [] } }),
         learnable
@@ -726,9 +737,10 @@ async function execute({ state, agents: injected, interactive, ask }) {
 
     // Report, then the one human step.
     const money = v => `$${(v ?? 0).toFixed(2)}`
+    const cell = v => String(v ?? '').replace(/\|/g, '/').replace(/\r?\n/g, ' ')
     const unitsTable = known.map(u => {
       const s = state.units[u.id] ?? { status: 'not run', attempts: 0, reason: '' }
-      return `| ${u.id} | ${u.lane} | ${s.status} | ${s.attempts ?? 0} | ${s.diffLines ?? 0} | ${s.turns ?? 0} | ${money(s.costUsd)} | ${String(s.reason ?? '').replace(/\|/g, '/').replace(/\n/g, ' ')} |`
+      return `| ${u.id} | ${u.lane} | ${s.status} | ${s.attempts ?? 0} | ${s.diffLines ?? 0} | ${s.turns ?? 0} | ${money(s.costUsd)} | ${cell(s.reason)} |`
     })
     const diffstat = await git(project, 'diff', '--stat', base, state.branch)
     const report = [
@@ -748,6 +760,12 @@ async function execute({ state, agents: injected, interactive, ask }) {
       '## Walkthrough',
       '',
       walk.walkthrough,
+      '',
+      '## Verification by criterion',
+      '',
+      review?.criteria?.length
+        ? ['| Status | Criterion | How |', '| --- | --- | --- |', ...review.criteria.map(v => `| ${v.status} | ${cell(v.criterion)} | ${cell(v.how)} |`)].join('\n')
+        : '(not reported)',
       '',
       '## Acceptance criteria not covered',
       '',

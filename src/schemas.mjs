@@ -69,6 +69,7 @@ export const REVIEW = obj({
   findings: { type: 'array', items: obj({ unit: str, reason: str, evidence: str, scope: str, files: strs }) },
   optional_polish: strs,
   user_facing_summary: str,
+  criteria: { type: 'array', items: obj({ criterion: str, status: { type: 'string', enum: ['verified', 'failed', 'unverified'] }, how: str }) },
 })
 
 export const WALKTHROUGH = obj({

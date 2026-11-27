@@ -27,7 +27,8 @@ const CLI_PLAIN = "const { double } = require('./double.js')\nprocess.stdout.wri
 const CLI_STRICT = "const { double } = require('./double.js')\nconst n = Number(process.argv[2])\nif (!Number.isInteger(n)) { process.stderr.write('usage: cli <int>\\n'); process.exit(2) }\nprocess.stdout.write(double(n) + '\\n')\n"
 
 // opts: brokenTest, doubleWrongTimes, strayEdit, reviewFindsOnce, crashReview, cost, gaps, limitCli,
-// limitUnitReview, cliBreaksOnCorrection, doubleAlwaysWrong, reviewFindsTestGap, reviewFindsNew, limitFix
+// limitUnitReview, cliBreaksOnCorrection, doubleAlwaysWrong, reviewFindsTestGap, reviewFindsNew, limitFix,
+// ownsTestConfig
 function fakeAgents(calls, opts = {}) {
   const count = {}
   const n = key => (count[key] = (count[key] ?? 0) + 1)
@@ -51,7 +52,7 @@ function fakeAgents(calls, opts = {}) {
         return codexOut({
           units: [
             unit('double', { lens: 'arithmetic' }),
-            unit('cli', { lane: 'wide', lens: 'command line contract', depends_on: [{ unit: 'double', consumes: bad ? '' : 'double(n) exported from src/double.js' }] }),
+            unit('cli', { lane: 'wide', lens: 'command line contract', ...(opts.ownsTestConfig ? { owns: ['src/cli.js', 'requirements-test.txt'] } : {}), depends_on: [{ unit: 'double', consumes: bad ? '' : 'double(n) exported from src/double.js' }] }),
             unit('migrate', { lane: 'hard', lens: 'data', owns: ['db/schema.sql'], checks: [{ name: 'm', command: 'exit 1' }] }),
           ],
           test_files: ['test/double.test.js', 'test/cli.test.js'], rationale: 'Core function, then the CLI that reads it.',
@@ -59,6 +60,7 @@ function fakeAgents(calls, opts = {}) {
       }
       if (node === 'tests') {
         write(cwd, 'test/double.test.js', DOUBLE_TEST)
+        if (opts.ownsTestConfig) write(cwd, 'requirements-test.txt', 'none\n')
         write(cwd, 'test/cli.test.js', opts.brokenTest ? "const assert = require('assert'\nassert.ok(\n" : CLI_TEST)
         return codexOut({ files: ['test/double.test.js', 'test/cli.test.js'], results: [], notes: '' })
       }
@@ -100,6 +102,7 @@ function fakeAgents(calls, opts = {}) {
         return codexOut({
           verdict: 'pass', checks: [{ command: 'node src/cli.js 6', outcome: 'printed 12' }], findings: [],
           optional_polish: ['add --help'], user_facing_summary: 'Run node src/cli.js 6 to print 12. Invalid input exits 2.',
+          criteria: [{ criterion: 'cli 6 prints 12', status: 'verified', how: 'node src/cli.js 6 printed 12' }],
         })
       }
       if (node === 'replan') {
@@ -320,13 +323,18 @@ test('a unit that fails the same way twice is replanned, and its dependents wait
 test('a finding about the checks goes back to the test writer, not to a worker that may not change tests', { timeout: 300000 }, async () => {
   const project = freshProject()
   const calls = []
-  const state = await newRun({ project, brief: 'Build a doubling CLI', agents: fakeAgents(calls, { reviewFindsTestGap: true }), interactive: false })
+  const agents = fakeAgents(calls, { reviewFindsTestGap: true })
+  const state = await newRun({ project, brief: 'Build a doubling CLI', agents, interactive: false })
   assert.equal(state.review, 'pass')
   assert.ok(calls.includes('codex:tests-revise'))
   assert.ok(!calls.some(c => /max:unit:(fix-|cli:resume)/.test(c)), 'no worker was asked to change a protected test')
   assert.ok(!state.known.some(k => k.id.startsWith('fix-')))
   const test = execFileSync('git', ['show', `${state.branch}:test/cli.test.js`], { cwd: project, encoding: 'utf8' })
   assert.match(test, /'abc'/, 'the revised check is on the integration branch')
+  const report = fs.readFileSync(path.join(home, 'runs', state.runId, 'report.md'), 'utf8')
+  assert.match(report, /\| verified \| cli 6 prints 12 \| node src\/cli\.js 6 printed 12 \|/)
+  const walk = Object.entries(agents.prompts).find(([k]) => k.startsWith('walkthrough#'))[1]
+  assert.match(walk, /\[verified\] cli 6 prints 12: node src\/cli\.js 6 printed 12/, 'Pro judges coverage against per-criterion evidence')
 })
 
 test('a fix unit reopened by resume is dropped when the integration review runs again', { timeout: 300000 }, async () => {
@@ -339,4 +347,15 @@ test('a fix unit reopened by resume is dropped when the integration review runs 
   assert.ok(!done.known.some(k => k.id === 'fix-1-1'), 'the stale fix unit is gone')
   const report = fs.readFileSync(path.join(home, 'runs', done.runId, 'report.md'), 'utf8')
   assert.doesNotMatch(report, /fix-1-1/)
+})
+
+test('a file the test writer wrote leaves the owning unit, so its brief never contradicts itself', { timeout: 300000 }, async () => {
+  const project = freshProject()
+  const agents = fakeAgents([], { ownsTestConfig: true })
+  const state = await newRun({ project, brief: 'Build a doubling CLI', agents, interactive: false })
+  assert.equal(state.units.cli.status, 'merged')
+  assert.deepEqual(state.known.find(k => k.id === 'cli').owns, ['src/cli.js'])
+  assert.ok(state.protectedFiles.includes('requirements-test.txt'))
+  const brief = Object.entries(agents.prompts).find(([k]) => k.startsWith('unit:cli#'))[1]
+  assert.doesNotMatch(brief.split(/must not change/i)[0], /requirements-test\.txt/, 'not listed as a file it may change')
 })

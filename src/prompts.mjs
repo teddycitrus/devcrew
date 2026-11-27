@@ -304,6 +304,8 @@ Verdicts:
 
 user_facing_summary: verified behavior, how to run it, limitations. It goes to a separate account, so include no source code, logs or credentials.
 
+criteria: one entry per acceptance criterion below, in the same order, with the criterion text, a status and how. status is verified when a command you ran shows the criterion holds, failed when one shows it does not, unverified when you could not check it. how is one plain sentence naming the command and what you observed. It also goes to the separate account, so no source code, logs or credentials.
+
 Review round ${round}.
 
 Original request:
@@ -327,7 +329,7 @@ ${checkResults.map(c => `- ${c.ok ? 'GREEN' : 'RED'} ${c.command}${c.ok ? '' : `
 ${SHELL}`
 }
 
-export function walkthrough({ brief, specOut, criteria, summary }) {
+export function walkthrough({ brief, specOut, criteria, summary, verification = [] }) {
   return `You write the final quickstart for the intended user. You cannot see the project files, so do not look for them. The verified report below is the source of truth.
 
 Original request:
@@ -342,9 +344,12 @@ ${list(criteria)}
 Verified outcomes and limitations:
 ${summary}
 
+Verification per criterion, from the reviewer who ran the commands:
+${verification.length ? verification.map(v => `- [${v.status}] ${v.criterion}: ${v.how}`).join('\n') : '(none reported)'}
+
 Return:
 - walkthrough: a concise quickstart or demo script with exact run steps when the report gives them, and material limitations. Describe only verified behavior. Mark polish ideas as optional.
-- uncovered: each acceptance criterion the verified outcomes do not cover. Empty when all are covered.`
+- uncovered: each acceptance criterion that is not verified: marked failed or unverified, missing from the list above, or marked verified although the observation given does not show it. Empty when all are covered.`
 }
 
 export function learn({ corrections, replans, findings, constraints }) {
