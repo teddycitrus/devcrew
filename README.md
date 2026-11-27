@@ -9,7 +9,7 @@ dc new "Build a CLI that converts CSV to JSON and errors on bad rows"   # curren
 dc new -Folder my-app                                                  # new folder, asks for the idea
 dc new -BudgetUsd 3 -BudgetCodexTokens 500000 "..."                    # cap the run's spend
 dc runs                                                                # recent runs
-dc resume <run>                                                        # continue a failed or interrupted run
+dc resume <run> [-Force] [-BudgetUsd n] [-BudgetCodexTokens n]          # continue a run, or reopen skipped work
 dc trace <run>                                                         # nodes, attempts, gate decisions, cost
 dc ship <run>                                                          # squash the run onto your branch
 dc drop <run>                                                          # discard its branches and worktrees
@@ -108,7 +108,7 @@ Rules the harness always applies:
 7. Every verdict changes what runs next: a return gets a new envelope, a repeated failure stops the retries and replans, a hold waits for you.
 8. Rollback history is per unit: a shipped unit counts as rolled back when its run was reverted or every file it changed is back to its pre-ship content. Similar past units (same lane, overlapping or same-folder ownership) are preferred over the lane as a whole.
 9. Once the budget is reached no new unit, replan, correction, review or learning step starts; running units finish, and the report lists what was skipped.
-10. Every node's output is saved. `dc resume <run>` reuses finished nodes, keeps merged and held units, and reopens unfinished units in their worktrees with their sessions and envelopes. A run whose process died shows as `interrupted` in `dc runs`; a run whose process is still alive cannot be resumed a second time (`-Force` overrides).
+10. Every node's output is saved. `dc resume <run>` reuses finished nodes, keeps merged and held units, and reopens unfinished units in their worktrees with their sessions and envelopes. A run whose process died shows as `interrupted` in `dc runs`; a run whose process is still alive cannot be resumed a second time (`-Force` overrides). Resuming with a larger budget (`dc resume <run> -BudgetUsd 10`) reopens the units and steps the old budget skipped.
 11. The only human step is `ship`. Shipping takes merged work only; held, failed, blocked and skipped units are listed in the report.
 
 Limits and defaults (override in `<project>/.devcrew/config.json`):

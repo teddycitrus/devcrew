@@ -98,10 +98,20 @@ export async function newRun({ project, brief, agents, interactive = process.std
 
 // Continue a failed or interrupted run. Finished nodes come back from their saved outputs;
 // units keep their worktrees, sessions, returns and attempt history.
-export async function resume(runId, { agents, interactive = process.stdin.isTTY, ask, force = false } = {}) {
+// A larger budget reopens work the old budget skipped, even on a run that already finished.
+export async function resume(runId, { agents, interactive = process.stdin.isTTY, ask, force = false, budget } = {}) {
   const state = loadState(runId)
   if (state.status === 'shipped' || state.status === 'dropped') throw new Error(`Run ${runId} is ${state.status}; there is nothing to resume.`)
-  if (state.status === 'awaiting-approval') {
+  if (budget) {
+    state.budget = { ...(state.budget ?? {}), ...budget }
+    say(`Budget for ${runId} is now ${JSON.stringify(state.budget)}.`)
+  }
+  const reopen = Object.entries(state.units ?? {}).filter(([, u]) => u.status === 'skipped' || u.status === 'blocked').map(([id]) => id)
+  if (state.status === 'awaiting-approval' && budget && (reopen.length || state.skipped?.length)) {
+    for (const id of reopen) delete state.units[id]
+    state.skipped = []
+    say(`Reopening ${reopen.length ? reopen.join(', ') : 'the skipped steps'} under the new budget.`)
+  } else if (state.status === 'awaiting-approval') {
     say(readText(path.join(runDirOf(runId), 'report.md')))
     say(`Run ${runId} already finished. Ship it with devcrew ship ${runId}.`)
     return state

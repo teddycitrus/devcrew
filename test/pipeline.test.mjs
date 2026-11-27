@@ -194,6 +194,16 @@ test('e: the run budget stops new work and reports what was skipped', { timeout:
   assert.ok(state.skipped.some(s => /budget reached/.test(s)))
   const report = fs.readFileSync(path.join(home, 'runs', state.runId, 'report.md'), 'utf8')
   assert.match(report, /## Skipped[\s\S]*cap/)
+
+  // A larger budget reopens what the old one skipped, reusing every finished node.
+  const later = []
+  const done = await resume(state.runId, { agents: fakeAgents(later, { cost: 0.03 }), interactive: false, budget: { claudeUsd: 5 } })
+  assert.equal(done.status, 'awaiting-approval')
+  assert.equal(done.units.double.status, 'merged')
+  assert.equal(done.units.cli.status, 'merged')
+  assert.equal(done.review, 'pass')
+  assert.deepEqual(done.skipped, [])
+  for (const paid of ['codex:spec', 'codex:split', 'codex:tests']) assert.ok(!later.includes(paid), `${paid} came from cache`)
 })
 
 test('a: a dead run shows as interrupted, and a live one cannot be resumed twice', async () => {

@@ -6,7 +6,9 @@ import { say } from './util.mjs'
 
 const HELP = `devcrew new [brief] [--folder <dir>] [--budget-usd <n>] [--budget-codex-tokens <n>]
                                        Build from one brief, then ask you to ship it.
-devcrew resume <run> [--force]         Continue a failed or interrupted run.
+devcrew resume <run> [--force] [--budget-usd <n>] [--budget-codex-tokens <n>]
+                                       Continue a failed or interrupted run. A larger budget
+                                       also reopens units and steps the old one skipped.
 devcrew trace <run>                    Show the path a run took: nodes, attempts, gates, cost.
 devcrew ship <run>                     Squash the run's merged work onto your branch.
 devcrew drop <run>                     Discard the run's branches and worktrees.
@@ -24,6 +26,13 @@ function parse(argv) {
     else out._.push(a)
   }
   return out
+}
+
+function budgetOf(args) {
+  const budget = {}
+  if (Number.isFinite(args.budgetUsd)) budget.claudeUsd = args.budgetUsd
+  if (Number.isFinite(args.budgetTokens)) budget.codexTokens = args.budgetTokens
+  return Object.keys(budget).length ? budget : undefined
 }
 
 async function ask(question) {
@@ -45,12 +54,9 @@ async function main() {
     let brief = rest.join(' ').trim()
     if (!brief) brief = (await ask('What should we build? ')).trim()
     if (!brief) throw new Error('Enter a brief to start.')
-    const budget = {}
-    if (Number.isFinite(args.budgetUsd)) budget.claudeUsd = args.budgetUsd
-    if (Number.isFinite(args.budgetTokens)) budget.codexTokens = args.budgetTokens
-    await newRun({ project, brief, ask, budget: Object.keys(budget).length ? budget : undefined })
+    await newRun({ project, brief, ask, budget: budgetOf(args) })
   } else if (command === 'resume') {
-    await resume(needRun(), { ask, force: Boolean(args.force) })
+    await resume(needRun(), { ask, force: Boolean(args.force), budget: budgetOf(args) })
   } else if (command === 'trace') {
     say(traceSummary(needRun()))
   } else if (command === 'ship') {
