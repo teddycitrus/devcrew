@@ -120,7 +120,12 @@ async function execute({ state, agents: injected, interactive, ask }) {
   const raw = injected ?? makeAgents({ cfg, trace })
   // Harness: every call is metered in one place, so faked and real agents count the same way.
   const agents = {
-    codex: async a => { const r = await raw.codex(a); trace.usage({ node: a.node, tokens: r.tokens ?? 0 }); return r },
+    codex: async a => {
+      let r
+      try { r = await raw.codex(a) } catch (err) { trace.usage({ node: a.node, tokens: err.tokens ?? 0 }); throw err }
+      trace.usage({ node: a.node, tokens: r.tokens ?? 0 })
+      return r
+    },
     claude: async a => { const r = await raw.claude(a); trace.usage({ node: a.node, costUsd: r.costUsd ?? 0 }); return r },
   }
   const save = () => writeJson(path.join(runDir, 'state.json'), state)

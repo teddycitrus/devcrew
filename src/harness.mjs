@@ -3,6 +3,7 @@ import path from 'node:path'
 import { spawn, execFileSync } from 'node:child_process'
 import { ensureDir, isWindows, readText, tail, writeText } from './util.mjs'
 import { usageFromTrace } from './budget.mjs'
+import { subagentTokens } from './codexUsage.mjs'
 
 const resolved = new Map()
 
@@ -59,9 +60,10 @@ export function runProcess([file, ...pre], args, { cwd, input, env, timeoutMs } 
 }
 
 export class AgentError extends Error {
-  constructor(message, stage) {
+  constructor(message, stage, tokens = 0) {
     super(`${message} See ${stage}`)
     this.stage = stage
+    this.tokens = tokens
   }
 }
 
@@ -89,10 +91,12 @@ export class Trace {
 function parseCodexEvents(text) {
   const commands = []
   let tokens = 0
+  let threadId = null
   for (const line of text.split(/\r?\n/)) {
     if (!line.trim()) continue
     let ev
     try { ev = JSON.parse(line.replace(/^﻿/, '')) } catch { continue }
+    if (ev.type === 'thread.started') threadId = ev.thread_id
     if (ev.type === 'item.completed' && ev.item?.type === 'command_execution') {
       commands.push({ command: ev.item.command, exitCode: ev.item.exit_code })
     }
@@ -100,7 +104,7 @@ function parseCodexEvents(text) {
       tokens += (ev.usage.input_tokens ?? 0) + (ev.usage.output_tokens ?? 0)
     }
   }
-  return { commands, tokens }
+  return { commands, tokens, threadId }
 }
 
 export function makeAgents({ cfg, trace }) {
@@ -115,21 +119,27 @@ export function makeAgents({ cfg, trace }) {
       '--output-schema', schemaFile, '-o', answerFile, '-c', `model_reasoning_effort="${effort}"`]
     if (cfg.codex.model) args.push('-m', cfg.codex.model)
     args.push('-')
+    let used = 0
     for (let attempt = 1; attempt <= 2; attempt++) {
       const started = Date.now()
       try { fs.rmSync(answerFile, { force: true }) } catch { /* fine */ }
       const r = await runProcess(resolveCli('codex'), args, { cwd, input: prompt, timeoutMs: minutes(cfg.timeoutMinutes.codex) })
       writeText(path.join(stageDir, 'events.jsonl'), r.stdout)
       writeText(path.join(stageDir, 'stderr.log'), r.stderr)
-      const { commands, tokens } = parseCodexEvents(r.stdout)
+      const parsed = parseCodexEvents(r.stdout)
+      const { commands } = parsed
+      // Subagents Codex spawns are billed too, but only their parent shows up in --json.
+      const spawned = subagentTokens(parsed.threadId, { since: started })
+      const tokens = parsed.tokens + spawned
+      used += tokens
       const ok = r.code === 0 && fs.existsSync(answerFile)
-      trace.log({ node, agent: 'codex', attempt, ok, ms: Date.now() - started, tokens, effort, timedOut: r.timedOut })
+      trace.log({ node, agent: 'codex', attempt, ok, ms: Date.now() - started, tokens, subagentTokens: spawned, effort, timedOut: r.timedOut })
       if (ok) {
         try {
-          return { answer: JSON.parse(readText(answerFile)), commands, tokens }
+          return { answer: JSON.parse(readText(answerFile)), commands, tokens: used }
         } catch { /* malformed answer: retry */ }
       }
-      if (attempt === 2) throw new AgentError(`Codex failed at ${node} (exit ${r.code}${r.timedOut ? ', timed out' : ''}).`, stageDir)
+      if (attempt === 2) throw new AgentError(`Codex failed at ${node} (exit ${r.code}${r.timedOut ? ', timed out' : ''}).`, stageDir, used)
     }
   }
 

@@ -162,3 +162,28 @@ test('measure the path: trace summary counts nodes, attempts, gates and cost', (
   assert.equal(s.gates[1].decision, 'merge')
   assert.match(formatTraceSummary(s), /a #2: merge/)
 })
+
+test('e: Codex subagent tokens are metered from its session files', async () => {
+  const { descendantTokens, subagentTokens } = await import('../src/codexUsage.mjs')
+  const metas = [
+    { id: 'root', parent: null, tokens: 100 },
+    { id: 'a', parent: 'root', tokens: 10 },
+    { id: 'b', parent: 'a', tokens: 5 },
+    { id: 'other', parent: 'elsewhere', tokens: 999 },
+  ]
+  assert.equal(descendantTokens(metas, 'root'), 15, 'children and grandchildren, not the root, not strangers')
+  const fs = await import('node:fs')
+  const os = await import('node:os')
+  const path = await import('node:path')
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-sessions-'))
+  const day = path.join(root, '2026', '11', '27')
+  fs.mkdirSync(day, { recursive: true })
+  const meta = (id, parent) => JSON.stringify({ type: 'session_meta', payload: { id, source: parent ? { subagent: { thread_spawn: { parent_thread_id: parent } } } : 'exec' } })
+  const usage = n => JSON.stringify({ type: 'event_msg', payload: { info: { total_token_usage: { input_tokens: n - 1, total_tokens: n } } } })
+  fs.writeFileSync(path.join(day, 'rollout-root.jsonl'), [meta('t1'), usage(500)].join('\n'))
+  fs.writeFileSync(path.join(day, 'rollout-kid.jsonl'), [meta('t2', 't1'), usage(20), usage(26)].join('\n'))
+  fs.writeFileSync(path.join(day, 'broken.jsonl'), '{not json')
+  assert.equal(subagentTokens('t1', { root }), 26, 'the last running total of each child')
+  assert.equal(subagentTokens(null, { root }), 0)
+  assert.equal(subagentTokens('t1', { root: path.join(root, 'missing') }), 0)
+})
