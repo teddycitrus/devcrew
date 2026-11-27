@@ -24,6 +24,13 @@ test('b: checks failing for the wrong reason are told apart from a missing featu
   assert.equal(classifyRed(red("Error: Cannot find module '../src/double.js'"), tf).wrong, false)
   assert.equal(classifyRed(red('AssertionError: assert 18 == 12'), tf).wrong, false)
   assert.equal(classifyRed({ ok: true }, tf).wrong, false)
+  // A module no unit will write is a missing dependency, not a missing feature.
+  const plan = { testFiles: ['tests/test_x.py'], owned: ['double.py', 'src/conv/**', 'lib/cli.js'] }
+  assert.match(classifyRed(red("ModuleNotFoundError: No module named 'hypothesis'"), plan).why, /dependency is not installed \(hypothesis\)/)
+  assert.equal(classifyRed(red("ModuleNotFoundError: No module named 'double'"), plan).wrong, false)
+  assert.equal(classifyRed(red("ModuleNotFoundError: No module named 'conv.units'"), plan).wrong, false, 'src/** may hold it')
+  assert.equal(classifyRed(red("Error: Cannot find module 'lodash'"), plan).wrong, true)
+  assert.equal(classifyRed(red("Error: Cannot find module '../lib/cli.js'"), plan).wrong, false)
 })
 
 test('test file recognition', () => {

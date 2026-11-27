@@ -67,7 +67,7 @@ const SOURCE_PATH = /[\w.\-\\/:]*[\w-]+\.(?:py|js|mjs|cjs|ts|tsx|jsx|rb|go|rs|ja
 
 // Code node: before any work, a check should fail because the feature is missing. A check that
 // fails because the test itself is broken can never go green, so it goes back to the test writer.
-export function classifyRed(check, { testFiles = [] } = {}) {
+export function classifyRed(check, { testFiles = [], owned = null } = {}) {
   if (check.ok) return { wrong: false, why: 'green' }
   const out = String(check.output ?? '')
   const isTest = p => TEST_FILE.test(p) || testFiles.some(t => normalizeSlash(p).toLowerCase().endsWith(normalizeSlash(t).toLowerCase()))
@@ -78,6 +78,13 @@ export function classifyRed(check, { testFiles = [] } = {}) {
   }
   if (/No module named '?(pytest|unittest|nose2?)'?|Cannot find (module|package) '(node:test|vitest|jest|mocha|chai)'/i.test(out)) {
     return { wrong: true, why: 'the test framework itself is not installed' }
+  }
+  // A module nobody in the plan will write is a dependency the environment lacks, not a missing feature.
+  if (owned) {
+    const py = out.match(/No module named '([\w.]+)'/)
+    const js = out.match(/Cannot find (?:module|package) '([^'.\/][^']*)'/)
+    const name = py?.[1] ?? js?.[1]
+    if (name && !ownsModule(owned, name)) return { wrong: true, why: `a test dependency is not installed (${name})` }
   }
   if (/collected 0 items|no tests ran|No tests found|Ran 0 tests|# tests 0\b/i.test(out) || check.code === 5) {
     return { wrong: true, why: 'the check runs no tests' }
@@ -91,6 +98,18 @@ export function classifyRed(check, { testFiles = [] } = {}) {
     return { wrong: true, why: 'the check command is malformed' }
   }
   return { wrong: false, why: 'fails because the feature is missing' }
+}
+
+// Could any owned path provide this module? foo.bar matches foo.py, src/foo/bar.py, lib/foo/**.
+// A wildcard at or just under the top (**, *.py, src/**) might hold anything, so it counts.
+export function ownsModule(owned, name) {
+  const top = (String(name).split(/[./]/).filter(Boolean)[0] ?? '').toLowerCase().replace(/^@/, '')
+  return owned.some(o => {
+    const segs = normalizeSlash(o).toLowerCase().split('/').filter(Boolean)
+    const wild = segs.findIndex(s => s.includes('*'))
+    if (wild !== -1 && wild <= 1) return true
+    return segs.map(s => s.replace(/\.(py|js|mjs|cjs|ts|tsx|jsx)$/, '')).includes(top)
+  })
 }
 
 function normalizeSlash(p) {

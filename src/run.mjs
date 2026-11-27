@@ -270,7 +270,7 @@ async function execute({ state, agents: injected, interactive, ask }) {
       for (const u of plan.units.filter(x => x.lane !== 'hard')) {
         for (const c of await runChecks(integ, u.checks, checkOpts)) {
           if (c.ok) { say(`  Note: ${u.id}'s check "${c.command}" passes before any work, so it cannot fail it.`); continue }
-          const verdict = classifyRed(c, { testFiles: protectedFiles })
+          const verdict = classifyRed(c, { testFiles: protectedFiles, owned: plan.units.flatMap(x => x.owns) })
           if (verdict.wrong) problems.push({ unit: u.id, command: c.command, why: verdict.why, output: tail(c.output, 600) })
         }
       }

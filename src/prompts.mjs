@@ -244,7 +244,7 @@ export function testsFix({ problems, plan }) {
 
 ${problems.map(p => `- ${p.command}: ${p.why}\n  output: ${p.output}`).join('\n')}
 
-Fix the test files or test configuration so each of these runs and fails only for the missing feature. Do not implement features. Test files:
+Fix the test files or test configuration so each of these runs and fails only for the missing feature. Do not implement features. Do not install packages: if a dependency is missing, rewrite the test with the standard library or tools already installed. Test files:
 ${list(plan.test_files)}
 
 ${SHELL}
