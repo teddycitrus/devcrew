@@ -28,7 +28,7 @@ const CLI_STRICT = "const { double } = require('./double.js')\nconst n = Number(
 
 // opts: brokenTest, doubleWrongTimes, strayEdit, reviewFindsOnce, crashReview, cost, gaps, limitCli,
 // limitUnitReview, cliBreaksOnCorrection, doubleAlwaysWrong, reviewFindsTestGap, reviewFindsNew, limitFix,
-// ownsTestConfig, missingDep, unitFixture
+// ownsTestConfig, missingDep, unitFixture, codexLimitFrom
 function fakeAgents(calls, opts = {}) {
   const count = {}
   const n = key => (count[key] = (count[key] ?? 0) + 1)
@@ -39,6 +39,13 @@ function fakeAgents(calls, opts = {}) {
     prompts,
     async codex({ node, cwd, prompt }) {
       calls.push(`codex:${node}`)
+      if (opts.codexLimitFrom && (count.codexDown || node === opts.codexLimitFrom)) {
+        count.codexDown = 1
+        throw new AgentError(`Codex hit its usage limit at ${node}: You have hit your usage limit.`, cwd, { tokens: 5, limited: true })
+      }
+      return this.codexWork({ node, cwd, prompt })
+    },
+    async codexWork({ node, cwd, prompt }) {
       prompts[node] = prompt
       if (node === 'spec') {
         return codexOut({
@@ -113,8 +120,13 @@ function fakeAgents(calls, opts = {}) {
       }
       throw new Error(`unexpected codex node ${node}`)
     },
-    async claude({ node, account, cwd, resume: session, prompt }) {
+    async claude({ node, account, cwd, resume: session, prompt, tools, allowedTools, disallowedTools }) {
       calls.push(`${account}:${node}${session ? ':resume' : ''}`)
+      if (account === 'max' && /^(spec|split|tests|tests-fix|tests-revise|review|replan|unit-review:)/.test(node)) {
+        prompts[`max-for-codex:${node}`] = { tools, allowedTools, disallowedTools }
+        const r = await this.codexWork({ node, cwd, prompt })
+        return claudeOut(r.answer)
+      }
       prompts[`${node}#${calls.length}`] = prompt
       if (node === 'acceptance') return claudeOut({ criteria: [{ id: 'a1', text: 'cli 6 prints 12', kind: 'requirement' }], journey: 'run it', tradeoff: 'none', gaps: opts.gaps ?? [] })
       if (node === 'scenarios') return claudeOut({ scenarios: [{ name: 'six', kind: 'happy', steps: 'node src/cli.js 6', expected: '12' }] })
@@ -151,6 +163,13 @@ function fakeAgents(calls, opts = {}) {
 }
 
 const freshProject = () => fs.mkdtempSync(path.join(os.tmpdir(), 'devcrew-proj-'))
+// A project whose config pauses on a Codex limit instead of falling back to Max.
+const pausingProject = () => {
+  const project = freshProject()
+  write(project, '.devcrew/config.json', JSON.stringify({ codexFallback: 'pause' }))
+  for (const a of [['init', '-q'], ['add', '-A'], ['commit', '-q', '-m', 'config']]) execFileSync('git', a, { cwd: project })
+  return project
+}
 
 test('full run: wrong-reason checks, a gap question, returns, compaction, gates, learning, ship and rollback', { timeout: 300000 }, async () => {
   const project = freshProject()
@@ -288,7 +307,7 @@ test('a usage limit pauses the run, and resume finishes it', { timeout: 300000 }
 })
 
 test('a limit during a unit review resumes by judging the finished attempt, not by calling Max again', { timeout: 300000 }, async () => {
-  const project = freshProject()
+  const project = pausingProject()
   await assert.rejects(newRun({ project, brief: 'Build a doubling CLI', agents: fakeAgents([], { limitUnitReview: true }), interactive: false }), /paused/)
   const paused = runs().find(r => r.project === project)
   assert.equal(paused.units.cli.status, 'paused')
@@ -383,4 +402,23 @@ test('a test fixture a unit wrote stays that unit\'s file after the test writer 
   assert.ok(!state.protectedFiles.includes('test/fixtures/input.json'), 'only the test writer\'s commits are protected')
   assert.ok(state.known.find(k => k.id === 'cli').owns.includes('test/fixtures/input.json'))
   assert.deepEqual(state.testWriterFiles.sort(), ['test/cli.test.js', 'test/double.test.js'])
+})
+
+test('when Codex hits its limit, Max runs the rest of Codex\'s nodes and the run still finishes', { timeout: 300000 }, async () => {
+  const calls = []
+  const agents = fakeAgents(calls, { codexLimitFrom: 'tests' })
+  const state = await newRun({ project: freshProject(), brief: 'Build a doubling CLI', agents, interactive: false })
+  assert.equal(state.status, 'awaiting-approval')
+  assert.equal(state.review, 'pass', 'Max\'s pass counts because the harness checks are green')
+  assert.equal(state.units.cli.status, 'merged')
+  const afterLimit = calls.slice(calls.indexOf('codex:tests') + 1)
+  assert.ok(!afterLimit.some(c => c.startsWith('codex:')), 'Codex is not called again once it is down')
+  for (const n of ['max:tests', 'max:unit-review:cli', 'max:review']) assert.ok(calls.includes(n), n)
+  assert.equal(agents.prompts['max-for-codex:split'], undefined, 'split ran on Codex before the limit')
+  assert.ok(agents.prompts['max-for-codex:tests'].allowedTools.includes('Bash(node:*)'), 'writing nodes get the checks\' allow rules')
+  assert.match(fs.readFileSync(path.join(home, 'runs', state.runId, 'trace.jsonl'), 'utf8'), /"node":"codex-fallback"/)
+
+  // With codexFallback "pause", the same limit pauses the run instead.
+  const project = pausingProject()
+  await assert.rejects(newRun({ project, brief: 'Build a doubling CLI', agents: fakeAgents([], { codexLimitFrom: 'tests' }), interactive: false }), /paused|usage limit/)
 })

@@ -142,10 +142,32 @@ async function execute({ state, agents: injected, interactive, ask }) {
   const trace = new Trace(runDir)
   const raw = injected ?? makeAgents({ cfg, trace })
   // Harness: every call is metered in one place, so faked and real agents count the same way.
+  // Once Codex hits its usage limit, Max runs Codex's nodes with the same prompt and schema:
+  // read-only nodes get read-only tools, writing nodes get the allow and deny rules of the checks.
+  let codexDown = null
+  let fallbackChecks = []
+  const viaMax = async a => {
+    const write = a.sandbox === 'workspace-write'
+    const allowed = write ? allowRules(fallbackChecks) : []
+    const r = await agents.claude({
+      node: a.node, stageDir: a.stageDir, account: 'max', cwd: a.cwd, prompt: a.prompt, schema: a.schema,
+      tools: write ? undefined : 'Read,Glob,Grep', permissionMode: write ? 'acceptEdits' : undefined,
+      allowedTools: allowed, disallowedTools: denyRules(allowed), effort: cfg.max.effort,
+    })
+    return { answer: r.answer, commands: [], tokens: 0, viaMax: true }
+  }
   const agents = {
     codex: async a => {
+      if (codexDown) return viaMax(a)
       let r
-      try { r = await raw.codex(a) } catch (err) { trace.usage({ node: a.node, tokens: err.tokens ?? 0 }); throw err }
+      try { r = await raw.codex(a) } catch (err) {
+        trace.usage({ node: a.node, tokens: err.tokens ?? 0 })
+        if (!err.limited || cfg.codexFallback !== 'max') throw err
+        codexDown = err.message
+        trace.log({ node: 'codex-fallback', at: a.node, reason: err.message })
+        say(`Codex hit its usage limit, so Max runs Codex's nodes for the rest of this run.`)
+        return viaMax(a)
+      }
       trace.usage({ node: a.node, tokens: r.tokens ?? 0 })
       return r
     },
@@ -218,6 +240,7 @@ async function execute({ state, agents: injected, interactive, ask }) {
       node: 'spec', stageDir: dir, cwd: project, prompt: P.spec({ brief, constraints, files }),
       schema: S.SPEC, effort: cfg.codex.effort.spec,
     }).then(r => r.answer))
+    fallbackChecks = specOut.global_checks
     state.title = specOut.title
     state.commitMessage = commitMessage(specOut.commit_message, specOut.title)
     save()
@@ -275,6 +298,7 @@ async function execute({ state, agents: injected, interactive, ask }) {
     }
     if (errors.length) throw new Error(`The plan still fails validation:\n${list(errors)}`)
     writeJson(path.join(runDir, 'plan.json'), plan)
+    fallbackChecks = [...specOut.global_checks, ...plan.units.flatMap(u => u.checks)]
     say(`Plan: ${plan.units.length} unit(s). ${plan.rationale}`)
     printPlan(plan.units)
 
@@ -610,6 +634,7 @@ async function execute({ state, agents: injected, interactive, ask }) {
       await git(project, 'worktree', 'add', '-q', '--detach', scratch, state.branch)
       say(`Codex is testing and reviewing the merged build (round ${round}).`)
       let commands = []
+      let reviewer = 'Codex'
       try {
         const r = await node(`05-review-${round}`, dir => agents.codex({
           node: 'review', stageDir: dir, cwd: scratch, sandbox: 'workspace-write', effort: cfg.codex.effort.review,
@@ -618,12 +643,16 @@ async function execute({ state, agents: injected, interactive, ask }) {
         }), { cache: false })
         review = r.answer
         commands = r.commands ?? []
+        reviewer = r.viaMax ? 'Max' : 'Codex'
       } finally {
         await gitTry(project, 'worktree', 'remove', '--force', scratch)
       }
       for (const c of review.checks) say(`  ${c.command} -> ${c.outcome}`)
-      if (review.verdict === 'pass' && !commands.some(c => c.exitCode === 0)) {
-        say('  Codex said pass without a command that succeeded. That is not evidence, so it counts as blocked.')
+      // A pass needs a command that succeeded. Codex's own commands are parsed from its event log;
+      // Max's are not, so standing in for Codex its pass counts only on the harness's green checks.
+      const evidenced = reviewer === 'Max' ? results.length > 0 && results.every(c => c.ok) : commands.some(c => c.exitCode === 0)
+      if (review.verdict === 'pass' && !evidenced) {
+        say(`  ${reviewer} said pass without a command that succeeded. That is not evidence, so it counts as blocked.`)
         review = { ...review, verdict: 'blocked' }
       }
       // Deterministic results outrank the model: a red check is a finding even if Codex passed.

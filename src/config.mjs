@@ -10,6 +10,9 @@ export const DEFAULTS = {
   },
   max: { model: null, effort: 'high' },
   pro: { model: null, effort: 'medium', configDir: path.join(os.homedir(), '.claude-2') },
+  // When Codex hits its usage limit, Max runs Codex's nodes for the rest of the run ('max'),
+  // or the run pauses until the limit resets ('pause').
+  codexFallback: 'max',
   maxParallel: 2,
   unitAttempts: 3,
   replansPerUnit: 1,

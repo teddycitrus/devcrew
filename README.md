@@ -111,7 +111,7 @@ Rules the harness always applies:
 8. Rollback history is per unit: a shipped unit counts as rolled back when its run was reverted or every file it changed is back to its pre-ship content. Similar past units (same lane, overlapping or same-folder ownership) are preferred over the lane as a whole.
 9. Once the budget is reached no new unit, replan, correction, review or learning step starts; running units finish, and the report lists what was skipped.
 10. Every node's output is saved. `dc resume <run>` reuses finished nodes, keeps merged and held units, and reopens unfinished units in their worktrees with their sessions and envelopes. A run whose process died shows as `interrupted` in `dc runs`; a run whose process is still alive cannot be resumed a second time (`-Force` overrides). Resuming with a larger budget (`dc resume <run> -BudgetUsd 10`) reopens the units and steps the old budget skipped.
-11. A provider usage limit is never retried and never counts as a verdict: the unit is paused, nothing new starts, and the run stops with a message to resume once the limit resets. Resume reopens paused, skipped and blocked units and units held or failed only because an agent call or review step crashed. A worker attempt that finished before an interruption is judged again rather than redone. An unfinished integration fix is dropped on resume, because the integration review runs again and its findings decide what gets fixed. Merges into the integration branch run one at a time.
+11. A provider usage limit is never retried and never counts as a verdict. When Codex hits its limit, Max runs Codex's nodes for the rest of the run with the same prompt and schema (read-only tools for the spec and split, the checks' allow and deny rules for nodes that write), and a review pass from Max counts only when every harness check is green; set `codexFallback` to `pause` to wait for Codex instead. A Max or Pro limit pauses the unit, nothing new starts, and the run stops with a message to resume once the limit resets. Resume reopens paused, skipped and blocked units and units held or failed only because an agent call or review step crashed. A worker attempt that finished before an interruption is judged again rather than redone. An unfinished integration fix is dropped on resume, because the integration review runs again and its findings decide what gets fixed. Merges into the integration branch run one at a time.
 12. The only human step is `ship`. Shipping takes merged work only; held, failed, blocked and skipped units are listed in the report.
 
 Limits and defaults (override in `<project>/.devcrew/config.json`):
@@ -128,6 +128,7 @@ Limits and defaults (override in `<project>/.devcrew/config.json`):
 | Rollback rate limit | 25 percent |
 | Run budget | $25 Claude, 4,000,000 Codex tokens |
 | Codex effort | medium for spec, split, tests and unit review; high for integration review |
+| Codex usage limit | Max takes over Codex's nodes (`codexFallback: max`) |
 | Max effort / Pro effort | high / medium |
 | Timeouts (minutes) | Codex 25, Max 40, Pro 15, each check 10 |
 
@@ -152,7 +153,7 @@ Run the tests:
 npm test
 ```
 
-The end-to-end tests build a small CLI in temporary repositories with real git, worktrees, checks, gate, merges, learning, rollback detection and ship. They also crash and resume a run, cap one by budget and reopen it with more, pause one on a usage limit, replan a unit that keeps failing, keep a unit merged when its integration correction fails, send findings about the checks back to the test writer, and drop a stale integration fix on resume. Only the model calls are faked.
+The end-to-end tests build a small CLI in temporary repositories with real git, worktrees, checks, gate, merges, learning, rollback detection and ship. They also crash and resume a run, cap one by budget and reopen it with more, pause one on a usage limit, replan a unit that keeps failing, keep a unit merged when its integration correction fails, send findings about the checks back to the test writer, drop a stale integration fix on resume, and hand Codex's nodes to Max when Codex hits its limit. Only the model calls are faked.
 
 ## License
 
