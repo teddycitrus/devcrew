@@ -90,6 +90,7 @@ function fakeAgents(calls, opts = {}) {
         const k = n('double')
         const factor = k <= (opts.doubleWrongTimes ?? 0) ? 2 + k : 2
         write(cwd, 'src/double.js', `exports.double = n => n * ${factor}\n`)
+        write(cwd, 'test/__pycache__/double.cpython-314.pyc', 'cache')
         return claudeOut({ summary: 'double', handoff: 'double(n) in src/double.js', check_dispute: '' }, `sess-double-${k}`)
       }
       if (node === 'unit:cli') {
@@ -149,6 +150,7 @@ test('full run: wrong-reason checks, a gap question, returns, compaction, gates,
   assert.match(fs.readFileSync(path.join(project, '.devcrew', 'constraints.md'), 'utf8'), /CLIs validate input/)
   assert.equal(execFileSync(process.execPath, ['src/cli.js', '21'], { cwd: project, encoding: 'utf8' }), '42\n')
   assert.ok(!fs.existsSync(path.join(project, 'README.md')), 'the out-of-scope edit never shipped')
+  assert.equal(git('ls-files', '*.pyc'), '', 'interpreter caches are never committed')
   assert.equal(git('branch', '--list', 'devcrew/*'), '', 'ship cleans up branches')
 
   // d: rollback history per unit, from real git.

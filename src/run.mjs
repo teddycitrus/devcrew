@@ -6,7 +6,7 @@ import { loadConfig } from './config.mjs'
 import { validatePlan, schedule } from './graph.mjs'
 import { gate, envelope } from './gate.mjs'
 import { runChecks, scopeCheck, allowRules, commitMessage, classifyRed, TEST_FILE } from './checks.mjs'
-import { git, gitTry, isRepoRoot, isClean, commitAll, changedFiles } from './git.mjs'
+import { git, gitTry, isRepoRoot, isClean, commitAll, changedFiles, excludeArtifacts } from './git.mjs'
 import { readConstraints, addConstraints, appendHistory, unitRollbacks, rollbackRateFor } from './memory.mjs'
 import { Trace, makeAgents, runProcess, resolveCli } from './harness.mjs'
 import { budgetStatus } from './budget.mjs'
@@ -161,6 +161,7 @@ async function execute({ state, agents: injected, interactive, ask }) {
     const rollbackStats = await unitRollbacks(project)
     const files = (await git(project, 'ls-files')).split(/\r?\n/).filter(Boolean).slice(0, 300).join('\n')
     if (constraints.length) say(`Loaded ${constraints.length} constraint(s) from earlier runs.`)
+    await excludeArtifacts(project)
     const wtRoot = ensureDir(path.join(runDir, 'wt'))
     const integ = path.join(wtRoot, '_integration')
     if (!fs.existsSync(integ)) {
