@@ -54,6 +54,8 @@ export function findCycle(units) {
 
 // The code node between the splitter and the workers. Every rule has one correct answer,
 // so none of this goes through a model.
+const COMPOUND = /[;|`{}$]|&&|@\(/
+
 export function validatePlan(units, { protectedFiles = [], existing = [] } = {}) {
   const errors = []
   const all = [...existing, ...units]
@@ -68,6 +70,11 @@ export function validatePlan(units, { protectedFiles = [], existing = [] } = {})
     if (!u.owns?.length) errors.push(`Unit ${u.id}: owns lists no files, so no diff could pass the scope check.`)
     if (!u.checks?.length || u.checks.some(c => !c.command?.trim())) {
       errors.push(`Unit ${u.id}: needs at least one check command that a program can evaluate.`)
+    }
+    // A headless worker may run only single plain commands: the CLI refuses chains, pipes,
+    // variables and subexpressions in -p mode, so a check written that way could never be run by it.
+    for (const c of (u.checks ?? []).filter(c => COMPOUND.test(c.command ?? ''))) {
+      errors.push(`Unit ${u.id}: check "${c.command}" is not a single plain command (it uses ;, |, &&, $, @( or braces), which a headless worker is not allowed to run. Put that logic in a test file and make the check run it, for example python tests/check_x.py.`)
     }
     const owned = (u.owns ?? []).filter(p => protectedFiles.some(f => matches(f, [p])))
     if (owned.length) errors.push(`Unit ${u.id}: owns test files that are written before work starts (${owned.join(', ')}). Checks must not be editable by the unit they judge.`)

@@ -231,3 +231,12 @@ test('a PowerShell check that reads $LASTEXITCODE decides its own result, like s
   assert.equal((await run('node -e "process.exit(0)"; node -e "process.exit(1)"')).ok, false, 'a plain check fails on the last nonzero exit')
   assert.ok(!DECIDES_ITSELF.test('python -c "exit(3)"') && DECIDES_ITSELF.test('x; exit $LASTEXITCODE'))
 })
+
+test('the cut validator rejects unit checks a headless worker could not run', async () => {
+  const { validatePlan } = await import('../src/graph.mjs')
+  const unit = command => ({ id: 'cli', lane: 'contained', goal: 'g', owns: ['double.py'], checks: [{ command }], depends_on: [] })
+  for (const bad of ['python double.py abc 2>$null; if ($LASTEXITCODE -ne 2) { exit 1 }', 'python a.py | findstr 42', 'python a.py && python b.py', '$o = @(python a.py)']) {
+    assert.ok(validatePlan([unit(bad)]).some(e => /not a single plain command/.test(e)), bad)
+  }
+  assert.ok(!validatePlan([unit('python -m unittest tests.test_double')]).some(e => /plain command/.test(e)))
+})

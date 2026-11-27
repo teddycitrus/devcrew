@@ -3,9 +3,11 @@ import { list, isWindows } from './util.mjs'
 // Layer 1 (prompt): every node gets a role, the task, its constraints, a definition of done
 // and the output shape. Layer 2 (context): every node gets only the inputs it consumes.
 
+const PLAIN = 'Each unit check is one plain command with no ;, |, &&, $, @( or braces, because a headless worker may run only plain commands. Put any assertion logic in a test file and have the check run it.'
+
 export const SHELL = isWindows
-  ? 'Check commands run from the repository root in Windows PowerShell 5.1 (powershell.exe -File). Use commands that work there, for example `python -m pytest tests/test_x.py -q`, `node --test`, `npm test`. A check passes only when it exits 0.'
-  : 'Check commands run from the repository root with sh -c. A check passes only when it exits 0.'
+  ? 'Check commands run from the repository root in Windows PowerShell 5.1 (powershell.exe -File). Use commands that work there, for example `python -m pytest tests/test_x.py -q`, `node --test`, `npm test`. A check passes only when it exits 0. ' + PLAIN
+  : 'Check commands run from the repository root with sh -c. A check passes only when it exits 0. ' + PLAIN
 
 const GREEN_RULES = `A check is something a program can evaluate.
 GREEN: the test suite exits 0. GREEN: the CLI prints the exact expected output. GREEN: the file parses.
