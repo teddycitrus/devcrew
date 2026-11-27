@@ -292,14 +292,19 @@ async function execute({ state, agents: injected, interactive, ask }) {
       }).then(r => r.answer.scenarios)).catch(err => { if (err.limited) { pause(err); return [] } say(`Pro scenarios unavailable: ${err.message}`); return [] }),
     ])
     stopIfPaused()
-    await commitAll(integ, 'added acceptance tests')
-    const protect = async () => {
-      const written = await changedFiles(integ, state.beforeTests)
-      state.protectedFiles = [...new Set([...plan.test_files, ...written.filter(f => TEST_FILE.test(f))])]
+    // Protected files come only from the test writer's own commits, never from merged unit work.
+    const writerCommit = async msg => {
+      const base = await git(integ, 'rev-parse', 'HEAD')
+      await commitAll(integ, msg)
+      const files = await changedFiles(integ, base)
+      // A run interrupted between the first commit and this save still has only test commits so far.
+      state.testWriterFiles ??= Object.keys(state.units).length ? (state.protectedFiles ?? []) : await changedFiles(integ, state.beforeTests)
+      state.testWriterFiles = [...new Set([...state.testWriterFiles, ...files])]
+      state.protectedFiles = [...new Set([...plan.test_files, ...state.testWriterFiles.filter(f => TEST_FILE.test(f))])]
       save()
       return state.protectedFiles
     }
-    let protectedFiles = await protect()
+    let protectedFiles = await writerCommit('added acceptance tests')
 
     // Code node: every check must fail now, and fail because the feature is missing.
     // Checks broken for another reason go back to the test writer (twice at most).
@@ -335,8 +340,7 @@ async function execute({ state, agents: injected, interactive, ask }) {
         node: 'tests-fix', stageDir: dir, cwd: integ, prompt: P.testsFix({ problems, plan }),
         schema: S.TESTS, sandbox: 'workspace-write', effort: cfg.codex.effort.tests,
       }).then(r => r.answer))
-      await commitAll(integ, 'fixed acceptance tests')
-      protectedFiles = await protect()
+      protectedFiles = await writerCommit('fixed acceptance tests')
     }
     state.testsChecked = true
     save()
@@ -347,7 +351,8 @@ async function execute({ state, agents: injected, interactive, ask }) {
     // A file the test writer wrote is a check now. A unit that also owned it could never
     // change it (the scope check forbids it), so ownership goes to the test writer.
     for (const u of new Set([...known, ...plan.units, ...(state.graph ?? [])])) {
-      const lost = (u.owns ?? []).filter(p => protectedFiles.includes(p))
+      const same = p => String(p).replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase()
+      const lost = (u.owns ?? []).filter(p => protectedFiles.some(f => same(f) === same(p)))
       if (!lost.length) continue
       u.owns = u.owns.filter(p => !lost.includes(p))
       if (!known.includes(u)) continue
@@ -650,8 +655,7 @@ async function execute({ state, agents: injected, interactive, ask }) {
               node: 'tests-revise', stageDir: dir, cwd: integ, prompt: P.testsRevise({ findings: testFindings, plan, protectedFiles }),
               schema: S.TESTS, sandbox: 'workspace-write', effort: cfg.codex.effort.tests,
             }).then(r => r.answer), { cache: false })
-            await commitAll(integ, `revised acceptance tests (round ${round})`)
-            protectedFiles = await protect()
+            protectedFiles = await writerCommit(`revised acceptance tests (round ${round})`)
             progressed = true
             learnLog.findings.push(`${testFindings.map(f => f.reason).join('; ')}\nACCEPTED  the test writer revised the checks`)
           } catch (err) {

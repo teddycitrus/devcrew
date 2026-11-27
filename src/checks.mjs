@@ -118,9 +118,12 @@ function normalizeSlash(p) {
   return String(p).replace(/\\/g, '/')
 }
 
-// Never allow these, even when a check command names them: they delete, fetch, commit or open
-// another shell, which would let a worker do anything.
-const RISKY = /^(rm|del|erase|rmdir|rd|remove-item|ri|format|git|curl|wget|pip|pip3|winget|choco|scoop|install-module|install-package|invoke-webrequest|iwr|invoke-restmethod|irm|sudo|powershell|pwsh|cmd|sh|bash|start-process|set-executionpolicy)$/i
+// Never allow these, even when a check command names them: they delete, fetch, commit, install
+// or open another shell, which would let a worker do anything.
+const RISKY = /^(rm|del|erase|rmdir|rd|remove-item|ri|format|git|curl|wget|pip|pip3|pipx|uvx|conda|mamba|bunx|winget|choco|scoop|brew|apt|apt-get|install-module|install-package|invoke-webrequest|iwr|invoke-restmethod|irm|sudo|powershell|pwsh|cmd|sh|bash|start-process|set-executionpolicy)$/i
+
+// The tool a command runs, whatever its spelling: C:/Python312/python.exe and .venv\Scripts\python are python.
+const toolName = word => word.replace(/^.*[\\/]/, '').toLowerCase().replace(/\.(exe|cmd|bat|ps1)$/, '')
 
 // Harness permissions: the allow rules a headless worker needs to run its own checks, and no more.
 // Each segment of a chained command needs its own rule; a leading call operator needs its own form.
@@ -133,7 +136,7 @@ export function allowRules(checks) {
       const callOp = text.startsWith('&')
       if (callOp) text = text.slice(1).trim()
       const first = (text.split(/\s+/)[0] ?? '').replace(/["']/g, '')
-      if (!first || /[|$`<>(){}]/.test(first) || RISKY.test(first)) continue
+      if (!first || /[|$`<>(){}]/.test(first) || RISKY.test(toolName(first))) continue
       rules.add(`Bash(${first}:*)`)
       rules.add(`PowerShell(${first}:*)`)
       if (callOp) rules.add(`PowerShell(& ${first}:*)`)
@@ -144,18 +147,23 @@ export function allowRules(checks) {
 
 // Allowing "python:*" would also allow "python -m pip install". A worker must never change the
 // user's environment, so every allowed tool's install subcommands are denied (deny beats allow).
+// Prefix rules cannot cover every spelling (python -c can still spawn pip), so this guards the
+// common paths, backed by the worker prompt; it is not a sandbox.
+const PY = ['-m pip', '-m ensurepip', '-m venv', '-I -m pip', '-E -m pip', '-s -m pip', '-u -m pip', '-3 -m pip']
 const INSTALLS = {
-  python: ['-m pip', '-m ensurepip', '-m venv'], python3: ['-m pip', '-m ensurepip', '-m venv'], py: ['-m pip', '-m ensurepip', '-m venv'],
-  node: [], npm: ['install', 'i', 'ci', 'add', 'uninstall', 'update', 'link'], npx: [''], pnpm: ['add', 'install', 'i', 'remove'], yarn: ['add', 'install', 'remove'],
-  uv: ['pip', 'add', 'sync', 'tool'], poetry: ['add', 'install', 'remove'], cargo: ['install'], go: ['install', 'get'], gem: ['install'], dotnet: ['add', 'tool'],
+  python: PY, python3: PY, py: PY,
+  npm: ['install', 'i', 'in', 'ins', 'it', 'ci', 'add', 'install-test', 'uninstall', 'update', 'link', 'exec', 'x'],
+  npx: ['--yes', '-y', '-p', '--package'], pnpm: ['add', 'install', 'i', 'remove', 'dlx'], yarn: ['add', 'install', 'remove', 'dlx'],
+  bun: ['add', 'install', 'i', 'x'], uv: ['pip', 'add', 'sync', 'tool'], poetry: ['add', 'install', 'remove'],
+  cargo: ['install'], go: ['install', 'get'], gem: ['install'], dotnet: ['add', 'tool'],
 }
 
 export function denyRules(allowed) {
   const rules = new Set()
   for (const rule of allowed) {
-    const m = rule.match(/^(Bash|PowerShell)\((?:& )?([^:]+):\*\)$/)
+    const m = rule.match(/^(Bash|PowerShell)\((& )?([^:]+):\*\)$/)
     if (!m) continue
-    for (const sub of INSTALLS[m[2].toLowerCase().replace(/\.exe$/, '')] ?? []) rules.add(`${m[1]}(${`${m[2]} ${sub}`.trim()}:*)`)
+    for (const sub of INSTALLS[toolName(m[3])] ?? []) rules.add(`${m[1]}(${m[2] ?? ''}${m[3]} ${sub}:*)`)
   }
   return [...rules]
 }

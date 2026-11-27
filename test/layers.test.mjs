@@ -165,6 +165,15 @@ test('j: a worker allowed to run python or npm still cannot install packages', (
   for (const r of ['Bash(npm install:*)', 'Bash(npm i:*)', 'PowerShell(npm ci:*)']) assert.ok(npm.includes(r), r)
   assert.deepEqual(denyRules(allowRules([{ command: 'node --test' }])), [])
   assert.deepEqual(allowRules([{ command: 'pip install hypothesis' }, { command: 'winget install x' }]), [], 'installers are never allowed')
+  // Any spelling of a risky tool is still that tool.
+  assert.deepEqual(allowRules([{ command: 'powershell.exe -File t.ps1' }, { command: 'cmd.exe /c t.bat' }, { command: 'C:\\Py\\Scripts\\pip.exe install x' }]), [])
+  // The call-operator form and interpreter paths get their deny rules too.
+  assert.ok(denyRules(allowRules([{ command: '& python -m pytest' }])).includes('PowerShell(& python -m pip:*)'))
+  assert.ok(denyRules(allowRules([{ command: '.venv\\Scripts\\python -m pytest' }])).includes('Bash(.venv\\Scripts\\python -m pip:*)'))
+  assert.ok(denyRules(allowRules([{ command: 'py -3 -m pytest' }])).includes('Bash(py -3 -m pip:*)'))
+  // A worker can still run its own npx check; only fetching a package is denied.
+  const npx = denyRules(allowRules([{ command: 'npx vitest run' }]))
+  assert.ok(!npx.includes('Bash(npx:*)') && npx.includes('Bash(npx --yes:*)'))
   assert.match(P.worker({ unit: unit('a'), specOut: { main_prompt: '', max_goal: '' }, deps: [], protectedFiles: [] }), /Never install packages/)
 })
 

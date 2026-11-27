@@ -28,7 +28,7 @@ const CLI_STRICT = "const { double } = require('./double.js')\nconst n = Number(
 
 // opts: brokenTest, doubleWrongTimes, strayEdit, reviewFindsOnce, crashReview, cost, gaps, limitCli,
 // limitUnitReview, cliBreaksOnCorrection, doubleAlwaysWrong, reviewFindsTestGap, reviewFindsNew, limitFix,
-// ownsTestConfig, missingDep
+// ownsTestConfig, missingDep, unitFixture
 function fakeAgents(calls, opts = {}) {
   const count = {}
   const n = key => (count[key] = (count[key] ?? 0) + 1)
@@ -52,7 +52,7 @@ function fakeAgents(calls, opts = {}) {
         return codexOut({
           units: [
             unit('double', { lens: 'arithmetic' }),
-            unit('cli', { lane: 'wide', lens: 'command line contract', ...(opts.ownsTestConfig ? { owns: ['src/cli.js', 'requirements-test.txt'] } : {}), depends_on: [{ unit: 'double', consumes: bad ? '' : 'double(n) exported from src/double.js' }] }),
+            unit('cli', { lane: 'wide', lens: 'command line contract', ...(opts.ownsTestConfig ? { owns: ['src/cli.js', 'requirements-test.txt'] } : opts.unitFixture ? { owns: ['src/cli.js', 'test/fixtures/input.json'] } : {}), depends_on: [{ unit: 'double', consumes: bad ? '' : 'double(n) exported from src/double.js' }] }),
             unit('migrate', { lane: 'hard', lens: 'data', owns: ['db/schema.sql'], checks: [{ name: 'm', command: 'exit 1' }] }),
           ],
           test_files: ['test/double.test.js', 'test/cli.test.js'], rationale: 'Core function, then the CLI that reads it.',
@@ -132,6 +132,7 @@ function fakeAgents(calls, opts = {}) {
       if (node === 'unit:cli') {
         if (opts.limitCli) throw new AgentError('Max hit its usage limit at unit:cli: You have hit your usage limit.', cwd, { costUsd: 0.02, limited: true })
         const k = n('cli')
+        if (opts.unitFixture) write(cwd, 'test/fixtures/input.json', '[6]\n')
         if (opts.strayEdit && k === 1) write(cwd, 'README.md', 'stray edit outside scope\n')
         if (opts.strayEdit && k === 2) fs.rmSync(path.join(cwd, 'README.md'), { force: true })
         write(cwd, 'src/cli.js', opts.cliBreaksOnCorrection && k > 1 ? 'syntax error here(\n' : opts.reviewFindsOnce && k < 3 ? CLI_PLAIN : CLI_STRICT)
@@ -374,4 +375,12 @@ test('a missing package is asked about once, rechecked, then replaced and record
 
   const quiet = await newRun({ project: freshProject(), brief: 'Build a doubling CLI', agents: fakeAgents([], { missingDep: true }), interactive: false })
   assert.ok(quiet.assumptions.some(a => /avoid them: leftpad/.test(a)))
+})
+
+test('a test fixture a unit wrote stays that unit\'s file after the test writer revises the checks', { timeout: 300000 }, async () => {
+  const state = await newRun({ project: freshProject(), brief: 'Build a doubling CLI', agents: fakeAgents([], { reviewFindsTestGap: true, unitFixture: true }), interactive: false })
+  assert.equal(state.review, 'pass')
+  assert.ok(!state.protectedFiles.includes('test/fixtures/input.json'), 'only the test writer\'s commits are protected')
+  assert.ok(state.known.find(k => k.id === 'cli').owns.includes('test/fixtures/input.json'))
+  assert.deepEqual(state.testWriterFiles.sort(), ['test/cli.test.js', 'test/double.test.js'])
 })
