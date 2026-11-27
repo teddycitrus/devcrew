@@ -4,9 +4,18 @@
   "description": "Codex, Claude Max and Claude Pro working one brief as a verified graph of units",
   "author": "teddycitrus",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/teddycitrus/devcrew.git"
+  },
+  "homepage": "https://github.com/teddycitrus/devcrew#readme",
   "type": "module",
-  "bin": { "devcrew": "src/cli.mjs" },
-  "engines": { "node": ">=20" },
+  "bin": {
+    "devcrew": "src/cli.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "test": "node --test"
   }
