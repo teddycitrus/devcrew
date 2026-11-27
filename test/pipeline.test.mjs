@@ -219,7 +219,7 @@ test('full run: wrong-reason checks, a gap question, returns, compaction, gates,
   const shipped = await ship(state.runId)
   assert.equal(shipped.status, 'shipped')
   const git = gitIn(project)
-  assert.equal(git('log', '-1', '--format=%s'), 'added doubling cli')
+  assert.equal(git('log', '-1', '--format=%s'), 'added double, cli, left migrate unshipped', 'the message names only what shipped')
   assert.match(fs.readFileSync(path.join(project, '.devcrew', 'constraints.md'), 'utf8'), /CLIs validate input/)
   assert.equal(execFileSync(process.execPath, ['src/cli.js', '21'], { cwd: project, encoding: 'utf8' }), '42\n')
   assert.ok(!fs.existsSync(path.join(project, 'README.md')), 'the out-of-scope edit never shipped')

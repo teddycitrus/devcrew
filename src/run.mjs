@@ -923,6 +923,11 @@ export async function ship(runId) {
   if (await isClean(state.project)) {
     say('Nothing to ship: the run made no changes.')
   } else {
+    // The spec's message describes the whole plan. When units stayed out, it would claim work that
+    // never shipped, so the message names what did.
+    const out = Object.entries(state.units).filter(([, u]) => !['merged', 'replaced'].includes(u.status)).map(([id]) => id)
+    const inn = Object.entries(state.units).filter(([, u]) => u.status === 'merged').map(([id]) => id)
+    if (out.length) state.commitMessage = commitMessage(`added ${inn.join(', ')}, left ${out.join(', ')} unshipped`, state.title)
     await git(state.project, 'commit', '-q', '-m', state.commitMessage)
     state.sha = await git(state.project, 'rev-parse', 'HEAD')
     const units = Object.entries(state.units)
