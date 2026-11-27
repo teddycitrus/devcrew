@@ -74,7 +74,7 @@ Return:
 - gaps: ambiguities or missing requirements in the refined brief. Empty if none.`
 }
 
-export function split({ specOut, criteria, constraints, files, previousErrors, previousPlan }) {
+export function split({ specOut, criteria, constraints, files, previousErrors, previousPlan, builders = '' }) {
   const retry = previousErrors?.length
     ? `\n\nYour previous plan was rejected by the validator. Fix exactly these problems and keep the rest:\n${list(previousErrors)}\n\nPrevious plan:\n${JSON.stringify(previousPlan, null, 2)}`
     : ''
@@ -89,7 +89,7 @@ ${GREEN_RULES}
 - test_files lists every test file a separate step will write before workers start, so each check command has something to run. Units must not own test files.
 - handoff says what a unit exports for its dependents.
 - Merging, sorting, deduplicating and diffing are done by the harness in code. Do not create units for them.
-- Use one unit for small projects. Use at most six.
+- Use one unit for small projects. Use at most six.${builders ? `\n- Capacity: ${builders} Independent units run at the same time on different accounts, so cut parallel units where the work truly separates. Never split only to use capacity.` : ''}
 ${LANES}
 ${SHELL}
 

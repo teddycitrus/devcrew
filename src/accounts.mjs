@@ -1,0 +1,253 @@
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { dataRoot, readJson, writeJson } from './util.mjs'
+
+// Accounts are the coding-agent logins devcrew may use, up to MAX_ACCOUNTS. Each node of a run asks
+// for a role; the roster ranks the accounts for that role by what the provider is good at, the plan
+// behind the login, and whether it is out of usage, then the crew calls the best one available.
+
+export const MAX_ACCOUNTS = 10
+export const ROLES = ['architect', 'tester', 'reviewer', 'builder', 'outsider', 'learner']
+
+// The work each role does. Heavy roles want the strongest plan; light roles prefer a smaller plan,
+// so premium usage goes to planning, building and review.
+export const ROLE_WORK = {
+  architect: 'writes the spec, cuts the work into units, replans a stuck unit',
+  tester: 'writes the failing tests first and repairs or revises them',
+  reviewer: 'reviews wide-lane diffs and tests the merged build',
+  builder: 'builds units in their own worktrees, in parallel across accounts',
+  outsider: 'writes acceptance criteria, QA scenarios and the walkthrough without seeing source',
+  learner: 'turns accepted fixes into constraints for future runs',
+}
+const LIGHT = new Set(['outsider', 'learner'])
+
+// What each provider is good at, 0 to 10, and what its CLI supports. Scores are a starting
+// point; an account's `weight` scales them and `roles` restricts them.
+export const PROVIDERS = {
+  codex: { label: 'Codex', schema: true, resume: false, scores: { architect: 9, tester: 9, reviewer: 9, builder: 7, outsider: 6, learner: 6 } },
+  claude: { label: 'Claude', schema: true, resume: true, scores: { architect: 8, tester: 7, reviewer: 8, builder: 9, outsider: 8, learner: 8 } },
+  devin: { label: 'Devin', schema: false, resume: false, scores: { architect: 5, tester: 6, reviewer: 6, builder: 7, outsider: 5, learner: 5 } },
+  command: { label: 'Command', schema: false, resume: false, scores: { architect: 4, tester: 4, reviewer: 4, builder: 4, outsider: 4, learner: 4 } },
+}
+
+// Plan strength, 0 to 1. Unknown plans count as 0.6.
+const TIERS = {
+  claude: { max20: 1, max: 0.9, max5: 0.9, team: 0.8, enterprise: 0.9, pro: 0.6, free: 0.3, api: 0.9 },
+  codex: { pro: 1, enterprise: 0.9, business: 0.8, team: 0.8, edu: 0.8, plus: 0.6, free: 0.3, api: 0.9 },
+  devin: { max: 0.9, enterprise: 0.9, teams: 0.8, team: 0.8, pro: 0.7, core: 0.5, free: 0.4 },
+}
+export function tierOf(account) {
+  if (Number.isFinite(account.tier)) return Math.max(0, Math.min(1, account.tier))
+  const plan = String(account.plan ?? '').toLowerCase().replace(/[^a-z0-9]/g, '')
+  return TIERS[account.provider]?.[plan] ?? 0.6
+}
+
+const expand = p => (typeof p === 'string' && /^~(?=$|[\\/])/.test(p) ? path.join(os.homedir(), p.slice(1)) : p)
+
+export function normalize(raw, i = 0) {
+  const provider = String(raw.provider ?? '').toLowerCase()
+  if (!PROVIDERS[provider]) throw new Error(`Account ${raw.id ?? i + 1}: provider must be one of ${Object.keys(PROVIDERS).join(', ')}.`)
+  const id = String(raw.id ?? `${provider}${i ? `-${i + 1}` : ''}`).trim()
+  if (!/^[\w.-]{1,40}$/.test(id)) throw new Error(`Account id "${id}" may use only letters, digits, dot, dash and underscore.`)
+  const roles = raw.roles ? [].concat(raw.roles).map(String) : null
+  for (const r of roles ?? []) if (!ROLES.includes(r)) throw new Error(`Account ${id}: unknown role ${r}. Roles: ${ROLES.join(', ')}.`)
+  if (provider === 'command' && !(Array.isArray(raw.command) && raw.command.length)) {
+    throw new Error(`Account ${id}: a command account needs "command": ["program", "arg", ...] with {prompt_file} where the prompt goes.`)
+  }
+  return {
+    ...raw, id, provider, roles,
+    label: raw.label ?? (id === provider ? PROVIDERS[provider].label : `${PROVIDERS[provider].label} (${id})`),
+    configDir: expand(raw.configDir), home: expand(raw.home),
+    weight: Number.isFinite(raw.weight) ? raw.weight : 1,
+    concurrency: Number.isFinite(raw.concurrency) ? Math.max(1, raw.concurrency) : 2,
+    enabled: raw.enabled !== false,
+  }
+}
+
+// devcrew 2's fixed crew: Codex plans, tests and reviews; Max builds and learns; Pro sees only the
+// brief. Used when no accounts file exists, so an existing setup keeps working unchanged.
+export function legacyRoster(cfg = {}) {
+  return {
+    source: 'default',
+    accounts: [
+      normalize({ id: 'codex', provider: 'codex', label: 'Codex', model: cfg.codex?.model ?? null }),
+      normalize({ id: 'max', provider: 'claude', label: 'Max', plan: 'max', model: cfg.max?.model ?? null }),
+      normalize({ id: 'pro', provider: 'claude', label: 'Pro', plan: 'pro', model: cfg.pro?.model ?? null, configDir: cfg.pro?.configDir ?? path.join(os.homedir(), '.claude-2') }),
+    ],
+    roles: {
+      architect: ['codex', 'max'], tester: ['codex', 'max'], reviewer: ['codex', 'max'],
+      builder: ['max'], outsider: ['pro', 'max'], learner: ['max'],
+    },
+  }
+}
+
+export const accountsFile = () => path.join(dataRoot(), 'accounts.json')
+
+// The roster comes from the project's config, then your accounts file, then the default crew.
+export function loadRoster(cfg = {}) {
+  const fromProject = Array.isArray(cfg.accounts) ? { accounts: cfg.accounts, roles: cfg.roles } : null
+  const file = fromProject ? null : readJson(accountsFile(), null)
+  const spec = fromProject ?? file
+  if (!spec) {
+    const legacy = legacyRoster(cfg)
+    if (cfg.roles) legacy.roles = { ...legacy.roles, ...cfg.roles }
+    return legacy
+  }
+  const accounts = (spec.accounts ?? []).map(normalize).filter(a => a.enabled)
+  if (!accounts.length) throw new Error('The accounts list is empty. Run devcrew accounts detect, or add accounts to accounts.json.')
+  if (accounts.length > MAX_ACCOUNTS) throw new Error(`devcrew uses at most ${MAX_ACCOUNTS} accounts; ${accounts.length} are enabled. Disable some with "enabled": false.`)
+  const ids = accounts.map(a => a.id)
+  const dup = ids.find((x, i) => ids.indexOf(x) !== i)
+  if (dup) throw new Error(`Two accounts share the id ${dup}.`)
+  const roles = { ...(spec.roles ?? {}), ...(fromProject ? {} : cfg.roles ?? {}) }
+  for (const [role, list] of Object.entries(roles)) {
+    if (!ROLES.includes(role)) throw new Error(`Unknown role ${role} in roles. Roles: ${ROLES.join(', ')}.`)
+    for (const id of list) if (!ids.includes(id)) throw new Error(`Role ${role} names ${id}, which is not an enabled account.`)
+  }
+  return { source: fromProject ? 'project config' : accountsFile(), accounts, roles }
+}
+
+// Usage memory across runs: when each account last hit its limit and when that limit resets.
+const usageFile = () => path.join(dataRoot(), 'usage.json')
+export function loadUsage() { return readJson(usageFile(), {}) }
+
+export function recordLimit(accountId, message, now = new Date()) {
+  const usage = loadUsage()
+  const prev = usage[accountId] ?? {}
+  const hits = [...(prev.hits ?? []), now.toISOString()].filter(t => now - new Date(t) < 7 * 864e5).slice(-20)
+  usage[accountId] = { limitedUntil: resetTime(message, now).toISOString(), hits, last: String(message).slice(0, 300) }
+  writeJson(usageFile(), usage)
+  return usage[accountId]
+}
+
+export function clearLimit(accountId) {
+  const usage = loadUsage()
+  if (usage[accountId]?.limitedUntil) { delete usage[accountId].limitedUntil; writeJson(usageFile(), usage) }
+}
+
+// When a usage limit resets, read from the provider's message: "resets 12:20pm", "try again at 3:05 PM",
+// "in 2 hours 10 minutes". Without one, an hour.
+export function resetTime(message, now = new Date()) {
+  const text = String(message ?? '')
+  const rel = text.match(/\bin\s+((?:\d+\s*(?:days?|d|hours?|hrs?|h|minutes?|mins?|m)\b[\s,and]*)+)/i)
+  if (rel) {
+    let ms = 0
+    for (const [, n, unit] of rel[1].matchAll(/(\d+)\s*(days?|d|hours?|hrs?|h|minutes?|mins?|m)\b/gi)) {
+      ms += Number(n) * (/^d/i.test(unit) ? 864e5 : /^h/i.test(unit) ? 36e5 : 6e4)
+    }
+    if (ms) return new Date(now.getTime() + ms)
+  }
+  const at = text.match(/\b(?:resets?|again)\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b/i)
+  if (at) {
+    let h = Number(at[1]) % 12
+    if (at[3].toLowerCase() === 'pm') h += 12
+    const t = new Date(now)
+    t.setHours(h, Number(at[2] ?? 0), 0, 0)
+    if (t <= now) t.setDate(t.getDate() + 1)
+    return t
+  }
+  return new Date(now.getTime() + 36e5)
+}
+
+// How well an account fits a role right now: provider strength times plan, scaled by weight,
+// lowered by recent limit hits. Zero when the account is restricted to other roles.
+export function score(account, role, { usage = {}, now = new Date() } = {}) {
+  if (account.roles && !account.roles.includes(role)) return 0
+  const base = PROVIDERS[account.provider].scores[role] ?? 0
+  const tier = tierOf(account)
+  // A smaller plan lowers an account for heavy work without erasing what its provider is good at.
+  const fit = LIGHT.has(role) ? 1.2 - tier * 0.6 : 0.5 + tier * 0.5
+  const recent = (usage[account.id]?.hits ?? []).filter(t => now - new Date(t) < 864e5).length
+  return base * fit * account.weight * 0.85 ** Math.min(recent, 3)
+}
+
+// Accounts for a role, best first. An explicit roles list leads; every other account that may take
+// the role follows by score, so a limit on one always has somewhere to go.
+export function rank(roster, role, opts = {}) {
+  const pinned = (roster.roles?.[role] ?? []).map(id => roster.accounts.find(a => a.id === id)).filter(Boolean)
+  // The default crew keeps v2's exact fallbacks: only the accounts its roles list names.
+  if (roster.source === 'default') return pinned
+  const rest = roster.accounts
+    .filter(a => !pinned.includes(a) && score(a, role, opts) > 0)
+    .sort((a, b) => score(b, role, opts) - score(a, role, opts))
+  return [...pinned, ...rest]
+}
+
+// Builders work in parallel across accounts. A roles list for builder is the pool; without one, an
+// account joins when it scores at least half of the best builder. The rest only cover limits.
+export function builderPool(roster, opts = {}) {
+  const ranked = rank(roster, 'builder', opts)
+  const named = new Set(roster.roles?.builder ?? [])
+  if (named.size) return ranked.filter(a => named.has(a.id))
+  const best = Math.max(0, ...ranked.map(a => score(a, 'builder', opts)))
+  return ranked.filter(a => score(a, 'builder', opts) >= best / 2)
+}
+
+export function autoParallel(roster, opts = {}) {
+  const pool = builderPool(roster, opts)
+  return Math.max(2, Math.min(8, pool.reduce((n, a) => n + Math.min(a.concurrency, 2), 0)))
+}
+
+// What `devcrew accounts` prints: each account, then who takes each role, best first.
+export function describeRoster(roster, { usage = loadUsage(), now = new Date() } = {}) {
+  const lines = [`Accounts (${roster.source === 'default' ? 'default crew; run devcrew accounts detect --write to set your own' : roster.source}):`]
+  const width = Math.max(...roster.accounts.map(a => a.id.length))
+  for (const a of roster.accounts) {
+    const until = usage[a.id]?.limitedUntil
+    const limit = until && new Date(until) > now ? `, limited until about ${new Date(until).toLocaleString()}` : ''
+    const where = a.configDir ? `, config ${a.configDir}` : a.home ? `, home ${a.home}` : ''
+    lines.push(`  ${a.id.padEnd(width)}  ${a.provider.padEnd(7)}  plan ${a.plan ?? 'unknown'}${a.model ? `, model ${a.model}` : ''}${a.roles ? `, only ${a.roles.join('/')}` : ''}${where}${limit}`)
+  }
+  lines.push('', 'Roles, best first:')
+  for (const role of ROLES) {
+    const list = role === 'builder' ? builderPool(roster, { usage, now }) : rank(roster, role, { usage, now })
+    const shown = list.slice(0, 4).map(a => a.id).join(', ') + (list.length > 4 ? `, +${list.length - 4}` : '')
+    lines.push(`  ${role.padEnd(9)}  ${shown || '(no account)'}${role === 'builder' ? `  (up to ${autoParallel(roster, { usage, now })} units at once)` : ''}`)
+  }
+  return lines.join('\n')
+}
+
+// Detected logins merged into an accounts file: fields you set by hand (roles, weight, model, plan) win.
+export function mergeDetected(existing, found) {
+  const accounts = [...(existing?.accounts ?? [])]
+  for (const f of found) {
+    const same = accounts.find(a => a.id === f.id || (a.provider === f.provider && (a.configDir ?? null) === (f.configDir ?? null) && (a.home ?? null) === (f.home ?? null)))
+    if (same) for (const [k, v] of Object.entries(f)) { if (same[k] == null) same[k] = v }
+    else accounts.push(f)
+  }
+  return { ...(existing ?? {}), accounts }
+}
+
+// Finds logins on this machine. Reads only which plan a login has, never its tokens.
+export function detectAccounts({ home = os.homedir(), appData = process.env.APPDATA, which = () => true } = {}) {
+  const found = []
+  const codexHome = process.env.CODEX_HOME || path.join(home, '.codex')
+  const codexAuth = readJson(path.join(codexHome, 'auth.json'), null)
+  if (codexAuth && which('codex')) {
+    let plan = codexAuth.auth_mode === 'apikey' || (codexAuth.OPENAI_API_KEY && !codexAuth.tokens) ? 'api' : null
+    try {
+      const claims = JSON.parse(Buffer.from(codexAuth.tokens.id_token.split('.')[1], 'base64url'))
+      plan = claims['https://api.openai.com/auth']?.chatgpt_plan_type ?? plan
+    } catch { /* plan stays unknown */ }
+    found.push({ id: 'codex', provider: 'codex', plan, ...(process.env.CODEX_HOME ? { home: codexHome } : {}) })
+  }
+  if (which('claude')) {
+    const dirs = fs.existsSync(home) ? fs.readdirSync(home).filter(n => /^\.claude(-[\w.-]+)?$/.test(n)).sort() : []
+    for (const d of dirs) {
+      const oauth = readJson(path.join(home, d, '.credentials.json'), null)?.claudeAiOauth
+      if (!oauth) continue
+      const sub = String(oauth.subscriptionType ?? '').toLowerCase()
+      const x20 = /20x/.test(oauth.rateLimitTier ?? '')
+      const plan = sub === 'max' ? (x20 ? 'max20' : 'max') : sub || null
+      const base = plan?.startsWith('max') ? 'max' : plan || 'claude'
+      let id = base
+      for (let n = 2; found.some(a => a.id === id); n++) id = `${base}-${n}`
+      found.push({ id, provider: 'claude', plan, ...(d === '.claude' ? {} : { configDir: path.join('~', d) }) })
+    }
+  }
+  if (appData && which('devin') && fs.existsSync(path.join(appData, 'devin', 'credentials.toml'))) {
+    found.push({ id: 'devin', provider: 'devin', plan: null, model: 'swe-2-1' })
+  }
+  return found
+}

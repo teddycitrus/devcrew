@@ -1,4 +1,4 @@
-import test from 'node:test'
+import test, { beforeEach } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -10,6 +10,8 @@ import { execFileSync } from 'node:child_process'
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'devcrew-home-'))
 process.env.DEVCREW_HOME = home
+// Usage limits are remembered across runs; each test starts with none.
+beforeEach(() => fs.rmSync(path.join(home, 'usage.json'), { force: true }))
 const { newRun, resume, ship, runs, traceSummary } = await import('../src/run.mjs')
 const { unitRollbacks } = await import('../src/memory.mjs')
 const { AgentError, USAGE_LIMIT } = await import('../src/harness.mjs')
@@ -181,6 +183,20 @@ function fakeAgents(calls, opts = {}) {
       throw new Error(`unexpected claude node ${node}`)
     },
   }
+}
+
+// The same scripted answers served by any provider and any account, for crews other than the default.
+// Each call is recorded as { provider, account, node }; accounts in `limited` hit their limit on every call.
+function anyAgents(calls, { limited = [], ...opts } = {}) {
+  const inner = fakeAgents([], opts)
+  const codexLike = /^(spec|split|tests|tests-fix|tests-revise|review|replan|unit-review:)/
+  const serve = provider => async a => {
+    calls.push({ provider, account: a.account, node: a.node })
+    if (limited.includes(a.account)) throw new AgentError(`${a.account} hit its usage limit at ${a.node}: You have hit your usage limit.`, a.cwd, { limited: true })
+    const r = codexLike.test(a.node) ? await inner.codexWork(a) : await inner.claude({ ...a, account: 'any' })
+    return provider === 'codex' ? { ...r, tokens: 100 } : { answer: r.answer, sessionId: r.sessionId, costUsd: 0.01, turns: 2 }
+  }
+  return { prompts: inner.prompts, codex: serve('codex'), claude: serve('claude'), devin: serve('devin'), command: serve('command') }
 }
 
 const freshProject = () => fs.mkdtempSync(path.join(os.tmpdir(), 'devcrew-proj-'))
@@ -479,4 +495,45 @@ test('a correction the worker refuses because a test pins the old behavior goes 
   assert.match(state.units.cli.reason, /changed nothing for its integration finding, which went to the test writer/)
   const trace = fs.readFileSync(path.join(home, 'runs', state.runId, 'trace.jsonl'), 'utf8')
   assert.match(trace, /05-tests-dispute-1/)
+})
+
+test('ten accounts of four providers share one run: roles by strength and plan, limits fall through, reviews stay independent', { timeout: 300000 }, async () => {
+  const project = freshProject()
+  const accounts = [
+    { id: 'codex', provider: 'codex', plan: 'plus' },
+    { id: 'codex-2', provider: 'codex', plan: 'pro', home: '~/.codex-2' },
+    { id: 'max', provider: 'claude', plan: 'max' },
+    { id: 'max-2', provider: 'claude', plan: 'max20', configDir: '~/.claude-3' },
+    { id: 'pro', provider: 'claude', plan: 'pro', configDir: '~/.claude-2' },
+    { id: 'free', provider: 'claude', plan: 'free', configDir: '~/.claude-4' },
+    { id: 'team', provider: 'claude', plan: 'team', configDir: '~/.claude-5' },
+    { id: 'devin', provider: 'devin', plan: 'max' },
+    { id: 'devin-2', provider: 'devin', plan: 'pro' },
+    { id: 'local', provider: 'command', command: ['agent', '{prompt_file}'] },
+  ]
+  write(project, '.devcrew/config.json', JSON.stringify({ accounts }))
+  for (const a of [['init', '-q'], ['add', '-A'], ['commit', '-q', '-m', 'config']]) execFileSync('git', a, { cwd: project })
+  const calls = []
+  const state = await newRun({ project, brief: 'Build a doubling CLI', agents: anyAgents(calls, { limited: ['codex-2'], reviewFindsOnce: true }), interactive: false })
+  assert.equal(state.status, 'awaiting-approval')
+  assert.equal(state.review, 'pass')
+  const by = node => calls.filter(c => c.node === node).map(c => c.account)
+  assert.deepEqual(by('spec'), ['codex-2', 'max-2'], 'the strongest architect hit its limit; the next one took over')
+  assert.ok(!calls.slice(1).some(c => c.account === 'codex-2'), 'a down account is not called again')
+  assert.equal(by('acceptance')[0], 'free', 'outsider work goes to the smallest plan')
+  assert.deepEqual([...new Set([...by('tests'), ...by('review')])], ['codex'], 'tests and review go to the Codex account still up, away from the Claude builders')
+  const builders = new Set(Object.values(state.unitStates).map(s => s.account).filter(Boolean))
+  assert.ok([...builders].every(id => accounts.find(a => a.id === id).provider !== 'command'), 'weak builders stay out of the pool')
+  const builtWith = new Set([...builders].map(id => accounts.find(a => a.id === id).provider))
+  for (const c of calls.filter(x => x.node === 'review' || x.node.startsWith('unit-review:'))) {
+    assert.ok(!builtWith.has(c.provider), `review on ${c.account} is independent of the builders`)
+  }
+  assert.ok(calls.filter(c => c.node === 'unit:cli').length >= 2, 'the correction went back to the unit')
+  const cliAccounts = new Set(calls.filter(c => c.node === 'unit:cli').map(c => c.account))
+  assert.equal(cliAccounts.size, 1, 'a unit stays on the account that started it')
+  const trace = fs.readFileSync(path.join(home, 'runs', state.runId, 'trace.jsonl'), 'utf8')
+  assert.match(trace, /"node":"codex-2-fallback"/)
+  const report = fs.readFileSync(path.join(home, 'runs', state.runId, 'report.md'), 'utf8')
+  assert.match(report, /\| Unit \| Lane \| Status \| Built by \|/)
+  assert.match(report, /## Crew[\s\S]*\| Codex \(codex-2\) \| codex \| 1 \|[^\n]*hit its usage limit/)
 })

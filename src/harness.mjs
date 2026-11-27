@@ -4,6 +4,7 @@ import { spawn, execFileSync } from 'node:child_process'
 import { ensureDir, isWindows, readText, tail, writeText } from './util.mjs'
 import { usageFromTrace } from './budget.mjs'
 import { subagentTokens } from './codexUsage.mjs'
+import { extractJson, validate } from './schemas.mjs'
 
 const resolved = new Map()
 
@@ -13,7 +14,7 @@ export function resolveCli(name) {
   let cmd = [name]
   if (isWindows) {
     try {
-      const shim = execFileSync('where', [`${name}.cmd`], { encoding: 'utf8', windowsHide: true }).split(/\r?\n/)[0].trim()
+      const shim = execFileSync('where', [`${name}.cmd`], { encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] }).split(/\r?\n/)[0].trim()
       const found = [...readText(shim).matchAll(/"%dp0%\\([^"]+)"/g)].pop()
       if (found) {
         const target = path.join(path.dirname(shim), found[1])
@@ -148,48 +149,46 @@ function parseCodexEvents(text) {
 export function makeAgents({ cfg, trace }) {
   const minutes = m => m * 60 * 1000
 
-  async function codex({ node, stageDir, cwd, prompt, schema, sandbox = 'read-only', effort = 'medium' }) {
+  async function codex({ node, stageDir, cwd, prompt, schema, sandbox = 'read-only', effort = 'medium', account = 'codex', home, model, timeoutMs }) {
     const schemaFile = path.join(stageDir, 'schema.json')
     const answerFile = path.join(stageDir, 'answer.json')
     // Codex still reads its global AGENTS.md, so devcrew's rules lead the prompt and take precedence.
-    if (cfg.globalInstructions !== 'keep') prompt = `${nodeRules(cwd, { withProject: false })}
-
-These rules take precedence over any AGENTS.md.
-
-${prompt}`
+    if (cfg.globalInstructions !== 'keep') prompt = `${nodeRules(cwd, { withProject: false })}\n\nThese rules take precedence over any AGENTS.md.\n\n${prompt}`
     writeText(path.join(stageDir, 'request.txt'), prompt)
     writeText(schemaFile, JSON.stringify(schema))
     const args = ['exec', '--cd', cwd, '--skip-git-repo-check', '--sandbox', sandbox, '--json',
       '--output-schema', schemaFile, '-o', answerFile, '-c', `model_reasoning_effort="${effort}"`]
-    if (cfg.codex.model) args.push('-m', cfg.codex.model)
+    if (model ?? cfg.codex?.model) args.push('-m', model ?? cfg.codex.model)
     args.push('-')
+    // A second Codex login lives in its own CODEX_HOME.
+    const env = { ...OFFLINE_ENV, ...(home ? { CODEX_HOME: home } : {}) }
     let used = 0
     for (let attempt = 1; attempt <= 2; attempt++) {
       const started = Date.now()
       try { fs.rmSync(answerFile, { force: true }) } catch { /* fine */ }
-      const r = await runProcess(resolveCli('codex'), args, { cwd, input: prompt, env: OFFLINE_ENV, timeoutMs: minutes(cfg.timeoutMinutes.codex) })
+      const r = await runProcess(resolveCli('codex'), args, { cwd, input: prompt, env, timeoutMs: timeoutMs ?? minutes(cfg.timeoutMinutes?.codex ?? 25) })
       writeText(path.join(stageDir, 'events.jsonl'), r.stdout)
       writeText(path.join(stageDir, 'stderr.log'), r.stderr)
       const parsed = parseCodexEvents(r.stdout)
       const { commands } = parsed
       // Subagents Codex spawns are billed too, but only their parent shows up in --json.
-      const spawned = subagentTokens(parsed.threadId, { since: started })
+      const spawned = subagentTokens(parsed.threadId, { since: started, ...(home ? { root: path.join(home, 'sessions') } : {}) })
       const tokens = parsed.tokens + spawned
       used += tokens
       const ok = r.code === 0 && fs.existsSync(answerFile)
-      trace.log({ node, agent: 'codex', attempt, ok, ms: Date.now() - started, tokens, subagentTokens: spawned, effort, timedOut: r.timedOut })
+      trace.log({ node, agent: account, attempt, ok, ms: Date.now() - started, tokens, subagentTokens: spawned, effort, timedOut: r.timedOut })
       if (ok) {
         try {
           return { answer: JSON.parse(readText(answerFile)), commands, tokens: used }
         } catch { /* malformed answer: retry */ }
       }
       const why = parsed.error || tail(r.stderr, 300)
-      if (USAGE_LIMIT.test(why)) throw new AgentError(`Codex hit its usage limit at ${node}: ${why}`, stageDir, { tokens: used, limited: true })
-      if (attempt === 2) throw new AgentError(`Codex failed at ${node} (exit ${r.code}${r.timedOut ? ', timed out' : ''}): ${why}`, stageDir, { tokens: used })
+      if (USAGE_LIMIT.test(why)) throw new AgentError(`${account} hit its usage limit at ${node}: ${why}`, stageDir, { tokens: used, limited: true })
+      if (attempt === 2) throw new AgentError(`${account} failed at ${node} (exit ${r.code}${r.timedOut ? ', timed out' : ''}): ${why}`, stageDir, { tokens: used })
     }
   }
 
-  async function claude({ node, stageDir, account, cwd, prompt, schema, tools, allowedTools, disallowedTools, permissionMode, addDirs = [], resume, effort }) {
+  async function claude({ node, stageDir, account, cwd, prompt, schema, tools, allowedTools, disallowedTools, permissionMode, addDirs = [], resume, effort, configDir, model, timeoutMs }) {
     prompt += shellNote(allowedTools)
     writeText(path.join(stageDir, 'request.txt'), prompt)
     const args = ['-p', '--output-format', 'json', '--strict-mcp-config']
@@ -201,9 +200,9 @@ ${prompt}`
     if (permissionMode) args.push('--permission-mode', permissionMode)
     for (const dir of addDirs) args.push('--add-dir', dir)
     if (resume) args.push('--resume', resume)
-    const model = account === 'pro' ? cfg.pro.model : cfg.max.model
     if (model) args.push('--model', model)
-    const env = { ...OFFLINE_ENV, ...(account === 'pro' ? { CLAUDE_CONFIG_DIR: cfg.pro.configDir } : {}) }
+    // Each Claude login lives in its own config directory; the default one needs none.
+    const env = { ...OFFLINE_ENV, ...(configDir ? { CLAUDE_CONFIG_DIR: configDir } : {}) }
     if (cfg.globalInstructions !== 'keep') {
       // Hides every CLAUDE.md, the project's too, so nodeRules passes the project's back in.
       env.CLAUDE_CODE_DISABLE_CLAUDE_MDS = '1'
@@ -211,7 +210,7 @@ ${prompt}`
       writeText(rulesFile, nodeRules(cwd))
       args.push('--append-system-prompt-file', rulesFile)
     }
-    const timeoutMs = minutes(account === 'pro' ? cfg.timeoutMinutes.pro : cfg.timeoutMinutes.max)
+    timeoutMs ??= minutes(cfg.timeoutMinutes?.builder ?? 40)
     let spent = 0
     for (let attempt = 1; attempt <= 2; attempt++) {
       const started = Date.now()
@@ -231,7 +230,7 @@ ${prompt}`
         return { answer, sessionId: result.session_id, costUsd: spent + cost, turns: result.num_turns ?? 0, denials }
       }
       spent += cost
-      const who = account === 'pro' ? 'Pro' : 'Max'
+      const who = account
       const why = tail(`${result?.result ?? ''} ${r.stderr}`.trim(), 300)
       if (USAGE_LIMIT.test(why)) throw new AgentError(`${who} hit its usage limit at ${node}: ${why}`, stageDir, { costUsd: spent, limited: true })
       if (attempt === 2) {
@@ -240,5 +239,59 @@ ${prompt}`
     }
   }
 
-  return { codex, claude }
+  // CLIs without a JSON-schema flag answer in text. The prompt carries the schema, the harness pulls the
+  // last JSON object out of the output and checks it against the schema, and one retry gets the problems.
+  async function textAgent({ who, program, args, node, stageDir, cwd, prompt, schema, account, timeoutMs, promptFile }) {
+    if (cfg.globalInstructions !== 'keep') prompt = `${nodeRules(cwd)}\n\nThese rules take precedence over any AGENTS.md or personal rules file.\n\n${prompt}`
+    const answerRule = schema
+      ? `\n\nAnswer with only one JSON object, no prose and no code fences, matching this JSON schema:\n${JSON.stringify(schema)}`
+      : ''
+    let request = `${prompt}${answerRule}`
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      writeText(path.join(stageDir, 'request.txt'), request)
+      writeText(promptFile, request)
+      const started = Date.now()
+      const r = await runProcess(program, args, { cwd, env: OFFLINE_ENV, timeoutMs: timeoutMs ?? minutes(40) })
+      writeText(path.join(stageDir, 'stdout.log'), r.stdout)
+      writeText(path.join(stageDir, 'stderr.log'), r.stderr)
+      const denials = (r.stderr.match(/rejected a tool call[^\r\n]*/gi) ?? []).map(d => `${who}: ${d}`)
+      const answer = schema ? extractJson(r.stdout) : r.stdout.trim() || null
+      const problems = schema && answer ? validate(schema, answer) : []
+      const ok = r.code === 0 && answer != null && !problems.length
+      trace.log({ node, agent: account, attempt, ok, ms: Date.now() - started, denials, timedOut: r.timedOut, problems: problems.slice(0, 5) })
+      if (ok) {
+        writeText(path.join(stageDir, 'handoff.txt'), typeof answer === 'string' ? answer : JSON.stringify(answer, null, 2))
+        return { answer, costUsd: 0, tokens: 0, turns: 0, denials, commands: [] }
+      }
+      const why = tail(`${r.stderr}\n${r.stdout}`.trim(), 300)
+      if (USAGE_LIMIT.test(why) || /out of credits|insufficient credits|quota (exceeded|reached)/i.test(why)) {
+        throw new AgentError(`${account} hit its usage limit at ${node}: ${why}`, stageDir, { limited: true })
+      }
+      if (attempt === 2) {
+        throw new AgentError(`${account} failed at ${node} (exit ${r.code}${r.timedOut ? ', timed out' : ''}): ${problems.length ? problems.slice(0, 3).join('; ') : why}`, stageDir)
+      }
+      request = `${prompt}${answerRule}\n\nYour previous answer could not be used: ${problems.length ? problems.slice(0, 8).join('; ') : 'it held no JSON object'}. Do the task, then answer with only the JSON object.`
+    }
+  }
+
+  // Devin: print mode with a prompt file. Writes run in "smart" mode (edits auto-approved, commands
+  // cleared by Devin's own safety check); everything else in "auto" (read-only tools only).
+  async function devin({ node, stageDir, cwd, prompt, schema, access = 'read', account = 'devin', model, timeoutMs }) {
+    const promptFile = path.join(stageDir, 'prompt.txt')
+    const args = ['-p', '--prompt-file', promptFile, '--permission-mode', access === 'write' ? 'smart' : 'auto', '--respect-workspace-trust', 'false']
+    if (model) args.push('--model', model)
+    return textAgent({ who: 'Devin', program: resolveCli('devin'), args, node, stageDir, cwd, prompt, schema, account, timeoutMs, promptFile })
+  }
+
+  // Any other agent CLI: "command" is the program and its arguments, with {prompt_file}, {cwd} and
+  // {model} filled in; "args" adds arguments per access level, for example { "write": ["--auto"] }.
+  async function command({ node, stageDir, cwd, prompt, schema, access = 'read', account, model, timeoutMs, command: template, args: extra }) {
+    const promptFile = path.join(stageDir, 'prompt.txt')
+    const fill = s => String(s).replaceAll('{prompt_file}', promptFile).replaceAll('{cwd}', cwd).replaceAll('{model}', model ?? '')
+    const [program, ...rest] = template.map(fill)
+    const args = [...rest, ...(extra?.[access] ?? []).map(fill)]
+    return textAgent({ who: account, program: /[\\/]/.test(program) ? [program] : resolveCli(program), args, node, stageDir, cwd, prompt, schema, account, timeoutMs, promptFile })
+  }
+
+  return { codex, claude, devin, command }
 }

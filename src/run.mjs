@@ -6,10 +6,12 @@ import { loadConfig } from './config.mjs'
 import { validatePlan, schedule } from './graph.mjs'
 import { matches } from './glob.mjs'
 import { gate, envelope } from './gate.mjs'
-import { runChecks, scopeCheck, allowRules, denyRules, commitMessage, classifyRed, TEST_FILE } from './checks.mjs'
+import { runChecks, scopeCheck, commitMessage, classifyRed, TEST_FILE } from './checks.mjs'
 import { git, gitTry, isRepoRoot, isClean, commitAll, changedFiles, excludeArtifacts } from './git.mjs'
 import { readConstraints, addConstraints, appendHistory, unitRollbacks, rollbackRateFor } from './memory.mjs'
 import { Trace, makeAgents, runProcess, resolveCli } from './harness.mjs'
+import { loadRoster, autoParallel, builderPool, ROLES } from './accounts.mjs'
+import { createCrew } from './crew.mjs'
 import { budgetStatus } from './budget.mjs'
 import { failureSignature, diffLines, summarize, stuck } from './trajectory.mjs'
 import { summarizeTrace, formatTraceSummary } from './report.mjs'
@@ -47,17 +49,25 @@ export async function prepareProject(project) {
   return git(project, 'rev-parse', '--abbrev-ref', 'HEAD')
 }
 
-async function warnSharedLogin(cfg) {
-  const who = async env => {
+// Two Claude accounts on the same login share one usage pool, so splitting work between them buys nothing.
+async function warnSharedLogin(roster) {
+  const claudes = roster.accounts.filter(a => a.provider === 'claude')
+  if (claudes.length < 2) return
+  const who = async a => {
     try {
-      const r = await runProcess(resolveCli('claude'), ['auth', 'status', '--json'], { env, timeoutMs: 20000 })
+      const r = await runProcess(resolveCli('claude'), ['auth', 'status', '--json'], { env: a.configDir ? { CLAUDE_CONFIG_DIR: a.configDir } : {}, timeoutMs: 20000 })
       return JSON.parse(r.stdout)
     } catch { return null }
   }
-  const [max, pro] = await Promise.all([who({}), who({ CLAUDE_CONFIG_DIR: cfg.pro.configDir })])
-  if (max?.email && pro?.email && max.email === pro.email && max.orgId === pro.orgId) {
-    say('Warning: claude and claude2 share a login, so Pro work bills to Max. Run claude2 auth login --claudeai with your student account.')
-  }
+  const logins = await Promise.all(claudes.map(who))
+  const seen = new Map()
+  claudes.forEach((a, i) => {
+    const l = logins[i]
+    if (!l?.email) return
+    const key = `${l.email}|${l.orgId}`
+    if (seen.has(key)) say(`Warning: ${seen.get(key)} and ${a.label} share a login, so they share one usage pool. Log ${a.label} in to its own account (CLAUDE_CONFIG_DIR=${a.configDir ?? '~/.claude'} claude auth login).`)
+    else seen.set(key, a.label)
+  })
 }
 
 function printPlan(units) {
@@ -142,52 +152,24 @@ async function execute({ state, agents: injected, interactive, ask }) {
   if (state.budget) cfg.budget = { ...cfg.budget, ...state.budget }
   const trace = new Trace(runDir)
   const raw = injected ?? makeAgents({ cfg, trace })
-  // Harness: every call is metered in one place, so faked and real agents count the same way.
-  // Once Codex hits its usage limit, Max runs Codex's nodes with the same prompt and schema:
-  // read-only nodes get read-only tools, writing nodes get the allow and deny rules of the checks.
-  let codexDown = null
-  let proDown = null
+  // Harness: every call goes through the crew, which picks the account for its role, meters it in one
+  // place (so faked and real agents count the same way), and moves work on when an account hits its limit.
+  const roster = loadRoster(cfg)
+  const crew = createCrew({ roster, raw, cfg, trace, say })
+  if (cfg.maxParallel === 'auto') cfg.maxParallel = autoParallel(roster)
+  const builders = builderPool(roster)
+  // The architect cuts the plan knowing how much building capacity there is; tests and reviews come
+  // from a different provider than the main builder where the roster allows it.
+  const builderNote = `${builders.length} builder account(s) (${builders.map(a => a.label).join(', ')}) can run up to ${cfg.maxParallel} units at once.`
+  const mainBuilders = () => builders.slice(0, 1).map(a => a.id)
+  // Writing nodes on a Claude account get the allow and deny rules of every known check.
   let fallbackChecks = []
-  const viaMax = async a => {
-    const write = a.sandbox === 'workspace-write'
-    const allowed = write ? allowRules(fallbackChecks) : []
-    const r = await agents.claude({
-      node: a.node, stageDir: a.stageDir, account: 'max', cwd: a.cwd, prompt: a.prompt, schema: a.schema,
-      tools: write ? undefined : 'Read,Glob,Grep', permissionMode: write ? 'acceptEdits' : undefined,
-      allowedTools: allowed, disallowedTools: denyRules(allowed), effort: cfg.max.effort,
-    })
-    return { answer: r.answer, commands: [], tokens: 0, viaMax: true }
-  }
-  const agents = {
-    codex: async a => {
-      if (codexDown) return viaMax(a)
-      let r
-      try { r = await raw.codex(a) } catch (err) {
-        trace.usage({ node: a.node, tokens: err.tokens ?? 0 })
-        if (!err.limited || cfg.codexFallback !== 'max') throw err
-        codexDown = err.message
-        trace.log({ node: 'codex-fallback', at: a.node, reason: err.message })
-        say(`Codex hit its usage limit, so Max runs Codex's nodes for the rest of this run.`)
-        return viaMax(a)
-      }
-      trace.usage({ node: a.node, tokens: r.tokens ?? 0 })
-      return r
-    },
-    claude: async a => {
-      if (a.account === 'pro' && proDown) a = { ...a, account: 'max' }
-      let r
-      try { r = await raw.claude(a) } catch (err) {
-        trace.usage({ node: a.node, costUsd: err.costUsd ?? 0 })
-        if (!(err.limited && a.account === 'pro' && cfg.proFallback === 'max')) throw err
-        // Pro's nodes get only the brief and verified summaries, so Max can take them unchanged.
-        proDown = err.message
-        trace.log({ node: 'pro-fallback', at: a.node, reason: err.message })
-        say('Pro hit its usage limit, so Max runs Pro\'s nodes for the rest of this run.')
-        return agents.claude({ ...a, account: 'max' })
-      }
-      trace.usage({ node: a.node, costUsd: r.costUsd ?? 0 })
-      return r
-    },
+  const call = req => crew.ask({ checks: fallbackChecks, ...req })
+  const who = role => crew.label(role)
+  if (!state.crewShown) {
+    say(`Crew (${roster.source === 'default' ? 'default' : roster.source}): ${ROLES.map(r => `${r} ${who(r)}`).join(', ')}.`)
+    for (const [id, why] of crew.downList()) say(`  ${id} goes last: ${why}.`)
+    state.crewShown = true
   }
   // A provider usage limit pauses the run: nothing new starts, and the run stops once in-flight work ends.
   const pause = err => {
@@ -227,7 +209,7 @@ async function execute({ state, agents: injected, interactive, ask }) {
     }
   }
   save()
-  if (!injected) await warnSharedLogin(cfg)
+  if (!injected) await warnSharedLogin(roster)
 
   try {
     // Intake, a code node: what earlier runs taught this project, and what is in it now.
@@ -245,11 +227,11 @@ async function execute({ state, agents: injected, interactive, ask }) {
     }
     await gitTry(integ, 'merge', '--abort')
 
-    // Spec: Codex turns the request into a buildable, checkable spec.
-    say('Codex is writing the spec.')
-    const specOut = await node('01-spec', dir => agents.codex({
+    // Spec: the architect turns the request into a buildable, checkable spec.
+    say(`${who('architect')} is writing the spec.`)
+    const specOut = await node('01-spec', dir => call({
       node: 'spec', stageDir: dir, cwd: project, prompt: P.spec({ brief, constraints, files }),
-      schema: S.SPEC, effort: cfg.codex.effort.spec,
+      schema: S.SPEC, effort: cfg.effort.spec,
     }).then(r => r.answer))
     fallbackChecks = specOut.global_checks
     state.title = specOut.title
@@ -258,24 +240,24 @@ async function execute({ state, agents: injected, interactive, ask }) {
     say(`Spec: ${specOut.title}`)
     say(list(specOut.definition_of_done))
 
-    // Acceptance: Pro reads the brief as a product reviewer. It never sees code.
-    say('Pro is writing acceptance criteria and looking for gaps.')
+    // Acceptance: the outsider reads the brief as a product reviewer. It never sees code.
+    say(`${who('outsider')} is writing acceptance criteria and looking for gaps.`)
     let acc
     try {
-      acc = await node('02-acceptance', dir => agents.claude({
-        node: 'acceptance', stageDir: dir, account: 'pro', cwd: dir, prompt: P.acceptance({ brief, specOut }),
-        schema: S.ACCEPTANCE, tools: 'WebSearch,WebFetch', effort: cfg.pro.effort,
+      acc = await node('02-acceptance', dir => call({
+        node: 'acceptance', stageDir: dir, cwd: dir, prompt: P.acceptance({ brief, specOut }),
+        schema: S.ACCEPTANCE, effort: cfg.effort.outsider,
       }).then(r => r.answer))
     } catch (err) {
       if (err.limited) { pause(err); stopIfPaused() }
-      say(`Pro was unavailable, so the definition of done stands in for acceptance criteria. ${err.message}`)
+      say(`Acceptance criteria were unavailable, so the definition of done stands in for them. ${err.message}`)
       acc = { criteria: specOut.definition_of_done.map((text, i) => ({ id: `d${i + 1}`, text, kind: 'requirement' })), journey: '', tradeoff: '', gaps: [] }
     }
     // Gaps Pro found: asked once when someone is there to answer, otherwise recorded as assumptions.
     if (acc.gaps.length && state.gapAnswer === undefined) {
       let answer = ''
       if (interactive && ask) {
-        say('Pro found gaps in the spec:')
+        say('The acceptance review found gaps in the spec:')
         say(list(acc.gaps))
         answer = (await ask('Answer them in one line, or press Enter to treat them as assumptions: ')).trim()
       }
@@ -293,13 +275,13 @@ async function execute({ state, agents: injected, interactive, ask }) {
     let errors = []
     let previous = null
     for (let i = 0; i <= cfg.splitRetries; i++) {
-      say(i ? `Codex is fixing ${errors.length} problem(s) in the plan.` : 'Codex is splitting the work into units.')
+      say(i ? `${who('architect')} is fixing ${errors.length} problem(s) in the plan.` : `${who('architect')} is splitting the work into units.`)
       const prevErrors = errors
       const prevPlan = previous
-      plan = await node(`03-split-${i + 1}`, dir => agents.codex({
+      plan = await node(`03-split-${i + 1}`, dir => call({
         node: 'split', stageDir: dir, cwd: project,
-        prompt: P.split({ specOut, criteria, constraints, files, previousErrors: prevErrors, previousPlan: prevPlan }),
-        schema: S.PLAN, effort: cfg.codex.effort.split,
+        prompt: P.split({ specOut, criteria, constraints, files, previousErrors: prevErrors, previousPlan: prevPlan, builders: builderNote }),
+        schema: S.PLAN, effort: cfg.effort.split,
       }).then(r => r.answer))
       errors = validatePlan(plan.units, { protectedFiles: plan.test_files })
       trace.log({ node: 'validate-plan', attempt: i + 1, errors })
@@ -313,18 +295,18 @@ async function execute({ state, agents: injected, interactive, ask }) {
     say(`Plan: ${plan.units.length} unit(s). ${plan.rationale}`)
     printPlan(plan.units)
 
-    // Fan out with no edge between them: Codex writes the checks, Pro designs QA scenarios.
-    say('Codex is writing the checks first while Pro designs QA scenarios.')
+    // Fan out with no edge between them: the tester writes the checks, the outsider designs QA scenarios.
+    say(`${who('tester')} is writing the checks first while ${who('outsider')} designs QA scenarios.`)
     if (!state.beforeTests) { state.beforeTests = await git(integ, 'rev-parse', 'HEAD'); save() }
     const [, scenarioList] = await Promise.all([
-      node('04-tests', dir => agents.codex({
+      node('04-tests', dir => call({
         node: 'tests', stageDir: dir, cwd: integ, prompt: P.tests({ specOut, criteria, plan }),
-        schema: S.TESTS, sandbox: 'workspace-write', effort: cfg.codex.effort.tests,
+        schema: S.TESTS, effort: cfg.effort.tests, avoid: mainBuilders(),
       }).then(r => r.answer)),
-      node('04-scenarios', dir => agents.claude({
-        node: 'scenarios', stageDir: dir, account: 'pro', cwd: dir, prompt: P.scenarios({ brief, specOut, criteria }),
-        schema: S.SCENARIOS, tools: '', effort: cfg.pro.effort,
-      }).then(r => r.answer.scenarios)).catch(err => { if (err.limited) { pause(err); return [] } say(`Pro scenarios unavailable: ${err.message}`); return [] }),
+      node('04-scenarios', dir => call({
+        node: 'scenarios', stageDir: dir, cwd: dir, prompt: P.scenarios({ brief, specOut, criteria }),
+        schema: S.SCENARIOS, effort: cfg.effort.outsider,
+      }).then(r => r.answer.scenarios)).catch(err => { if (err.limited) { pause(err); return [] } say(`QA scenarios unavailable: ${err.message}`); return [] }),
     ])
     stopIfPaused()
     // Protected files come only from the test writer's own commits, never from merged unit work.
@@ -371,9 +353,9 @@ async function execute({ state, agents: injected, interactive, ask }) {
       if (fix >= 2) { say('  The test writer could not fix these. Affected units will likely be held.'); break }
       if (budgetNow().over) { skip('test repair'); break }
       say('Returning the broken checks to the test writer.')
-      await node(`04-tests-fix-${fix + 1}`, dir => agents.codex({
+      await node(`04-tests-fix-${fix + 1}`, dir => call({
         node: 'tests-fix', stageDir: dir, cwd: integ, prompt: P.testsFix({ problems, plan }),
-        schema: S.TESTS, sandbox: 'workspace-write', effort: cfg.codex.effort.tests,
+        schema: S.TESTS, effort: cfg.effort.tests, avoid: mainBuilders(),
       }).then(r => r.answer))
       protectedFiles = await writerCommit('fixed acceptance tests')
     }
@@ -435,19 +417,24 @@ async function execute({ state, agents: injected, interactive, ask }) {
           say(`  ${u.id}: judging attempt ${st.history.length + 1}, which finished before the interruption.`)
         } else {
           if (state.paused) return { status: 'paused', reason: state.paused }
-          say(`  ${u.id}: Max attempt ${n}${compact ? ' (fresh session, compact brief)' : ''}`)
           if (compact) trace.log({ node: `compact:${u.id}`, returns: st.envelopes.length })
+          // A unit stays on the account that started it, so its session can resume. If that account is out
+          // of usage, another builder takes over with a self-contained brief instead of a resume.
+          const selfContained = st.envelopes.length ? P.compactBrief({ unit: u, protectedFiles, env: st.envelopes.at(-1) }) : firstPrompt
           try {
-            out = await node(label, dir => agents.claude({
-              node: `unit:${u.id}`, stageDir: dir, account: 'max', cwd: st.wt,
-              prompt: compact ? P.compactBrief({ unit: u, protectedFiles, env: st.envelopes.at(-1) }) : prompt,
-              schema: S.WORKER, resume: compact ? undefined : st.session, permissionMode: 'acceptEdits',
-              allowedTools: allowRules(u.checks), disallowedTools: denyRules(allowRules(u.checks)), effort: cfg.max.effort,
+            out = await node(label, dir => call({
+              node: `unit:${u.id}`, stageDir: dir, cwd: st.wt,
+              prompt: compact ? selfContained : prompt, freshPrompt: selfContained,
+              schema: S.WORKER, resume: compact ? undefined : st.session, pin: st.account,
+              checks: u.checks, effort: cfg.effort.builder,
+              onStart: acct => say(`  ${u.id}: ${acct.label} attempt ${n}${compact ? ' (fresh session, compact brief)' : ''}`),
             }), { cache: false })
           } catch (err) {
             if (err.limited) return pause(err)
             return { status: 'failed', infra: true, reason: err.message }
           }
+          if (out.account !== st.account) st.session = undefined
+          st.account = out.account
           st.session = out.sessionId
           await commitAll(st.wt, `unit ${u.id} attempt ${st.history.length + 1}`)
           st.pendingGate = out
@@ -474,9 +461,9 @@ async function execute({ state, agents: injected, interactive, ask }) {
         if (verdict.decision === 'review') {
           const diff = tail(await git(st.wt, 'diff', st.base, 'HEAD'), 60000)
           try {
-            const r = await node(`${label}-review`, dir => agents.codex({
+            const r = await node(`${label}-review`, dir => call({
               node: `unit-review:${u.id}`, stageDir: dir, cwd: st.wt, prompt: P.unitReview({ unit: u, diff, checks }),
-              schema: S.UNIT_REVIEW, effort: cfg.codex.effort.unitReview,
+              schema: S.UNIT_REVIEW, effort: cfg.effort.unitReview, avoid: [st.account].filter(Boolean),
             }), { cache: false })
             verdict = gate({ ...evidence, review: r.answer })
           } catch (err) {
@@ -571,12 +558,12 @@ async function execute({ state, agents: injected, interactive, ask }) {
           skip(`replanning ${u.id}`)
           res = { status: 'failed', reason: 'Failed, and the budget does not allow a replan.' }
         } else {
-          say(`  ${u.id}: failed (${res.reason}). The plan is the likely fault; Codex is replanning this unit.`)
+          say(`  ${u.id}: failed (${res.reason}). The plan is the likely fault; ${who('architect')} is replanning this unit.`)
           try {
-            const r = await node(`replan-${u.id}`, dir => agents.codex({
+            const r = await node(`replan-${u.id}`, dir => call({
               node: 'replan', stageDir: dir, cwd: integ,
               prompt: P.replan({ unit: u, envelopes: st.envelopes, specOut, constraints, existingIds: known.map(k => k.id) }),
-              schema: S.PLAN, effort: cfg.codex.effort.split,
+              schema: S.PLAN, effort: cfg.effort.replan,
             }).then(x => x.answer))
             const reps = r.units.map(x => ({ ...x, replanOf: root }))
             const errs = validatePlan(reps, { protectedFiles, existing: known.filter(k => k.id !== u.id) })
@@ -596,7 +583,7 @@ async function execute({ state, agents: injected, interactive, ask }) {
       return res
     }
 
-    say('Max is building. Units with no edge between them run in parallel.')
+    say(`${builders.map(a => a.label).join(', ') || 'No account'} ${builders.length > 1 ? 'are' : 'is'} building. Units with no edge between them run in parallel.`)
     const initial = Object.fromEntries(Object.entries(state.units).map(([id, u]) => [id, u.status]))
     await schedule(state.graph ?? plan.units, runUnit, {
       concurrency: cfg.maxParallel,
@@ -621,7 +608,7 @@ async function execute({ state, agents: injected, interactive, ask }) {
 
     stopIfPaused()
 
-    // Integration: deterministic checks first, then Codex tests and reviews the merged build.
+    // Integration: deterministic checks first, then the reviewer tests and reviews the merged build.
     const merged = () => known.filter(u => state.units[u.id]?.status === 'merged')
     // A fix unit reopened by resume belongs to a review that runs again now; the fresh
     // review's findings decide what gets fixed, so the old one is dropped, not left unrun.
@@ -646,30 +633,34 @@ async function execute({ state, agents: injected, interactive, ask }) {
       const scratch = path.join(wtRoot, `_review-${round}`)
       await gitTry(project, 'worktree', 'remove', '--force', scratch)
       await git(project, 'worktree', 'add', '-q', '--detach', scratch, state.branch)
-      say(`Codex is testing and reviewing the merged build (round ${round}).`)
+      // The reviewer comes from a different provider than the accounts that built the merged units, where possible.
+      const builtBy = [...new Set(merged().map(u => unitState[u.id]?.account).filter(Boolean))]
+      say(`${crew.label('reviewer', { avoid: builtBy })} is testing and reviewing the merged build (round ${round}).`)
       let commands = []
-      let reviewer = 'Codex'
+      let reviewer = 'The reviewer'
+      let parsedCommands = false
       try {
-        const r = await node(`05-review-${round}`, dir => agents.codex({
-          node: 'review', stageDir: dir, cwd: scratch, sandbox: 'workspace-write', effort: cfg.codex.effort.review,
+        const r = await node(`05-review-${round}`, dir => call({
+          node: 'review', stageDir: dir, cwd: scratch, effort: cfg.effort.review, avoid: builtBy,
           prompt: P.review({ brief, specOut, criteria, scenarioList, units: merged(), checkResults: results, round }),
           schema: S.REVIEW,
         }), { cache: false })
         review = r.answer
         commands = r.commands ?? []
-        reviewer = r.viaMax ? 'Max' : 'Codex'
+        reviewer = r.accountLabel ?? reviewer
+        parsedCommands = r.provider === 'codex'
       } finally {
         await gitTry(project, 'worktree', 'remove', '--force', scratch)
       }
       for (const c of review.checks) say(`  ${c.command} -> ${c.outcome}`)
-      // A pass needs a command that succeeded. Codex's own commands are parsed from its event log;
-      // Max's are not, so standing in for Codex its pass counts only on the harness's green checks.
-      const evidenced = reviewer === 'Max' ? results.length > 0 && results.every(c => c.ok) : commands.some(c => c.exitCode === 0)
+      // A pass needs a command that succeeded. Codex's own commands are parsed from its event log; other
+      // providers' are not, so their pass counts only on the harness's green checks.
+      const evidenced = parsedCommands ? commands.some(c => c.exitCode === 0) : results.length > 0 && results.every(c => c.ok)
       if (review.verdict === 'pass' && !evidenced) {
         say(`  ${reviewer} said pass without a command that succeeded. That is not evidence, so it counts as blocked.`)
         review = { ...review, verdict: 'blocked' }
       }
-      // Deterministic results outrank the model: a red check is a finding even if Codex passed.
+      // Deterministic results outrank the model: a red check is a finding even if the reviewer passed.
       const findings = [...review.findings]
       for (const c of results.filter(x => !x.ok)) {
         const owner = merged().find(u => u.checks.some(k => k.command === c.command))
@@ -701,9 +692,9 @@ async function execute({ state, agents: injected, interactive, ask }) {
         if (budgetNow().over) { skip(`revising the checks (round ${round})`); return }
         say(`Returning ${list.length} finding(s) ${why} to the test writer.`)
         try {
-          await node(name, dir => agents.codex({
+          await node(name, dir => call({
             node: 'tests-revise', stageDir: dir, cwd: integ, prompt: P.testsRevise({ findings: list, plan, protectedFiles }),
-            schema: S.TESTS, sandbox: 'workspace-write', effort: cfg.codex.effort.tests,
+            schema: S.TESTS, effort: cfg.effort.tests, avoid: mainBuilders(),
           }).then(r => r.answer), { cache: false })
           protectedFiles = await writerCommit(`revised acceptance tests (round ${round})`)
           progressed = true
@@ -788,7 +779,7 @@ async function execute({ state, agents: injected, interactive, ask }) {
       if (!progressed) break
     }
 
-    // Final touches, in parallel: Pro writes the walkthrough, Max derives constraints.
+    // Final touches, in parallel: the outsider writes the walkthrough, the learner derives constraints.
     const summary = review?.user_facing_summary || 'No verified summary is available.'
     const learnable = learnLog.corrections.length || learnLog.replans.length || learnLog.findings.length
     let walk = { walkthrough: '(skipped)', uncovered: [] }
@@ -796,15 +787,15 @@ async function execute({ state, agents: injected, interactive, ask }) {
     if (budgetNow().over) {
       skip('the walkthrough and the learning step')
     } else {
-      say('Pro is writing the walkthrough while Max derives constraints for future runs.')
+      say(`${who('outsider')} is writing the walkthrough${learnable ? ` while ${who('learner')} derives constraints for future runs` : ''}.`)
       ;[walk, learned] = await Promise.all([
-        node('06-walkthrough', dir => agents.claude({
-          node: 'walkthrough', stageDir: dir, account: 'pro', cwd: dir, prompt: P.walkthrough({ brief, specOut, criteria, summary, verification: review?.criteria ?? [] }),
-          schema: S.WALKTHROUGH, tools: '', effort: cfg.pro.effort,
-        }).then(r => r.answer)).catch(err => { if (err.limited) pause(err); return { walkthrough: `Pro was unavailable: ${err.message}`, uncovered: [] } }),
+        node('06-walkthrough', dir => call({
+          node: 'walkthrough', stageDir: dir, cwd: dir, prompt: P.walkthrough({ brief, specOut, criteria, summary, verification: review?.criteria ?? [] }),
+          schema: S.WALKTHROUGH, effort: cfg.effort.outsider,
+        }).then(r => r.answer)).catch(err => { if (err.limited) pause(err); return { walkthrough: `The walkthrough was unavailable: ${err.message}`, uncovered: [] } }),
         learnable
-          ? node('06-learn', dir => agents.claude({
-            node: 'learn', stageDir: dir, account: 'max', cwd: dir, tools: '', effort: 'medium',
+          ? node('06-learn', dir => call({
+            node: 'learn', stageDir: dir, cwd: dir, effort: cfg.effort.learn,
             prompt: P.learn({ corrections: learnLog.corrections, replans: learnLog.replans, findings: learnLog.findings, constraints }), schema: S.LEARN,
           }).then(r => r.answer.constraints)).catch(err => { if (err.limited) pause(err); return [] })
           : Promise.resolve([]),
@@ -820,8 +811,11 @@ async function execute({ state, agents: injected, interactive, ask }) {
     const cell = v => String(v ?? '').replace(/\|/g, '/').replace(/\r?\n/g, ' ')
     const unitsTable = known.map(u => {
       const s = state.units[u.id] ?? { status: 'not run', attempts: 0, reason: '' }
-      return `| ${u.id} | ${u.lane} | ${s.status} | ${s.attempts ?? 0} | ${s.diffLines ?? 0} | ${s.turns ?? 0} | ${money(s.costUsd)} | ${cell(s.reason)} |`
+      const by = roster.accounts.find(a => a.id === unitState[u.id]?.account)?.label ?? ''
+      return `| ${u.id} | ${u.lane} | ${s.status} | ${by} | ${s.attempts ?? 0} | ${s.diffLines ?? 0} | ${s.turns ?? 0} | ${money(s.costUsd)} | ${cell(s.reason)} |`
     })
+    const crewTable = crew.tallies().filter(t => t.calls).map(t =>
+      `| ${t.label} | ${t.provider} | ${t.calls} | ${money(t.costUsd)} | ${t.tokens} | ${cell(t.limited ? 'hit its usage limit' : '')} |`)
     const diffstat = await git(project, 'diff', '--stat', base, state.branch)
     const report = [
       `# ${specOut.title}`,
@@ -829,9 +823,15 @@ async function execute({ state, agents: injected, interactive, ask }) {
       `Run ${runId}. Branch \`${state.branch}\` from \`${base}\`.`,
       `Review verdict: **${state.review ?? 'none'}**. Estimated Claude spend: ${money(trace.costUsd)}. Codex tokens: ${trace.codexTokens}.`,
       '',
-      '| Unit | Lane | Status | Attempts | Diff lines | Turns | Cost | Reason |',
-      '| --- | --- | --- | --- | --- | --- | --- | --- |',
+      '| Unit | Lane | Status | Built by | Attempts | Diff lines | Turns | Cost | Reason |',
+      '| --- | --- | --- | --- | --- | --- | --- | --- | --- |',
       ...unitsTable,
+      '',
+      '## Crew',
+      '',
+      ...(crewTable.length
+        ? ['| Account | Provider | Calls | Cost | Tokens | Note |', '| --- | --- | --- | --- | --- | --- |', ...crewTable]
+        : ['(no agent calls in this session)']),
       '',
       '## Verified summary',
       '',

@@ -13,6 +13,8 @@ param(
 
     [switch]$Force,
 
+    [switch]$Write,
+
     [ValidateSet('codex', 'claude', 'claude2')]
     [string]$Session,
 
@@ -35,17 +37,22 @@ Build from one brief (automatic):
   dc trace <run>                 Nodes, attempts, gate decisions and cost.
   dc ship <run>                  Squash a finished run onto your branch.
   dc drop <run>                  Discard a run's branches and worktrees.
+  dc accounts                    Show the accounts a run uses and who takes each role.
+  dc accounts detect [-Write]    Find logged-in Codex, Claude and Devin CLIs; -Write
+                                 saves them to your accounts file.
 
-  Codex writes a checkable spec. Pro writes acceptance criteria. Codex splits
-  the work into units with named dependencies, and code validates the plan.
-  Codex writes the tests first while Pro designs QA scenarios. Max builds each
-  unit in its own worktree, in parallel where nothing crosses between units.
-  Code runs each unit's checks and scope; the gate merges by blast radius.
-  Checks that fail for the wrong reason go back to the test writer first.
-  Failures go back to their unit only, three tries, then the unit is replanned.
-  Codex tests the merged build and returns defects to the units that own them.
-  Pro writes the walkthrough, Max turns fixes into rules for future runs, and
-  you approve one thing: shipping.
+  Each step takes the account best suited to its role (dc accounts shows who).
+  The architect writes a checkable spec and splits it into units with named
+  dependencies; code validates the plan. The outsider writes acceptance
+  criteria and QA scenarios from the brief alone. The tester writes the tests
+  first. Builders take units in their own worktrees, in parallel across
+  accounts where nothing crosses between units. Code runs each unit's checks
+  and scope; the gate merges by blast radius. Checks that fail for the wrong
+  reason go back to the tester first. Failures go back to their unit only,
+  three tries, then the unit is replanned. The reviewer, on a different
+  provider than the builders where possible, tests the merged build. An
+  account that hits its usage limit hands its work to the next one. You
+  approve one thing: shipping.
 
 Open three independent sessions in the current project:
   dc consulting   codex implements, claude verifies, claude2 checks public docs.
@@ -57,7 +64,7 @@ You can use dc, dcrew, or devc anywhere you would type devcrew.
     return
 }
 
-if ($Mode -in 'new', 'resume', 'trace', 'ship', 'drop', 'runs') {
+if ($Mode -in 'new', 'resume', 'trace', 'ship', 'drop', 'runs', 'accounts') {
     $nodeArgs = @($cli, $Mode) + @($Rest | Where-Object { $_ })
     if ($Folder) {
         $target = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Folder)
@@ -66,6 +73,7 @@ if ($Mode -in 'new', 'resume', 'trace', 'ship', 'drop', 'runs') {
     if ($PSBoundParameters.ContainsKey('BudgetUsd')) { $nodeArgs += @('--budget-usd', [string]$BudgetUsd) }
     if ($PSBoundParameters.ContainsKey('BudgetCodexTokens')) { $nodeArgs += @('--budget-codex-tokens', [string]$BudgetCodexTokens) }
     if ($Force) { $nodeArgs += '--force' }
+    if ($Write) { $nodeArgs += '--write' }
     & node @nodeArgs
     exit $LASTEXITCODE
 }

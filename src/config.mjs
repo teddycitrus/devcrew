@@ -1,24 +1,22 @@
-import os from 'node:os'
 import path from 'node:path'
 import { readJson } from './util.mjs'
 
-// Effort is set per node so one expensive global setting (xhigh) never applies to every call.
+// Which accounts exist and which roles they take come from the roster (src/accounts.mjs). This file
+// holds the run's own settings. Effort and timeouts are set per role or node, whichever account runs it,
+// so one expensive setting never applies to every call.
 export const DEFAULTS = {
-  codex: {
-    model: null,
-    effort: { spec: 'medium', split: 'medium', tests: 'medium', unitReview: 'medium', review: 'high' },
+  effort: {
+    spec: 'medium', split: 'medium', replan: 'medium', tests: 'medium', unitReview: 'medium', review: 'high',
+    builder: 'high', outsider: 'medium', learn: 'medium',
   },
-  max: { model: null, effort: 'high' },
-  pro: { model: null, effort: 'medium', configDir: path.join(os.homedir(), '.claude-2') },
-  // When Codex hits its usage limit, Max runs Codex's nodes for the rest of the run ('max'),
+  // When an account hits its usage limit, the next account ranked for that role takes its work ('next'),
   // or the run pauses until the limit resets ('pause').
-  codexFallback: 'max',
-  // The same for Pro's nodes (acceptance, scenarios, walkthrough).
-  proFallback: 'max',
+  fallback: 'next',
   // 'skip' runs every node on devcrew's node-rules.md and the project's CLAUDE.md instead of your
   // global CLAUDE.md; 'keep' loads the global file as an interactive session would.
   globalInstructions: 'skip',
-  maxParallel: 2,
+  // 'auto' runs about two units per builder account, between 2 and 8.
+  maxParallel: 'auto',
   unitAttempts: 3,
   replansPerUnit: 1,
   splitRetries: 2,
@@ -27,7 +25,7 @@ export const DEFAULTS = {
   maxDiffLines: 600,
   // Run budget. Once either cap is reached no new work starts; null means no cap.
   budget: { claudeUsd: 25, codexTokens: 4000000 },
-  timeoutMinutes: { codex: 25, max: 40, pro: 15, check: 10 },
+  timeoutMinutes: { architect: 25, tester: 25, reviewer: 25, builder: 40, outsider: 15, learner: 15, check: 10 },
 }
 
 function merge(base, over) {
@@ -39,6 +37,24 @@ function merge(base, over) {
   return out
 }
 
+// devcrew 2 named settings after providers (codex.effort, max.effort, timeoutMinutes.pro). They still
+// work and map onto the roles those providers used to fill.
+export function upgrade(user) {
+  const out = { ...user }
+  const effort = { ...(user.codex?.effort ?? {}) }
+  if (user.max?.effort) Object.assign(effort, { builder: user.max.effort, learn: user.max.effort })
+  if (user.pro?.effort) effort.outsider = user.pro.effort
+  out.effort = { ...effort, ...(user.effort ?? {}) }
+  const t = user.timeoutMinutes ?? {}
+  out.timeoutMinutes = {
+    ...(t.codex ? { architect: t.codex, tester: t.codex, reviewer: t.codex } : {}),
+    ...(t.max ? { builder: t.max, learner: t.max } : {}),
+    ...(t.pro ? { outsider: t.pro } : {}),
+    ...Object.fromEntries(Object.entries(t).filter(([k]) => !['codex', 'max', 'pro'].includes(k))),
+  }
+  return out
+}
+
 export function loadConfig(project) {
-  return merge(DEFAULTS, readJson(path.join(project, '.devcrew', 'config.json'), {}))
+  return merge(DEFAULTS, upgrade(readJson(path.join(project, '.devcrew', 'config.json'), {})))
 }

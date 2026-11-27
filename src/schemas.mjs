@@ -80,3 +80,47 @@ export const WALKTHROUGH = obj({
 export const LEARN = obj({
   constraints: { type: 'array', items: obj({ rule: str, because: str }) },
 })
+
+// Codex and Claude enforce these schemas themselves. Providers that cannot (Devin, a custom command)
+// print JSON as text, so the harness checks it against the same schema. Returns a list of problems.
+export function validate(schema, value, at = 'answer') {
+  const types = [].concat(schema.type ?? [])
+  const kind = v => (v === null ? 'null' : Array.isArray(v) ? 'array' : Number.isInteger(v) ? 'integer' : typeof v)
+  const fits = t => kind(value) === t || (t === 'number' && kind(value) === 'integer')
+  if (types.length && !types.some(fits)) return [`${at} should be ${types.join(' or ')}, got ${kind(value)}`]
+  if (schema.enum && !schema.enum.includes(value)) return [`${at} should be one of ${schema.enum.join(', ')}`]
+  const problems = []
+  if (kind(value) === 'object') {
+    for (const key of schema.required ?? []) if (!(key in value)) problems.push(`${at}.${key} is missing`)
+    for (const [key, v] of Object.entries(value)) {
+      const sub = schema.properties?.[key]
+      if (sub) problems.push(...validate(sub, v, `${at}.${key}`))
+      else if (schema.additionalProperties === false) problems.push(`${at}.${key} is not allowed`)
+    }
+  }
+  if (kind(value) === 'array' && schema.items) value.forEach((v, i) => problems.push(...validate(schema.items, v, `${at}[${i}]`)))
+  return problems
+}
+
+// The last complete JSON object in a CLI's text output, ignoring prose and code fences around it.
+export function extractJson(text) {
+  const s = String(text ?? '').slice(-400000)
+  for (let start = s.lastIndexOf('{'); start !== -1; start = s.lastIndexOf('{', start - 1)) {
+    let depth = 0, inString = false, escaped = false
+    for (let i = start; i < s.length; i++) {
+      const c = s[i]
+      if (inString) { if (escaped) escaped = false; else if (c === '\\') escaped = true; else if (c === '"') inString = false; continue }
+      if (c === '"') inString = true
+      else if (c === '{') depth++
+      else if (c === '}' && --depth === 0) {
+        try {
+          const v = JSON.parse(s.slice(start, i + 1))
+          // An object nested inside a larger one is not the answer; keep looking further left.
+          if (v && typeof v === 'object' && !Array.isArray(v) && !/[{,]\s*"[^"]*"\s*:\s*$/.test(s.slice(0, start))) return v
+        } catch { /* not JSON from here */ }
+        break
+      }
+    }
+  }
+  return null
+}
