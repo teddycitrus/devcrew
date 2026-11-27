@@ -252,6 +252,19 @@ ${SHELL}
 Run each check again and return the files you changed, each outcome, and notes.`
 }
 
+export function testsRevise({ findings, plan, protectedFiles }) {
+  return `The integration review of the merged build found gaps in the checks you wrote. Workers may not change tests, so these come back to you, the node that wrote them:
+
+${findings.map(f => `- ${f.reason}\n  evidence: ${f.evidence}\n  files: ${f.files.join(', ')}`).join('\n')}
+
+Change only test files and test configuration. Do not change implementation files. Do not install packages: use what is already installed. Keep every existing check command working, and put new tests in files the existing check commands already run. Test files:
+${list([...new Set([...plan.test_files, ...protectedFiles])])}
+
+${SHELL}
+
+Run every check again and return the files you changed, each outcome, and notes. A check that now fails because the implementation is wrong is fine; the integration loop returns it to the unit that owns the code.`
+}
+
 export function retry(env) {
   return `Your unit came back from the gate.
 

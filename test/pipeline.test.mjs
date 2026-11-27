@@ -27,7 +27,7 @@ const CLI_PLAIN = "const { double } = require('./double.js')\nprocess.stdout.wri
 const CLI_STRICT = "const { double } = require('./double.js')\nconst n = Number(process.argv[2])\nif (!Number.isInteger(n)) { process.stderr.write('usage: cli <int>\\n'); process.exit(2) }\nprocess.stdout.write(double(n) + '\\n')\n"
 
 // opts: brokenTest, doubleWrongTimes, strayEdit, reviewFindsOnce, crashReview, cost, gaps, limitCli,
-// limitUnitReview, cliBreaksOnCorrection
+// limitUnitReview, cliBreaksOnCorrection, doubleAlwaysWrong, reviewFindsTestGap, reviewFindsNew, limitFix
 function fakeAgents(calls, opts = {}) {
   const count = {}
   const n = key => (count[key] = (count[key] ?? 0) + 1)
@@ -62,6 +62,10 @@ function fakeAgents(calls, opts = {}) {
         write(cwd, 'test/cli.test.js', opts.brokenTest ? "const assert = require('assert'\nassert.ok(\n" : CLI_TEST)
         return codexOut({ files: ['test/double.test.js', 'test/cli.test.js'], results: [], notes: '' })
       }
+      if (node === 'tests-revise') {
+        write(cwd, 'test/cli.test.js', `${CLI_TEST}assert.throws(() => execFileSync(process.execPath, ['src/cli.js', 'abc'], { stdio: 'pipe' }), e => e.status === 2)\n`)
+        return codexOut({ files: ['test/cli.test.js'], results: [], notes: 'covered bad input' })
+      }
       if (node === 'tests-fix') {
         write(cwd, 'test/cli.test.js', CLI_TEST)
         return codexOut({ files: ['test/cli.test.js'], results: [], notes: 'fixed syntax' })
@@ -72,6 +76,20 @@ function fakeAgents(calls, opts = {}) {
       }
       if (node === 'review') {
         if (opts.crashReview && n('crash') === 1) throw new Error('network down')
+        if (opts.reviewFindsTestGap && n('testGap') === 1) {
+          return codexOut({
+            verdict: 'fix', checks: [{ command: 'node src/cli.js abc', outcome: 'exited 2, but no test covers it' }],
+            findings: [{ unit: 'cli', reason: 'no check covers bad input', evidence: 'test/cli.test.js never runs node src/cli.js abc', scope: '', files: ['test/cli.test.js'] }],
+            optional_polish: [], user_facing_summary: '',
+          })
+        }
+        if (opts.reviewFindsNew && n('reviewNew') === 1) {
+          return codexOut({
+            verdict: 'fix', checks: [{ command: 'node src/cli.js', outcome: 'printed NaN' }],
+            findings: [{ unit: 'new', reason: 'no argument prints NaN', evidence: 'node src/cli.js printed NaN', scope: 'src/args.js only', files: ['src/args.js'] }],
+            optional_polish: [], user_facing_summary: '',
+          })
+        }
         if (opts.reviewFindsOnce && n('review') === 1) {
           return codexOut({
             verdict: 'fix', checks: [{ command: 'node src/cli.js abc', outcome: 'printed NaN' }],
@@ -115,6 +133,11 @@ function fakeAgents(calls, opts = {}) {
         if (opts.strayEdit && k === 2) fs.rmSync(path.join(cwd, 'README.md'), { force: true })
         write(cwd, 'src/cli.js', opts.cliBreaksOnCorrection && k > 1 ? 'syntax error here(\n' : opts.reviewFindsOnce && k < 3 ? CLI_PLAIN : CLI_STRICT)
         return claudeOut({ summary: 'cli', handoff: 'src/cli.js', check_dispute: '' }, `sess-cli-${k}`)
+      }
+      if (node.startsWith('unit:fix-')) {
+        if (opts.limitFix) throw new AgentError('Max hit its usage limit: You have hit your usage limit.', cwd, { costUsd: 0.02, limited: true })
+        write(cwd, 'src/args.js', 'module.exports = a => a\n')
+        return claudeOut({ summary: 'fix', handoff: '', check_dispute: '' }, 'sess-fix')
       }
       if (node === 'walkthrough') return claudeOut({ walkthrough: 'node src/cli.js 6', uncovered: [] })
       if (node === 'learn') return claudeOut({ constraints: [{ rule: 'CLIs validate input before computing', because: 'NaN finding' }] })
@@ -292,4 +315,28 @@ test('a unit that fails the same way twice is replanned, and its dependents wait
   assert.equal(state.units.cli.status, 'merged', 'cli was rewired to wait on double-v2')
   assert.ok(calls.indexOf('max:unit:double-v2') < calls.indexOf('max:unit:cli'))
   assert.ok(state.learn.replans.some(r => /double was replaced by double-v2/.test(r)), 'the replan feeds the learning edge')
+})
+
+test('a finding about the checks goes back to the test writer, not to a worker that may not change tests', { timeout: 300000 }, async () => {
+  const project = freshProject()
+  const calls = []
+  const state = await newRun({ project, brief: 'Build a doubling CLI', agents: fakeAgents(calls, { reviewFindsTestGap: true }), interactive: false })
+  assert.equal(state.review, 'pass')
+  assert.ok(calls.includes('codex:tests-revise'))
+  assert.ok(!calls.some(c => /max:unit:(fix-|cli:resume)/.test(c)), 'no worker was asked to change a protected test')
+  assert.ok(!state.known.some(k => k.id.startsWith('fix-')))
+  const test = execFileSync('git', ['show', `${state.branch}:test/cli.test.js`], { cwd: project, encoding: 'utf8' })
+  assert.match(test, /'abc'/, 'the revised check is on the integration branch')
+})
+
+test('a fix unit reopened by resume is dropped when the integration review runs again', { timeout: 300000 }, async () => {
+  const project = freshProject()
+  await assert.rejects(newRun({ project, brief: 'Build a doubling CLI', agents: fakeAgents([], { reviewFindsNew: true, limitFix: true }), interactive: false }), /paused/)
+  const paused = runs().find(r => r.project === project)
+  assert.equal(paused.units['fix-1-1'].status, 'paused')
+  const done = await resume(paused.runId, { agents: fakeAgents([]), interactive: false })
+  assert.equal(done.review, 'pass')
+  assert.ok(!done.known.some(k => k.id === 'fix-1-1'), 'the stale fix unit is gone')
+  const report = fs.readFileSync(path.join(home, 'runs', done.runId, 'report.md'), 'utf8')
+  assert.doesNotMatch(report, /fix-1-1/)
 })

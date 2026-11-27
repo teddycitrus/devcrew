@@ -38,6 +38,7 @@ flowchart LR
     PRE --> W
     G -->|merge| INT["Integration<br/><sub>checks, then Codex review</sub>"]
     INT -.->|"findings to owning unit"| W
+    INT -.->|"findings about checks"| TESTS
     G -.->|"3 failures: replan unit"| SPLIT
     INT --> FIN["Walkthrough + learning<br/><sub>Pro and Max</sub>"]
     FIN -->|rules| MEM[(".devcrew/constraints.md")]
@@ -87,6 +88,7 @@ sequenceDiagram
     H->>H: run every check on the merged build
     H->>C: test and review merged build
     C-->>H: findings per unit
+    H->>C: findings about the checks go to the test writer
     H->>M: return only the owning units
     par final touches
         H->>P: walkthrough and coverage
@@ -104,12 +106,12 @@ Rules the harness always applies:
 3. A check is green only when its command exits 0. A deterministic red check outranks a model's pass, and Codex's integration pass counts only if Codex actually ran a command that succeeded.
 4. Gate evidence is read in order: checks, scope, trajectory, rollback history, then the model's review.
 5. Lanes: `contained` merges on green checks and clean scope, unless similar units in this project were rolled back more than 25 percent of the time, in which case it needs a review. `wide` also needs a clean trajectory (fewer than 3 attempts, at most one scope violation, no repeated identical failure, diff within `maxDiffLines`), a rollback rate at or below 25 percent and a passing review, otherwise it is held. `hard` (migrations, data deletion, production writes, money, credentials) never runs.
-6. A failure returns its unit only, never the batch, with a scope line that fences the fix. A merged unit whose integration correction fails stays merged, because its code is already on the branch, and the report flags it for you.
+6. A failure returns its unit only, never the batch, with a scope line that fences the fix. An integration finding that names only test files goes back to the test writer, since no worker may change tests; the next round reruns every check. A merged unit whose integration correction fails stays merged, because its code is already on the branch, and the report flags it for you.
 7. Every verdict changes what runs next: a return gets a new envelope, a repeated failure stops the retries and replans, a hold waits for you.
 8. Rollback history is per unit: a shipped unit counts as rolled back when its run was reverted or every file it changed is back to its pre-ship content. Similar past units (same lane, overlapping or same-folder ownership) are preferred over the lane as a whole.
 9. Once the budget is reached no new unit, replan, correction, review or learning step starts; running units finish, and the report lists what was skipped.
 10. Every node's output is saved. `dc resume <run>` reuses finished nodes, keeps merged and held units, and reopens unfinished units in their worktrees with their sessions and envelopes. A run whose process died shows as `interrupted` in `dc runs`; a run whose process is still alive cannot be resumed a second time (`-Force` overrides). Resuming with a larger budget (`dc resume <run> -BudgetUsd 10`) reopens the units and steps the old budget skipped.
-11. A provider usage limit is never retried and never counts as a verdict: the unit is paused, nothing new starts, and the run stops with a message to resume once the limit resets. Resume reopens paused, skipped and blocked units and units held or failed only because an agent call or review step crashed. A worker attempt that finished before an interruption is judged again rather than redone. Merges into the integration branch run one at a time.
+11. A provider usage limit is never retried and never counts as a verdict: the unit is paused, nothing new starts, and the run stops with a message to resume once the limit resets. Resume reopens paused, skipped and blocked units and units held or failed only because an agent call or review step crashed. A worker attempt that finished before an interruption is judged again rather than redone. An unfinished integration fix is dropped on resume, because the integration review runs again and its findings decide what gets fixed. Merges into the integration branch run one at a time.
 12. The only human step is `ship`. Shipping takes merged work only; held, failed, blocked and skipped units are listed in the report.
 
 Limits and defaults (override in `<project>/.devcrew/config.json`):
@@ -150,7 +152,7 @@ Run the tests:
 npm test
 ```
 
-The end-to-end tests build a small CLI in temporary repositories with real git, worktrees, checks, gate, merges, learning, rollback detection and ship. They also crash and resume a run, cap one by budget and reopen it with more, pause one on a usage limit, replan a unit that keeps failing, and keep a unit merged when its integration correction fails. Only the model calls are faked.
+The end-to-end tests build a small CLI in temporary repositories with real git, worktrees, checks, gate, merges, learning, rollback detection and ship. They also crash and resume a run, cap one by budget and reopen it with more, pause one on a usage limit, replan a unit that keeps failing, keep a unit merged when its integration correction fails, send findings about the checks back to the test writer, and drop a stale integration fix on resume. Only the model calls are faked.
 
 ## License
 

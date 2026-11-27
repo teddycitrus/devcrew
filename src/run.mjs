@@ -558,6 +558,12 @@ async function execute({ state, agents: injected, interactive, ask }) {
 
     // Integration: deterministic checks first, then Codex tests and reviews the merged build.
     const merged = () => known.filter(u => state.units[u.id]?.status === 'merged')
+    // A fix unit reopened by resume belongs to a review that runs again now; the fresh
+    // review's findings decide what gets fixed, so the old one is dropped, not left unrun.
+    for (let i = known.length - 1; i >= 0; i--) {
+      if (known[i].lens === 'integration fix' && !state.units[known[i].id]) known.splice(i, 1)
+    }
+    const isTestFinding = f => f.files?.length > 0 && f.files.every(x => protectedFiles.includes(x) || TEST_FILE.test(x))
     let review = null
     for (let round = 1; round <= cfg.integrationRounds + 1; round++) {
       const seen = new Set()
@@ -609,14 +615,37 @@ async function execute({ state, agents: injected, interactive, ask }) {
       if (!red && review.verdict === 'blocked') break
       if (round > cfg.integrationRounds || !findings.length) break
 
-      // Correction edge: return each unit with its own findings, never the batch.
+      // Correction edge: each finding goes back to the node that produced what it names.
+      // Findings about the checks go to the test writer, since no worker may change tests.
+      let progressed = false
+      const testFindings = findings.filter(isTestFinding)
+      if (testFindings.length) {
+        if (budgetNow().over) skip(`revising the checks (round ${round})`)
+        else {
+          say(`Returning ${testFindings.length} finding(s) about the checks to the test writer.`)
+          try {
+            await node(`05-tests-revise-${round}`, dir => agents.codex({
+              node: 'tests-revise', stageDir: dir, cwd: integ, prompt: P.testsRevise({ findings: testFindings, plan, protectedFiles }),
+              schema: S.TESTS, sandbox: 'workspace-write', effort: cfg.codex.effort.tests,
+            }).then(r => r.answer), { cache: false })
+            await commitAll(integ, `revised acceptance tests (round ${round})`)
+            protectedFiles = await protect()
+            progressed = true
+            learnLog.findings.push(`${testFindings.map(f => f.reason).join('; ')}\nACCEPTED  the test writer revised the checks`)
+          } catch (err) {
+            if (err.limited) pause(err)
+            else say(`  The test writer could not revise the checks: ${err.message}`)
+          }
+        }
+      }
+      stopIfPaused()
+      // Everything else returns its unit with its own findings, never the batch.
       const byUnit = new Map()
-      for (const f of findings) {
+      for (const f of findings.filter(x => !isTestFinding(x))) {
         const key = merged().some(u => u.id === f.unit) ? f.unit : 'new'
         byUnit.set(key, [...(byUnit.get(key) ?? []), f])
       }
-      say(`Returning ${byUnit.size} unit(s) for correction.`)
-      let progressed = false
+      if (byUnit.size) say(`Returning ${byUnit.size} unit(s) for correction.`)
       await pool([...byUnit.entries()], cfg.maxParallel, async ([id, group]) => {
         if (state.paused) return
         if (budgetNow().over) { skip(`correcting ${id}`); return }
@@ -625,7 +654,7 @@ async function execute({ state, agents: injected, interactive, ask }) {
           scope: group.map(f => f.scope).filter(Boolean).join(' ') || 'Fix the findings only.',
         })
         if (id === 'new') {
-          const owns = [...new Set(group.flatMap(f => f.files))]
+          const owns = [...new Set(group.flatMap(f => f.files))].filter(f => !isTestFinding({ files: [f] }))
           const redChecks = allChecks.filter(c => results.some(r => r.command === c.command && !r.ok))
           const checks = redChecks.length ? redChecks : specOut.global_checks
           if (!owns.length || !checks.length) {
@@ -634,7 +663,7 @@ async function execute({ state, agents: injected, interactive, ask }) {
           }
           // Ids come from the units already known, so a resumed run never reuses an old fix's worktree.
           let n = 1
-          while (known.some(k => k.id === `fix-${round}-${n}`)) n++
+          while (known.some(k => k.id === `fix-${round}-${n}`) || unitState[`fix-${round}-${n}`]) n++
           const u = { id: `fix-${round}-${n}`, goal: group.map(f => f.reason).join('; '), lens: 'integration fix', lane: 'wide', owns, depends_on: [], checks, handoff: '' }
           known.push(u)
           const res = await runUnit(u)
