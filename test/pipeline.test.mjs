@@ -92,6 +92,13 @@ function fakeAgents(calls, opts = {}) {
             optional_polish: [], user_facing_summary: '',
           })
         }
+        if (opts.cliRefusesFix && n('refuse') === 1) {
+          return codexOut({
+            verdict: 'fix', checks: [{ command: 'node src/cli.js abc', outcome: 'usage line is not lowercase' }],
+            findings: [{ unit: 'cli', reason: 'the usage line must start with lowercase usage:', evidence: 'stderr was Usage: cli <int>', scope: 'src/cli.js', files: ['src/cli.js'] }],
+            optional_polish: [], user_facing_summary: '',
+          })
+        }
         if (opts.hardFinding && n('hardFinding') === 1) {
           return codexOut({
             verdict: 'fix', checks: [{ command: 'sqlite3 db check', outcome: 'schema not migrated' }],
@@ -155,6 +162,9 @@ function fakeAgents(calls, opts = {}) {
       if (node === 'unit:cli') {
         if (opts.limitCli) throw new AgentError('Max hit its usage limit at unit:cli: You have hit your usage limit.', cwd, { costUsd: 0.02, limited: true })
         const k = n('cli')
+        if (opts.cliRefusesFix && k > 1) {
+          return claudeOut({ summary: 'I made no changes: the fix would break test/cli.test.js, which I may not edit.', handoff: 'src/cli.js', check_dispute: 'test/cli.test.js pins the current usage line' }, `sess-cli-${k}`)
+        }
         if (opts.unitFixture) write(cwd, 'test/fixtures/input.json', '[6]\n')
         if (opts.strayEdit && k === 1) write(cwd, 'README.md', 'stray edit outside scope\n')
         if (opts.strayEdit && k === 2) fs.rmSync(path.join(cwd, 'README.md'), { force: true })
@@ -455,4 +465,18 @@ test('a finding that needs a hard-lane unit\'s files is never turned into a fix 
   assert.ok(state.hardWaits.some(w => /needs migrate, a hard-lane unit only you can run/.test(w)))
   const report = fs.readFileSync(path.join(home, 'runs', state.runId, 'report.md'), 'utf8')
   assert.match(report, /## Waiting on hard-lane work\s+- the schema migration was never applied/)
+})
+
+test('a correction the worker refuses because a test pins the old behavior goes to the test writer', { timeout: 300000 }, async () => {
+  const calls = []
+  const agents = fakeAgents(calls, { cliRefusesFix: true })
+  const state = await newRun({ project: freshProject(), brief: 'Build a doubling CLI', agents, interactive: false })
+  const cliCalls = calls.map((c, i) => [c, i]).filter(([c]) => c.startsWith('max:unit:cli'))
+  assert.equal(cliCalls.length, 2, 'the unit is returned once, not again after it changed nothing')
+  const revise = calls.indexOf('codex:tests-revise')
+  assert.ok(revise > cliCalls[1][1], 'the finding went to the test writer after the worker refused')
+  assert.match(agents.prompts['tests-revise'], /made no change and said: test\/cli\.test\.js pins the current usage line/)
+  assert.match(state.units.cli.reason, /changed nothing for its integration finding, which went to the test writer/)
+  const trace = fs.readFileSync(path.join(home, 'runs', state.runId, 'trace.jsonl'), 'utf8')
+  assert.match(trace, /05-tests-dispute-1/)
 })

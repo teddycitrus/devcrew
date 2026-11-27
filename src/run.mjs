@@ -498,7 +498,7 @@ async function execute({ state, agents: injected, interactive, ask }) {
           state.handoffs[u.id] = out.answer.handoff
           if (st.envelopes.length) learnLog.corrections.push(`${st.envelopes.at(-1)}\nACCEPTED  ${u.id} green on attempt ${metrics.attempt}: ${out.answer.summary}`)
           say(`  ${u.id}: merged. ${verdict.reason}`)
-          return { status: 'merged', reason: verdict.reason }
+          return { status: 'merged', reason: verdict.reason, summary: out.answer.summary, dispute: out.answer.check_dispute }
         }
         if (verdict.decision === 'hold') {
           say(`  ${u.id}: held for you. ${verdict.reason}`)
@@ -697,25 +697,27 @@ async function execute({ state, agents: injected, interactive, ask }) {
       // Correction edge: each finding goes back to the node that produced what it names.
       // Findings about the checks go to the test writer, since no worker may change tests.
       let progressed = false
-      const testFindings = actionable.filter(isTestFinding)
-      if (testFindings.length) {
-        if (budgetNow().over) skip(`revising the checks (round ${round})`)
-        else {
-          say(`Returning ${testFindings.length} finding(s) about the checks to the test writer.`)
-          try {
-            await node(`05-tests-revise-${round}`, dir => agents.codex({
-              node: 'tests-revise', stageDir: dir, cwd: integ, prompt: P.testsRevise({ findings: testFindings, plan, protectedFiles }),
-              schema: S.TESTS, sandbox: 'workspace-write', effort: cfg.codex.effort.tests,
-            }).then(r => r.answer), { cache: false })
-            protectedFiles = await writerCommit(`revised acceptance tests (round ${round})`)
-            progressed = true
-            learnLog.findings.push(`${testFindings.map(f => f.reason).join('; ')}\nACCEPTED  the test writer revised the checks`)
-          } catch (err) {
-            if (err.limited) pause(err)
-            else say(`  The test writer could not revise the checks: ${err.message}`)
-          }
+      const reviseTests = async (list, name, why) => {
+        if (budgetNow().over) { skip(`revising the checks (round ${round})`); return }
+        say(`Returning ${list.length} finding(s) ${why} to the test writer.`)
+        try {
+          await node(name, dir => agents.codex({
+            node: 'tests-revise', stageDir: dir, cwd: integ, prompt: P.testsRevise({ findings: list, plan, protectedFiles }),
+            schema: S.TESTS, sandbox: 'workspace-write', effort: cfg.codex.effort.tests,
+          }).then(r => r.answer), { cache: false })
+          protectedFiles = await writerCommit(`revised acceptance tests (round ${round})`)
+          progressed = true
+          learnLog.findings.push(`${list.map(f => f.reason).join('; ')}\nACCEPTED  the test writer revised the checks`)
+        } catch (err) {
+          if (err.limited) pause(err)
+          else say(`  The test writer could not revise the checks: ${err.message}`)
         }
       }
+      const testFindings = actionable.filter(isTestFinding)
+      if (testFindings.length) await reviseTests(testFindings, `05-tests-revise-${round}`, 'about the checks')
+      // A unit whose worker changes nothing for its finding is saying the fix conflicts with the checks
+      // it may not edit. Those findings go to the test writer, which may change them, with its reason.
+      const disputed = []
       stopIfPaused()
       // Everything else returns its unit with its own findings, never the batch.
       const byUnit = new Map()
@@ -766,12 +768,21 @@ async function execute({ state, agents: injected, interactive, ask }) {
         st.base = await git(st.wt, 'rev-parse', 'HEAD')
         st.envelopes.push(env)
         say(`  ${id}: returned from integration.`)
+        const before = st.base
         const res = await attemptLoop(u, st, st.session ? P.retry(env) : `${P.worker({ unit: u, specOut, deps: [], protectedFiles })}\n\n${env}`)
+        if (res.status === 'merged' && !(await changedFiles(st.wt, before)).length) {
+          const said = (res.dispute?.trim() || res.summary || '').slice(0, 1500)
+          disputed.push(...group.map(f => ({ ...f, evidence: `${f.evidence}\nThe unit's worker made no change and said: ${said}` })))
+          record(u, st, { ...res, reason: 'Merged. It changed nothing for its integration finding, which went to the test writer.' })
+          say(`  ${id}: changed nothing for the finding, so it goes to the test writer.`)
+          return
+        }
         if (res.status === 'merged') record(u, st, res)
         else if (res.status === 'paused') record(u, st, { status: 'merged', reason: `Merged; its integration correction is paused: ${res.reason}`, correction: 'paused' })
         else flag(`${res.status} (${res.reason}).`)
         if (res.status === 'merged') { progressed = true; learnLog.findings.push(`${env}\nACCEPTED  ${id} fixed`) }
       })
+      if (disputed.length && !state.paused) await reviseTests(disputed, `05-tests-dispute-${round}`, 'that a worker could not fix without changing the checks')
       save()
       stopIfPaused()
       if (!progressed) break
