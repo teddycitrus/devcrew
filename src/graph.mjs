@@ -1,4 +1,4 @@
-import { matches, overlaps } from './glob.mjs'
+import { matches, normalize, overlaps } from './glob.mjs'
 
 export const LANES = ['contained', 'wide', 'hard']
 const ID = /^[a-z0-9][a-z0-9-]{0,39}$/
@@ -84,6 +84,7 @@ export function validatePlan(units, { protectedFiles = [], existing = [] } = {})
   }
   const cycle = findCycle(all)
   if (cycle) errors.push(`Dependency cycle: ${cycle.join(' -> ')}.`)
+  if (!cycle) errors.push(...assessCut(units, { existing }))
   if (!cycle) {
     const anc = ancestorsOf(all)
     for (let i = 0; i < all.length; i++) {
@@ -101,15 +102,61 @@ export function validatePlan(units, { protectedFiles = [], existing = [] } = {})
   return errors
 }
 
+const topFolder = p => {
+  const n = normalize(p)
+  const i = n.indexOf('/')
+  return i < 0 ? '.' : n.slice(0, i).toLowerCase()
+}
+const wholeFolder = p => {
+  const n = normalize(p)
+  return /\/\*\*$/.test(n) || (!/[*?]/.test(n) && !/\.[^/]+$/.test(n))
+}
+
+// Code node: is this a cut by blast radius, or a cut by folder? Units that each own whole
+// folders, or a larger plan crammed into one folder, audit the same files from the same angle.
+// Parallel units also need distinct lenses, or four workers produce one opinion and three echoes.
+export function assessCut(units, { existing = [] } = {}) {
+  const errors = []
+  const fresh = units.filter(u => u.lane !== 'hard')
+  if (!existing.length && fresh.length >= 2 && fresh.every(u => u.owns?.length && u.owns.every(wholeFolder))) {
+    errors.push('Every unit owns whole folders, which is a cut by folder. Cut by blast radius: give each unit the specific files its change touches.')
+  }
+  if (!existing.length && fresh.length >= 3) {
+    const tops = new Set(fresh.flatMap(u => (u.owns ?? []).map(topFolder)))
+    if (tops.size === 1) errors.push(`All ${fresh.length} units sit in one top-level folder (${[...tops][0]}). Cut by blast radius so each unit sees something the others cannot.`)
+  }
+  const all = [...existing, ...units]
+  const anc = ancestorsOf(all)
+  for (const u of units) {
+    if (!u.lens?.trim()) errors.push(`Unit ${u.id} has no lens.`)
+  }
+  for (const a of units) {
+    for (const b of all) {
+      if (a === b || (units.includes(b) && units.indexOf(b) < units.indexOf(a))) continue
+      const parallel = !(anc.get(a.id)?.has(b.id) || anc.get(b.id)?.has(a.id))
+      const lens = x => (x.lens ?? '').trim().toLowerCase()
+      if (parallel && lens(a) && lens(a) === lens(b)) {
+        errors.push(`Units ${a.id} and ${b.id} run in parallel with the same lens ("${a.lens}"). Give each a distinct angle or merge them.`)
+      }
+    }
+  }
+  return errors
+}
+
 // Runs units as their dependencies merge. `runUnit` resolves to
 // { status: 'merged' | 'failed' | 'held', replacements? }. Replacements take the unit's
 // place in the graph, and its dependents wait on them instead.
-export async function schedule(units, runUnit, { concurrency = 2, onEvent = () => {} } = {}) {
+// `initial` carries statuses from an interrupted run: final ones (merged, held, failed, replaced)
+// stay, anything else runs again. `canStart` returning a reason stops new work (the budget);
+// ready units are then skipped while in-flight units finish. `onGraph` sees every rewiring.
+export const FINAL = new Set(['merged', 'held', 'failed', 'replaced'])
+
+export async function schedule(units, runUnit, { concurrency = 2, onEvent = () => {}, initial = {}, canStart = () => null, onGraph = () => {} } = {}) {
   const graph = units.map(u => ({ ...u, depends_on: [...(u.depends_on ?? [])] }))
-  const status = new Map(graph.map(u => [u.id, 'pending']))
+  const status = new Map(graph.map(u => [u.id, FINAL.has(initial[u.id]) ? initial[u.id] : 'pending']))
   const results = new Map()
   const running = new Map()
-  const stuck = s => s === 'failed' || s === 'held' || s === 'blocked'
+  const stuck = s => s === 'failed' || s === 'held' || s === 'blocked' || s === 'skipped'
 
   for (;;) {
     let changed = true
@@ -127,6 +174,16 @@ export async function schedule(units, runUnit, { concurrency = 2, onEvent = () =
       }
     }
     const ready = graph.filter(u => status.get(u.id) === 'pending' && u.depends_on.every(d => status.get(d.unit) === 'merged'))
+    const stop = ready.length ? canStart() : null
+    if (stop) {
+      for (const u of ready) {
+        status.set(u.id, 'skipped')
+        results.set(u.id, { status: 'skipped', reason: stop })
+        onEvent({ unit: u.id, status: 'skipped', reason: stop })
+      }
+      ready.length = 0
+      if (!running.size) continue
+    }
     while (running.size < concurrency && ready.length) {
       const u = ready.shift()
       status.set(u.id, 'running')
@@ -151,6 +208,7 @@ export async function schedule(units, runUnit, { concurrency = 2, onEvent = () =
         other.depends_on = other.depends_on.flatMap(d => d.unit === u.id ? sinks.map(s => ({ unit: s, consumes: d.consumes })) : [d])
       }
       status.set(u.id, 'replaced')
+      onGraph(graph)
       results.set(u.id, { ...res, status: 'replaced' })
       onEvent({ unit: u.id, status: 'replaced', reason: `replanned into ${[...ids].join(', ')}` })
     } else {

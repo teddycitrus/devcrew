@@ -3,6 +3,7 @@ import path from 'node:path'
 import { gitTry } from './git.mjs'
 import { dataRoot, ensureDir, projectKey, readText, writeText } from './util.mjs'
 import { dedupe } from './checks.mjs'
+import { normalize, overlaps } from './glob.mjs'
 
 // Constraints live in the project so they travel with the code. History is machine-local.
 export function constraintsFile(project) {
@@ -44,19 +45,39 @@ export function appendHistory(project, entry) {
   fs.appendFileSync(historyFile(project), `${JSON.stringify({ t: new Date().toISOString(), ...entry })}\n`)
 }
 
-// Rollback rate per lane: shipped runs containing that lane whose commit was later reverted.
-export async function rollbackRates(project, history = readHistory(project)) {
-  const shipped = history.filter(h => h.event === 'shipped' && h.sha)
-  const rates = {}
-  for (const lane of ['contained', 'wide']) {
-    const runs = shipped.filter(h => h.lanes?.includes(lane))
-    if (!runs.length) { rates[lane] = 0; continue }
-    let reverted = 0
-    for (const h of runs) {
-      const r = await gitTry(project, 'log', '--all', '--format=%H', `--grep=This reverts commit ${h.sha}`)
-      if (r.code === 0 && r.stdout.trim()) reverted++
+// Rollback history per unit. A shipped unit counts as rolled back when its run's commit was
+// reverted, or when every file it changed is back to the content it had before the ship.
+export async function unitRollbacks(project, history = readHistory(project)) {
+  const stats = []
+  for (const h of history.filter(x => x.event === 'shipped' && x.sha)) {
+    const revert = await gitTry(project, 'log', '--all', '--format=%H', `--grep=This reverts commit ${h.sha}`)
+    const whole = revert.code === 0 && revert.stdout.trim() !== ''
+    for (const u of h.units ?? []) {
+      let undone = whole
+      if (!undone && u.files?.length) {
+        undone = true
+        for (const f of u.files) {
+          const before = await gitTry(project, 'rev-parse', `${h.sha}^:${f}`)
+          const now = await gitTry(project, 'rev-parse', `HEAD:${f}`)
+          const b = before.code === 0 ? before.stdout.trim() : 'missing'
+          const n = now.code === 0 ? now.stdout.trim() : 'missing'
+          if (b !== n) { undone = false; break }
+        }
+      }
+      stats.push({ run: h.run, unit: u.id, lane: u.lane, owns: u.owns ?? [], rolledBack: undone })
     }
-    rates[lane] = reverted / runs.length
   }
-  return rates
+  return stats
+}
+
+// The rollback rate a gate reads for one unit: similar past units (same lane, overlapping
+// ownership or the same top-level folder), else the lane as a whole, else none.
+export function rollbackRateFor(unit, stats) {
+  const top = p => normalize(p).split('/')[0].toLowerCase()
+  const sameLane = stats.filter(s => s.lane === unit.lane)
+  const similar = sameLane.filter(s => overlaps(s.owns, unit.owns ?? []) || s.owns.some(o => (unit.owns ?? []).some(p => top(o) === top(p))))
+  const pool = similar.length ? similar : sameLane
+  if (!pool.length) return { rate: 0, samples: 0, basis: 'no history' }
+  const rate = pool.filter(s => s.rolledBack).length / pool.length
+  return { rate, samples: pool.length, basis: similar.length ? 'similar units' : `${unit.lane} lane` }
 }

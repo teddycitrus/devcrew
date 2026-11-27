@@ -5,13 +5,14 @@ import * as S from './schemas.mjs'
 import { loadConfig } from './config.mjs'
 import { validatePlan, schedule } from './graph.mjs'
 import { gate, envelope } from './gate.mjs'
-import { runChecks, scopeCheck, commandPrefixes, commitMessage } from './checks.mjs'
+import { runChecks, scopeCheck, allowRules, commitMessage, classifyRed, TEST_FILE } from './checks.mjs'
 import { git, gitTry, isRepoRoot, isClean, commitAll, changedFiles } from './git.mjs'
-import { readConstraints, addConstraints, appendHistory, rollbackRates } from './memory.mjs'
+import { readConstraints, addConstraints, appendHistory, unitRollbacks, rollbackRateFor } from './memory.mjs'
 import { Trace, makeAgents, runProcess, resolveCli } from './harness.mjs'
-import { ensureDir, list, newRunId, readJson, runsRoot, say, tail, writeJson, writeText } from './util.mjs'
-
-const TEST_FILE = /(^|\/)(tests?|__tests__|spec)\/|[._-](test|spec)\.[a-z0-9]+$/i
+import { budgetStatus } from './budget.mjs'
+import { failureSignature, diffLines, summarize, stuck } from './trajectory.mjs'
+import { summarizeTrace, formatTraceSummary } from './report.mjs'
+import { ensureDir, list, newRunId, readJson, readText, runsRoot, say, tail, writeJson, writeText } from './util.mjs'
 
 async function pool(items, limit, fn) {
   const out = []
@@ -62,56 +63,119 @@ function printPlan(units) {
   const width = Math.max(...units.map(u => u.id.length))
   for (const u of units) {
     const waits = u.depends_on.length ? `waits on ${u.depends_on.map(d => `${d.unit} (${d.consumes})`).join(', ')}` : 'starts immediately'
-    say(`  ${u.id.padEnd(width)}  ${u.lane.padEnd(9)}  ${waits}`)
+    say(`  ${u.id.padEnd(width)}  ${u.lane.padEnd(9)}  ${u.lens}; ${waits}`)
   }
 }
 
-export async function newRun({ project, brief, agents: injected, interactive = process.stdin.isTTY, ask }) {
-  const base = await prepareProject(project)
-  const cfg = loadConfig(project)
+function runDirOf(runId) {
+  return path.join(runsRoot(), runId)
+}
+
+function loadState(runId) {
+  const state = readJson(path.join(runDirOf(runId), 'state.json'))
+  if (!state) throw new Error(`No run named ${runId}. See devcrew runs.`)
+  return state
+}
+
+export async function newRun({ project, brief, agents, interactive = process.stdin.isTTY, ask, budget }) {
+  const root = path.resolve(project)
+  const base = await prepareProject(root)
   const runId = newRunId()
-  const runDir = ensureDir(path.join(runsRoot(), runId))
+  const runDir = ensureDir(runDirOf(runId))
+  const state = {
+    version: 2, runId, project: root, base, branch: `devcrew/${runId}`, status: 'running', brief,
+    started: new Date().toISOString(), budget: budget ?? null, nodes: {}, units: {}, unitStates: {},
+    handoffs: {}, replanCount: {}, learn: { corrections: [], replans: [], findings: [] }, skipped: [],
+  }
+  writeText(path.join(runDir, 'brief.txt'), brief)
+  writeJson(path.join(runDir, 'state.json'), state)
+  say(`Run ${runId}`)
+  say(`Project: ${root} (base branch ${base})`)
+  say(`Trace and handoffs: ${runDir}`)
+  return execute({ state, agents, interactive, ask })
+}
+
+// Continue a failed or interrupted run. Finished nodes come back from their saved outputs;
+// units keep their worktrees, sessions, returns and attempt history.
+export async function resume(runId, { agents, interactive = process.stdin.isTTY, ask } = {}) {
+  const state = loadState(runId)
+  if (state.status === 'shipped' || state.status === 'dropped') throw new Error(`Run ${runId} is ${state.status}; there is nothing to resume.`)
+  if (state.status === 'awaiting-approval') {
+    say(readText(path.join(runDirOf(runId), 'report.md')))
+    say(`Run ${runId} already finished. Ship it with devcrew ship ${runId}.`)
+    return state
+  }
+  state.status = 'running'
+  state.resumes = (state.resumes ?? 0) + 1
+  say(`Resuming ${runId} (resume ${state.resumes}).`)
+  return execute({ state, agents, interactive, ask })
+}
+
+async function execute({ state, agents: injected, interactive, ask }) {
+  const { runId, project, base, brief } = state
+  const runDir = runDirOf(runId)
+  const cfg = loadConfig(project)
+  if (state.budget) cfg.budget = { ...cfg.budget, ...state.budget }
   const trace = new Trace(runDir)
-  const agents = injected ?? makeAgents({ cfg, trace })
-  const state = { runId, project, base, branch: `devcrew/${runId}`, status: 'running', brief, units: {}, started: new Date().toISOString() }
+  const raw = injected ?? makeAgents({ cfg, trace })
+  // Harness: every call is metered in one place, so faked and real agents count the same way.
+  const agents = {
+    codex: async a => { const r = await raw.codex(a); trace.usage({ node: a.node, tokens: r.tokens ?? 0 }); return r },
+    claude: async a => { const r = await raw.claude(a); trace.usage({ node: a.node, costUsd: r.costUsd ?? 0 }); return r },
+  }
   const save = () => writeJson(path.join(runDir, 'state.json'), state)
   const stage = name => ensureDir(path.join(runDir, name))
   const checkOpts = { scratchDir: stage('checks'), timeoutMs: cfg.timeoutMinutes.check * 60000 }
-  const node = async (name, fn) => {
+  const budgetNow = () => budgetStatus(trace, cfg.budget)
+  const skip = what => {
+    const reason = `Skipped ${what}: ${budgetNow().reasons.join('; ')}`
+    if (!state.skipped.includes(reason)) state.skipped.push(reason)
+    save()
+    say(reason)
+  }
+  // A node runs once. Its output is saved, and a resumed run reads it back instead of paying again.
+  const node = async (name, fn, { cache = true } = {}) => {
+    const outFile = path.join(runDir, name, 'output.json')
+    if (cache && state.nodes[name] === 'done') {
+      const saved = readJson(outFile)
+      if (saved !== null) { trace.log({ node: name, event: 'cached' }); return saved }
+    }
     const started = Date.now()
     trace.log({ node: name, event: 'start' })
     try {
       const out = await fn(stage(name))
       trace.log({ node: name, event: 'end', ms: Date.now() - started })
+      if (cache) { writeJson(outFile, out ?? null); state.nodes[name] = 'done'; save() }
       return out
     } catch (err) {
       trace.log({ node: name, event: 'error', error: err.message })
       throw err
     }
   }
-  writeText(path.join(runDir, 'brief.txt'), brief)
   save()
-  say(`Run ${runId}`)
-  say(`Project: ${project} (base branch ${base})`)
-  say(`Trace and handoffs: ${runDir}`)
   if (!injected) await warnSharedLogin(cfg)
 
   try {
     // Intake, a code node: what earlier runs taught this project, and what is in it now.
     const constraints = readConstraints(project)
-    const rates = await rollbackRates(project)
+    const rollbackStats = await unitRollbacks(project)
     const files = (await git(project, 'ls-files')).split(/\r?\n/).filter(Boolean).slice(0, 300).join('\n')
     if (constraints.length) say(`Loaded ${constraints.length} constraint(s) from earlier runs.`)
     const wtRoot = ensureDir(path.join(runDir, 'wt'))
     const integ = path.join(wtRoot, '_integration')
-    await git(project, 'worktree', 'add', '-q', '-b', state.branch, integ, base)
+    if (!fs.existsSync(integ)) {
+      const exists = (await gitTry(project, 'rev-parse', '--verify', `refs/heads/${state.branch}`)).code === 0
+      if (exists) await git(project, 'worktree', 'add', '-q', integ, state.branch)
+      else await git(project, 'worktree', 'add', '-q', '-b', state.branch, integ, base)
+    }
+    await gitTry(integ, 'merge', '--abort')
 
     // Spec: Codex turns the request into a buildable, checkable spec.
     say('Codex is writing the spec.')
-    const { answer: specOut } = await node('01-spec', dir => agents.codex({
+    const specOut = await node('01-spec', dir => agents.codex({
       node: 'spec', stageDir: dir, cwd: project, prompt: P.spec({ brief, constraints, files }),
       schema: S.SPEC, effort: cfg.codex.effort.spec,
-    }))
+    }).then(r => r.answer))
     state.title = specOut.title
     state.commitMessage = commitMessage(specOut.commit_message, specOut.title)
     save()
@@ -122,15 +186,30 @@ export async function newRun({ project, brief, agents: injected, interactive = p
     say('Pro is writing acceptance criteria and looking for gaps.')
     let acc
     try {
-      acc = (await node('02-acceptance', dir => agents.claude({
+      acc = await node('02-acceptance', dir => agents.claude({
         node: 'acceptance', stageDir: dir, account: 'pro', cwd: dir, prompt: P.acceptance({ brief, specOut }),
         schema: S.ACCEPTANCE, tools: 'WebSearch,WebFetch', effort: cfg.pro.effort,
-      }))).answer
+      }).then(r => r.answer))
     } catch (err) {
       say(`Pro was unavailable, so the definition of done stands in for acceptance criteria. ${err.message}`)
       acc = { criteria: specOut.definition_of_done.map((text, i) => ({ id: `d${i + 1}`, text, kind: 'requirement' })), journey: '', tradeoff: '', gaps: [] }
     }
-    const criteria = [...acc.criteria.map(c => `[${c.kind}] ${c.text}`), ...acc.gaps.map(g => `[gap raised by reviewer] ${g}`)]
+    // Gaps Pro found: asked once when someone is there to answer, otherwise recorded as assumptions.
+    if (acc.gaps.length && state.gapAnswer === undefined) {
+      let answer = ''
+      if (interactive && ask) {
+        say('Pro found gaps in the spec:')
+        say(list(acc.gaps))
+        answer = (await ask('Answer them in one line, or press Enter to treat them as assumptions: ')).trim()
+      }
+      state.gapAnswer = answer
+      state.assumptions = answer ? [] : acc.gaps
+      save()
+    }
+    const criteria = [
+      ...acc.criteria.map(c => `[${c.kind}] ${c.text}`),
+      ...(acc.gaps.length ? (state.gapAnswer ? [`[answered by you] ${state.gapAnswer}`] : acc.gaps.map(g => `[assumption] ${g}: take the simplest reading that satisfies the request`)) : []),
+    ]
 
     // Split, then validate in code. The validator sends the plan back until it holds.
     let plan
@@ -138,14 +217,17 @@ export async function newRun({ project, brief, agents: injected, interactive = p
     let previous = null
     for (let i = 0; i <= cfg.splitRetries; i++) {
       say(i ? `Codex is fixing ${errors.length} problem(s) in the plan.` : 'Codex is splitting the work into units.')
-      plan = (await node(`03-split-${i + 1}`, dir => agents.codex({
+      const prevErrors = errors
+      const prevPlan = previous
+      plan = await node(`03-split-${i + 1}`, dir => agents.codex({
         node: 'split', stageDir: dir, cwd: project,
-        prompt: P.split({ specOut, criteria, constraints, files, previousErrors: errors, previousPlan: previous }),
+        prompt: P.split({ specOut, criteria, constraints, files, previousErrors: prevErrors, previousPlan: prevPlan }),
         schema: S.PLAN, effort: cfg.codex.effort.split,
-      }))).answer
+      }).then(r => r.answer))
       errors = validatePlan(plan.units, { protectedFiles: plan.test_files })
       trace.log({ node: 'validate-plan', attempt: i + 1, errors })
       if (!errors.length) break
+      if (errors.length) errors.forEach(e => say(`  sent back: ${e}`))
       previous = plan
     }
     if (errors.length) throw new Error(`The plan still fails validation:\n${list(errors)}`)
@@ -155,41 +237,68 @@ export async function newRun({ project, brief, agents: injected, interactive = p
 
     // Fan out with no edge between them: Codex writes the checks, Pro designs QA scenarios.
     say('Codex is writing the checks first while Pro designs QA scenarios.')
-    const beforeTests = await git(integ, 'rev-parse', 'HEAD')
+    if (!state.beforeTests) { state.beforeTests = await git(integ, 'rev-parse', 'HEAD'); save() }
     const [, scenarioList] = await Promise.all([
       node('04-tests', dir => agents.codex({
         node: 'tests', stageDir: dir, cwd: integ, prompt: P.tests({ specOut, criteria, plan }),
         schema: S.TESTS, sandbox: 'workspace-write', effort: cfg.codex.effort.tests,
-      })),
+      }).then(r => r.answer)),
       node('04-scenarios', dir => agents.claude({
         node: 'scenarios', stageDir: dir, account: 'pro', cwd: dir, prompt: P.scenarios({ brief, specOut, criteria }),
         schema: S.SCENARIOS, tools: '', effort: cfg.pro.effort,
-      })).then(r => r.answer.scenarios, err => { say(`Pro scenarios unavailable: ${err.message}`); return [] }),
+      }).then(r => r.answer.scenarios)).catch(err => { say(`Pro scenarios unavailable: ${err.message}`); return [] }),
     ])
     await commitAll(integ, 'added acceptance tests')
-    const written = await changedFiles(integ, beforeTests)
-    const protectedFiles = [...new Set([...plan.test_files, ...written.filter(f => TEST_FILE.test(f))])]
-    state.protectedFiles = protectedFiles
-    save()
-    for (const u of plan.units.filter(x => x.lane !== 'hard')) {
-      const pre = await runChecks(integ, u.checks, checkOpts)
-      const already = pre.filter(c => c.ok)
-      trace.log({ node: `precheck:${u.id}`, green: already.map(c => c.command) })
-      if (already.length) say(`  Note: ${u.id} has ${already.length} check(s) that pass before any work, so they cannot fail it.`)
+    const protect = async () => {
+      const written = await changedFiles(integ, state.beforeTests)
+      state.protectedFiles = [...new Set([...plan.test_files, ...written.filter(f => TEST_FILE.test(f))])]
+      save()
+      return state.protectedFiles
+    }
+    let protectedFiles = await protect()
+
+    // Code node: every check must fail now, and fail because the feature is missing.
+    // Checks broken for another reason go back to the test writer (twice at most).
+    for (let fix = 0; ; fix++) {
+      const problems = []
+      for (const u of plan.units.filter(x => x.lane !== 'hard')) {
+        for (const c of await runChecks(integ, u.checks, checkOpts)) {
+          if (c.ok) { say(`  Note: ${u.id}'s check "${c.command}" passes before any work, so it cannot fail it.`); continue }
+          const verdict = classifyRed(c, { testFiles: protectedFiles })
+          if (verdict.wrong) problems.push({ unit: u.id, command: c.command, why: verdict.why, output: tail(c.output, 600) })
+        }
+      }
+      trace.log({ node: `precheck-${fix + 1}`, problems: problems.map(p => `${p.command}: ${p.why}`) })
+      state.testProblems = problems
+      save()
+      if (!problems.length) break
+      problems.forEach(p => say(`  ${p.command} fails for the wrong reason: ${p.why}.`))
+      if (fix >= 2) { say('  The test writer could not fix these. Affected units will likely be held.'); break }
+      if (budgetNow().over) { skip('test repair'); break }
+      say('Returning the broken checks to the test writer.')
+      await node(`04-tests-fix-${fix + 1}`, dir => agents.codex({
+        node: 'tests-fix', stageDir: dir, cwd: integ, prompt: P.testsFix({ problems, plan }),
+        schema: S.TESTS, sandbox: 'workspace-write', effort: cfg.codex.effort.tests,
+      }).then(r => r.answer))
+      await commitAll(integ, 'fixed acceptance tests')
+      protectedFiles = await protect()
     }
 
     // The unit graph. Each unit loops inside its own node; the gate decides; merges are code.
-    const known = [...plan.units]
-    const unitState = {}
-    const handoffs = {}
-    const replanCount = {}
-    const corrections = []
-    const replanNotes = []
-    const fixedFindings = []
-    const allowFor = u => commandPrefixes(u.checks).flatMap(p => [`Bash(${p}:*)`, `PowerShell(${p}:*)`])
+    state.known ??= [...plan.units]
+    const known = state.known
+    const unitState = state.unitStates
+    const learnLog = state.learn
 
     const record = (u, st, res) => {
-      state.units[u.id] = { status: res.status, reason: res.reason ?? '', attempts: st?.attempts ?? 0, lane: u.lane }
+      const prior = state.units[u.id] ?? {}
+      state.units[u.id] = {
+        status: res.status, reason: res.reason ?? '', lane: u.lane, owns: u.owns,
+        attempts: st?.history.length ?? 0, files: st?.files ?? prior.files ?? [],
+        diffLines: st?.history.at(-1)?.diffLines ?? 0,
+        turns: st?.history.reduce((s, a) => s + (a.turns ?? 0), 0) ?? 0,
+        costUsd: st?.history.reduce((s, a) => s + (a.costUsd ?? 0), 0) ?? 0,
+      }
       save()
     }
 
@@ -201,26 +310,40 @@ export async function newRun({ project, brief, agents: injected, interactive = p
     }
 
     const attemptLoop = async (u, st, firstPrompt) => {
+      const loop = []
       let prompt = firstPrompt
       for (let n = 1; n <= cfg.unitAttempts; n++) {
-        st.attempts++
-        const label = `unit-${u.id}-${st.attempts}`
-        say(`  ${u.id}: Max attempt ${n}`)
+        // Context compaction: after two returns, a fresh session with only what matters now.
+        const compact = st.envelopes.length >= 2
+        const label = `unit-${u.id}-${st.history.length + 1}`
+        say(`  ${u.id}: Max attempt ${n}${compact ? ' (fresh session, compact brief)' : ''}`)
+        if (compact) trace.log({ node: `compact:${u.id}`, returns: st.envelopes.length })
         let out
         try {
           out = await node(label, dir => agents.claude({
-            node: `unit:${u.id}`, stageDir: dir, account: 'max', cwd: st.wt, prompt, schema: S.WORKER,
-            resume: st.session, permissionMode: 'acceptEdits', allowedTools: allowFor(u), effort: cfg.max.effort,
-          }))
+            node: `unit:${u.id}`, stageDir: dir, account: 'max', cwd: st.wt,
+            prompt: compact ? P.compactBrief({ unit: u, protectedFiles, env: st.envelopes.at(-1) }) : prompt,
+            schema: S.WORKER, resume: compact ? undefined : st.session, permissionMode: 'acceptEdits',
+            allowedTools: allowRules(u.checks), effort: cfg.max.effort,
+          }), { cache: false })
         } catch (err) {
           return { status: 'failed', reason: err.message }
         }
         st.session = out.sessionId
-        await commitAll(st.wt, `unit ${u.id} attempt ${st.attempts}`)
+        await commitAll(st.wt, `unit ${u.id} attempt ${st.history.length + 1}`)
         const checks = await runChecks(st.wt, u.checks, checkOpts)
         const scope = await scopeCheck(st.wt, st.base, u.owns, protectedFiles)
-        if (scope.violations.length) st.scopeViolations++
-        const evidence = { lane: u.lane, checks, scope, trajectory: { attempts: n, scopeViolations: st.scopeViolations }, rollbackRate: rates[u.lane] ?? 0 }
+        const lines = diffLines(await git(st.wt, 'diff', '--numstat', st.base, 'HEAD'))
+        const metrics = {
+          attempt: st.history.length + 1, signature: failureSignature(checks), outside: scope.violations.length,
+          diffLines: lines, turns: out.turns ?? 0, costUsd: out.costUsd ?? 0, green: checks.every(c => c.ok),
+        }
+        st.history.push(metrics)
+        loop.push(metrics)
+        st.files = [...new Set([...(st.files ?? []), ...scope.changed.filter(f => !scope.violations.includes(f))])]
+        const trajectory = summarize(loop, { maxDiffLines: cfg.maxDiffLines })
+        const rollback = rollbackRateFor(u, rollbackStats)
+        const evidence = { lane: u.lane, checks, scope, trajectory, rollbackRate: rollback.rate }
         let verdict = gate(evidence)
         if (verdict.decision === 'review') {
           const diff = tail(await git(st.wt, 'diff', st.base, 'HEAD'), 60000)
@@ -228,18 +351,24 @@ export async function newRun({ project, brief, agents: injected, interactive = p
             const r = await node(`${label}-review`, dir => agents.codex({
               node: `unit-review:${u.id}`, stageDir: dir, cwd: st.wt, prompt: P.unitReview({ unit: u, diff, checks }),
               schema: S.UNIT_REVIEW, effort: cfg.codex.effort.unitReview,
-            }))
+            }), { cache: false })
             verdict = gate({ ...evidence, review: r.answer })
           } catch (err) {
-            verdict = { decision: 'hold', reason: `The review step failed, so the wide-lane gate stays shut. ${err.message}` }
+            verdict = { decision: 'hold', reason: `The review step failed, so the gate stays shut. ${err.message}` }
           }
         }
-        trace.log({ node: `gate:${u.id}`, attempt: n, decision: verdict.decision, reason: verdict.reason, checks: checks.map(c => ({ command: c.command, ok: c.ok })), changed: scope.changed })
+        trace.log({
+          node: `gate:${u.id}`, attempt: metrics.attempt, decision: verdict.decision, reason: verdict.reason,
+          checks: checks.map(c => ({ command: c.command, ok: c.ok })), changed: scope.changed, trajectory,
+          rollback,
+        })
+        unitState[u.id] = st
+        save()
         if (verdict.decision === 'merge') {
           const merged = await mergeUnit(u, st)
           if (!merged.ok) return { status: 'failed', reason: merged.reason }
-          handoffs[u.id] = out.answer.handoff
-          if (st.envelopes.length) corrections.push(`${st.envelopes.join('\n\n')}\nACCEPTED  ${u.id} green on attempt ${n}: ${out.answer.summary}`)
+          state.handoffs[u.id] = out.answer.handoff
+          if (st.envelopes.length) learnLog.corrections.push(`${st.envelopes.at(-1)}\nACCEPTED  ${u.id} green on attempt ${metrics.attempt}: ${out.answer.summary}`)
           say(`  ${u.id}: merged. ${verdict.reason}`)
           return { status: 'merged', reason: verdict.reason }
         }
@@ -255,10 +384,34 @@ export async function newRun({ project, brief, agents: injected, interactive = p
           scope: verdict.scope || `Change only ${u.owns.join(', ')}. Do not touch tests or other units' files.`,
         })
         st.envelopes.push(env)
+        save()
         say(`  ${u.id}: returned. ${verdict.reason}`)
+        // A verdict must change what runs next: the same failure twice means stop retrying.
+        if (stuck(loop)) {
+          say(`  ${u.id}: the same failure came back twice; another attempt will not help.`)
+          return { status: 'exhausted', reason: 'repeated identical failure' }
+        }
         prompt = P.retry(env)
       }
-      return { status: 'exhausted' }
+      return { status: 'exhausted', reason: `${cfg.unitAttempts} attempts` }
+    }
+
+    const openWorktree = async u => {
+      const saved = unitState[u.id]
+      if (saved && fs.existsSync(saved.wt)) {
+        await gitTry(saved.wt, 'merge', '--abort')
+        await commitAll(saved.wt, `unit ${u.id} interrupted attempt`)
+        say(`  ${u.id}: resuming in its worktree after ${saved.history.length} attempt(s).`)
+        return saved
+      }
+      const st = { wt: path.join(wtRoot, u.id), branch: `${state.branch}-${u.id}`, session: null, envelopes: [], history: [], files: [] }
+      const exists = (await gitTry(project, 'rev-parse', '--verify', `refs/heads/${st.branch}`)).code === 0
+      if (exists) await git(project, 'worktree', 'add', '-q', st.wt, st.branch)
+      else await git(project, 'worktree', 'add', '-q', '-b', st.branch, st.wt, state.branch)
+      st.base = await git(st.wt, 'rev-parse', 'HEAD')
+      unitState[u.id] = st
+      save()
+      return st
     }
 
     const runUnit = async u => {
@@ -268,32 +421,34 @@ export async function newRun({ project, brief, agents: injected, interactive = p
         record(u, null, res)
         return res
       }
-      const st = { wt: path.join(wtRoot, u.id), branch: `${state.branch}-${u.id}`, session: null, envelopes: [], scopeViolations: 0, attempts: 0 }
-      await git(project, 'worktree', 'add', '-q', '-b', st.branch, st.wt, state.branch)
-      st.base = await git(st.wt, 'rev-parse', 'HEAD')
-      unitState[u.id] = st
-      const deps = u.depends_on.map(d => ({ ...d, handoff: handoffs[d.unit] ?? '(no handoff recorded)' }))
-      let res = await attemptLoop(u, st, P.worker({ unit: u, specOut, constraints, deps, protectedFiles }))
+      const st = await openWorktree(u)
+      const deps = u.depends_on.map(d => ({ ...d, handoff: state.handoffs[d.unit] ?? '(no handoff recorded)' }))
+      const first = st.envelopes.length ? P.retry(st.envelopes.at(-1)) : P.worker({ unit: u, specOut, deps, protectedFiles })
+      let res = await attemptLoop(u, st, first)
       if (res.status === 'exhausted') {
+        // Three failed corrections (or one repeated failure) put the plan under suspicion.
         const root = u.replanOf ?? u.id
-        replanCount[root] = (replanCount[root] ?? 0) + 1
-        if (replanCount[root] > cfg.replansPerUnit) {
-          res = { status: 'failed', reason: `Failed ${cfg.unitAttempts} corrections after a replan. The plan needs a person.` }
+        state.replanCount[root] = (state.replanCount[root] ?? 0) + 1
+        if (state.replanCount[root] > cfg.replansPerUnit) {
+          res = { status: 'failed', reason: `Failed after ${res.reason} and a replan. The plan needs a person.` }
+        } else if (budgetNow().over) {
+          skip(`replanning ${u.id}`)
+          res = { status: 'failed', reason: 'Failed, and the budget does not allow a replan.' }
         } else {
-          say(`  ${u.id}: failed ${cfg.unitAttempts} corrections. The plan is the likely fault; Codex is replanning this unit.`)
+          say(`  ${u.id}: failed (${res.reason}). The plan is the likely fault; Codex is replanning this unit.`)
           try {
             const r = await node(`replan-${u.id}`, dir => agents.codex({
               node: 'replan', stageDir: dir, cwd: integ,
               prompt: P.replan({ unit: u, envelopes: st.envelopes, specOut, constraints, existingIds: known.map(k => k.id) }),
               schema: S.PLAN, effort: cfg.codex.effort.split,
-            }))
-            const reps = r.answer.units.map(x => ({ ...x, replanOf: root }))
+            }).then(x => x.answer))
+            const reps = r.units.map(x => ({ ...x, replanOf: root }))
             const errs = validatePlan(reps, { protectedFiles, existing: known.filter(k => k.id !== u.id) })
             if (errs.length) {
               res = { status: 'failed', reason: `The replan failed validation: ${errs.join(' ')}` }
             } else {
               known.push(...reps)
-              replanNotes.push(`${u.id} was replaced by ${reps.map(x => x.id).join(', ')}. ${r.answer.rationale}\nLast return:\n${st.envelopes.at(-1)}`)
+              learnLog.replans.push(`${u.id} was replaced by ${reps.map(x => x.id).join(', ')}. ${r.rationale}\nLast return:\n${st.envelopes.at(-1)}`)
               res = { status: 'replaced', reason: `Replanned into ${reps.map(x => x.id).join(', ')}`, replacements: reps }
             }
           } catch (err) {
@@ -306,13 +461,23 @@ export async function newRun({ project, brief, agents: injected, interactive = p
     }
 
     say('Max is building. Units with no edge between them run in parallel.')
-    await schedule(plan.units, runUnit, {
+    const initial = Object.fromEntries(Object.entries(state.units).map(([id, u]) => [id, u.status]))
+    await schedule(state.graph ?? plan.units, runUnit, {
       concurrency: cfg.maxParallel,
+      initial,
+      canStart: () => {
+        const b = budgetNow()
+        return b.over ? `budget reached (${b.reasons.join('; ')})` : null
+      },
+      onGraph: g => { state.graph = g; save() },
       onEvent: e => {
         trace.log({ node: `graph:${e.unit}`, status: e.status, reason: e.reason })
-        if (e.status === 'blocked') {
-          state.units[e.unit] = { status: 'blocked', reason: e.reason, attempts: 0, lane: known.find(k => k.id === e.unit)?.lane }
-          say(`  ${e.unit}: blocked. It ${e.reason}.`)
+        if (e.status === 'blocked' || e.status === 'skipped') {
+          const u = known.find(k => k.id === e.unit)
+          state.units[e.unit] = { status: e.status, reason: e.reason, attempts: 0, lane: u?.lane, owns: u?.owns ?? [], files: [] }
+          if (e.status === 'skipped') state.skipped.push(`Unit ${e.unit} skipped: ${e.reason}`)
+          save()
+          say(`  ${e.unit}: ${e.status}. It ${e.status === 'blocked' ? e.reason : `was not started: ${e.reason}`}.`)
         }
       },
     })
@@ -327,7 +492,15 @@ export async function newRun({ project, brief, agents: injected, interactive = p
       say(`Running ${allChecks.length} check(s) on the merged build.`)
       const results = await runChecks(integ, allChecks, checkOpts)
       trace.log({ node: `integration-checks-${round}`, results: results.map(c => ({ command: c.command, ok: c.ok })) })
+      state.integrationChecks = results.map(c => ({ command: c.command, ok: c.ok }))
+      if (budgetNow().over) {
+        skip(`the integration review (round ${round})`)
+        state.review = results.every(c => c.ok) ? 'checks green, review skipped' : 'checks red, review skipped'
+        save()
+        break
+      }
       const scratch = path.join(wtRoot, `_review-${round}`)
+      await gitTry(project, 'worktree', 'remove', '--force', scratch)
       await git(project, 'worktree', 'add', '-q', '--detach', scratch, state.branch)
       say(`Codex is testing and reviewing the merged build (round ${round}).`)
       let commands = []
@@ -336,9 +509,9 @@ export async function newRun({ project, brief, agents: injected, interactive = p
           node: 'review', stageDir: dir, cwd: scratch, sandbox: 'workspace-write', effort: cfg.codex.effort.review,
           prompt: P.review({ brief, specOut, criteria, scenarioList, units: merged(), checkResults: results, round }),
           schema: S.REVIEW,
-        }))
+        }), { cache: false })
         review = r.answer
-        commands = r.commands
+        commands = r.commands ?? []
       } finally {
         await gitTry(project, 'worktree', 'remove', '--force', scratch)
       }
@@ -372,6 +545,7 @@ export async function newRun({ project, brief, agents: injected, interactive = p
       say(`Returning ${byUnit.size} unit(s) for correction.`)
       let progressed = false
       await pool([...byUnit.entries()], cfg.maxParallel, async ([id, group]) => {
+        if (budgetNow().over) { skip(`correcting ${id}`); return }
         const env = envelope({
           unit: id, reason: group.map(f => f.reason).join('; '), evidence: group.map(f => f.evidence).join('\n'),
           scope: group.map(f => f.scope).filter(Boolean).join(' ') || 'Fix the findings only.',
@@ -387,7 +561,7 @@ export async function newRun({ project, brief, agents: injected, interactive = p
           const u = { id: `fix-${round}-${++fixCounter}`, goal: group.map(f => f.reason).join('; '), lens: 'integration fix', lane: 'wide', owns, depends_on: [], checks, handoff: '' }
           known.push(u)
           const res = await runUnit(u)
-          if (res.status === 'merged') { progressed = true; fixedFindings.push(`${env}\nACCEPTED  fixed by ${u.id}`) }
+          if (res.status === 'merged') { progressed = true; learnLog.findings.push(`${env}\nACCEPTED  fixed by ${u.id}`) }
           return
         }
         const u = known.find(k => k.id === id)
@@ -401,45 +575,55 @@ export async function newRun({ project, brief, agents: injected, interactive = p
         st.base = await git(st.wt, 'rev-parse', 'HEAD')
         st.envelopes.push(env)
         say(`  ${id}: returned from integration.`)
-        const res = await attemptLoop(u, st, st.session ? P.retry(env) : `${P.worker({ unit: u, specOut, constraints, deps: [], protectedFiles })}\n\n${env}`)
-        record(u, st, res.status === 'exhausted' ? { status: 'failed', reason: 'Integration correction failed.' } : res)
-        if (res.status === 'merged') { progressed = true; fixedFindings.push(`${env}\nACCEPTED  ${id} fixed`) }
+        const res = await attemptLoop(u, st, st.session ? P.retry(env) : `${P.worker({ unit: u, specOut, deps: [], protectedFiles })}\n\n${env}`)
+        record(u, st, res.status === 'exhausted' ? { status: 'failed', reason: `Integration correction failed (${res.reason}).` } : res)
+        if (res.status === 'merged') { progressed = true; learnLog.findings.push(`${env}\nACCEPTED  ${id} fixed`) }
       })
+      save()
       if (!progressed) break
     }
 
     // Final touches, in parallel: Pro writes the walkthrough, Max derives constraints.
-    say('Pro is writing the walkthrough while Max derives constraints for future runs.')
     const summary = review?.user_facing_summary || 'No verified summary is available.'
-    const [walk, learned] = await Promise.all([
-      node('06-walkthrough', dir => agents.claude({
-        node: 'walkthrough', stageDir: dir, account: 'pro', cwd: dir, prompt: P.walkthrough({ brief, specOut, criteria, summary }),
-        schema: S.WALKTHROUGH, tools: '', effort: cfg.pro.effort,
-      })).then(r => r.answer, err => ({ walkthrough: `Pro was unavailable: ${err.message}`, uncovered: [] })),
-      corrections.length || replanNotes.length || fixedFindings.length
-        ? node('06-learn', dir => agents.claude({
-          node: 'learn', stageDir: dir, account: 'max', cwd: dir, tools: '', effort: 'medium',
-          prompt: P.learn({ corrections, replans: replanNotes, findings: fixedFindings, constraints }), schema: S.LEARN,
-        })).then(r => r.answer.constraints, () => [])
-        : Promise.resolve([]),
-    ])
+    const learnable = learnLog.corrections.length || learnLog.replans.length || learnLog.findings.length
+    let walk = { walkthrough: '(skipped)', uncovered: [] }
+    let learned = []
+    if (budgetNow().over) {
+      skip('the walkthrough and the learning step')
+    } else {
+      say('Pro is writing the walkthrough while Max derives constraints for future runs.')
+      ;[walk, learned] = await Promise.all([
+        node('06-walkthrough', dir => agents.claude({
+          node: 'walkthrough', stageDir: dir, account: 'pro', cwd: dir, prompt: P.walkthrough({ brief, specOut, criteria, summary }),
+          schema: S.WALKTHROUGH, tools: '', effort: cfg.pro.effort,
+        }).then(r => r.answer)).catch(err => ({ walkthrough: `Pro was unavailable: ${err.message}`, uncovered: [] })),
+        learnable
+          ? node('06-learn', dir => agents.claude({
+            node: 'learn', stageDir: dir, account: 'max', cwd: dir, tools: '', effort: 'medium',
+            prompt: P.learn({ corrections: learnLog.corrections, replans: learnLog.replans, findings: learnLog.findings, constraints }), schema: S.LEARN,
+          }).then(r => r.answer.constraints)).catch(() => [])
+          : Promise.resolve([]),
+      ])
+    }
+    // Learning edge: the derived rules land where the splitter reads them on the next run.
     const added = addConstraints(integ, learned.map(c => c.rule))
     if (added.length) await commitAll(integ, 'updated devcrew constraints')
 
     // Report, then the one human step.
+    const money = v => `$${(v ?? 0).toFixed(2)}`
     const unitsTable = known.map(u => {
       const s = state.units[u.id] ?? { status: 'not run', attempts: 0, reason: '' }
-      return `| ${u.id} | ${u.lane} | ${s.status} | ${s.attempts} | ${String(s.reason).replace(/\|/g, '/').replace(/\n/g, ' ')} |`
+      return `| ${u.id} | ${u.lane} | ${s.status} | ${s.attempts ?? 0} | ${s.diffLines ?? 0} | ${s.turns ?? 0} | ${money(s.costUsd)} | ${String(s.reason ?? '').replace(/\|/g, '/').replace(/\n/g, ' ')} |`
     })
     const diffstat = await git(project, 'diff', '--stat', base, state.branch)
     const report = [
       `# ${specOut.title}`,
       '',
       `Run ${runId}. Branch \`${state.branch}\` from \`${base}\`.`,
-      `Review verdict: **${state.review ?? 'none'}**. Estimated Claude spend: $${trace.costUsd.toFixed(2)}. Codex tokens: ${trace.codexTokens}.`,
+      `Review verdict: **${state.review ?? 'none'}**. Estimated Claude spend: ${money(trace.costUsd)}. Codex tokens: ${trace.codexTokens}.`,
       '',
-      '| Unit | Lane | Status | Attempts | Reason |',
-      '| --- | --- | --- | --- | --- |',
+      '| Unit | Lane | Status | Attempts | Diff lines | Turns | Cost | Reason |',
+      '| --- | --- | --- | --- | --- | --- | --- | --- |',
       ...unitsTable,
       '',
       '## Verified summary',
@@ -453,6 +637,18 @@ export async function newRun({ project, brief, agents: injected, interactive = p
       '## Acceptance criteria not covered',
       '',
       list(walk.uncovered),
+      '',
+      '## Assumptions',
+      '',
+      list(state.assumptions ?? []),
+      '',
+      '## Checks that fail for the wrong reason',
+      '',
+      list((state.testProblems ?? []).map(p => `${p.command}: ${p.why}`)),
+      '',
+      '## Skipped',
+      '',
+      list(state.skipped),
       '',
       '## Optional polish',
       '',
@@ -475,7 +671,7 @@ export async function newRun({ project, brief, agents: injected, interactive = p
     say('')
     say(report)
     say('')
-    const needsYou = known.filter(u => ['held', 'failed', 'blocked'].includes(state.units[u.id]?.status))
+    const needsYou = known.filter(u => ['held', 'failed', 'blocked', 'skipped'].includes(state.units[u.id]?.status))
     if (needsYou.length) say(`Needs you: ${needsYou.map(u => `${u.id} (${state.units[u.id].status})`).join(', ')}. Shipping takes only merged work.`)
     if (state.review !== 'pass') say(`Warning: the review verdict is ${state.review}. Read the report before shipping.`)
 
@@ -491,19 +687,13 @@ export async function newRun({ project, brief, agents: injected, interactive = p
     state.error = err.message
     save()
     say(`Run failed: ${err.message}`)
-    say(`Everything so far is in ${runDir}. Clean up with: devcrew drop ${runId}`)
+    say(`Everything so far is in ${runDir}. Continue with devcrew resume ${runId}, or clean up with devcrew drop ${runId}.`)
     throw err
   }
 }
 
-function loadState(runId) {
-  const state = readJson(path.join(runsRoot(), runId, 'state.json'))
-  if (!state) throw new Error(`No run named ${runId}. See devcrew runs.`)
-  return state
-}
-
 async function cleanup(state) {
-  const wtRoot = path.join(runsRoot(), state.runId, 'wt').replace(/\\/g, '/').toLowerCase()
+  const wtRoot = path.join(runDirOf(state.runId), 'wt').replace(/\\/g, '/').toLowerCase()
   const listing = await git(state.project, 'worktree', 'list', '--porcelain')
   for (const line of listing.split(/\r?\n/)) {
     if (!line.startsWith('worktree ')) continue
@@ -519,6 +709,7 @@ async function cleanup(state) {
 export async function ship(runId) {
   const state = loadState(runId)
   if (state.status === 'shipped') throw new Error(`Run ${runId} already shipped as ${state.sha}.`)
+  if (state.status !== 'awaiting-approval') throw new Error(`Run ${runId} is ${state.status}. Finish it with devcrew resume ${runId} first.`)
   const current = await git(state.project, 'rev-parse', '--abbrev-ref', 'HEAD')
   if (current !== state.base) throw new Error(`Check out ${state.base} first (you are on ${current}).`)
   if (!(await isClean(state.project))) throw new Error('The project has uncommitted changes. Commit or stash them first.')
@@ -528,13 +719,15 @@ export async function ship(runId) {
   } else {
     await git(state.project, 'commit', '-q', '-m', state.commitMessage)
     state.sha = await git(state.project, 'rev-parse', 'HEAD')
-    const lanes = [...new Set(Object.values(state.units).filter(u => u.status === 'merged').map(u => u.lane))]
-    appendHistory(state.project, { event: 'shipped', run: runId, sha: state.sha, lanes, review: state.review })
+    const units = Object.entries(state.units)
+      .filter(([, u]) => u.status === 'merged')
+      .map(([id, u]) => ({ id, lane: u.lane, owns: u.owns ?? [], files: u.files ?? [] }))
+    appendHistory(state.project, { event: 'shipped', run: runId, sha: state.sha, units, lanes: [...new Set(units.map(u => u.lane))], review: state.review })
     say(`Shipped ${state.sha.slice(0, 8)}: ${state.commitMessage}`)
   }
   await cleanup(state)
   state.status = 'shipped'
-  writeJson(path.join(runsRoot(), runId, 'state.json'), state)
+  writeJson(path.join(runDirOf(runId), 'state.json'), state)
   return state
 }
 
@@ -543,9 +736,14 @@ export async function drop(runId) {
   await cleanup(state)
   appendHistory(state.project, { event: 'dropped', run: runId })
   state.status = 'dropped'
-  writeJson(path.join(runsRoot(), runId, 'state.json'), state)
-  say(`Dropped ${runId}. Its trace stays in ${path.join(runsRoot(), runId)}.`)
+  writeJson(path.join(runDirOf(runId), 'state.json'), state)
+  say(`Dropped ${runId}. Its trace stays in ${runDirOf(runId)}.`)
   return state
+}
+
+export function traceSummary(runId) {
+  loadState(runId)
+  return formatTraceSummary(summarizeTrace(readText(path.join(runDirOf(runId), 'trace.jsonl'))))
 }
 
 export function runs(limit = 15) {

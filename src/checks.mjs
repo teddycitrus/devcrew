@@ -62,13 +62,63 @@ export function dedupe(lines, existing = []) {
   return out
 }
 
-export function commandPrefixes(checks) {
-  const prefixes = new Set()
-  for (const c of checks) {
-    const first = c.command.trim().split(/\s+/)[0]?.replace(/^[&.]\s*/, '').replace(/["']/g, '')
-    if (first && !/[;|&$`]/.test(first)) prefixes.add(first)
+export const TEST_FILE = /(^|[\\/])(tests?|__tests__|spec)[\\/]|(^|[\\/])test_[^\\/]*$|[._-](test|spec)\.[a-z0-9]+$/i
+const SOURCE_PATH = /[\w.\-\\/:]*[\w-]+\.(?:py|js|mjs|cjs|ts|tsx|jsx|rb|go|rs|java|cs|php)\b/gi
+
+// Code node: before any work, a check should fail because the feature is missing. A check that
+// fails because the test itself is broken can never go green, so it goes back to the test writer.
+export function classifyRed(check, { testFiles = [] } = {}) {
+  if (check.ok) return { wrong: false, why: 'green' }
+  const out = String(check.output ?? '')
+  const isTest = p => TEST_FILE.test(p) || testFiles.some(t => normalizeSlash(p).toLowerCase().endsWith(normalizeSlash(t).toLowerCase()))
+  const paths = out.match(SOURCE_PATH) ?? []
+
+  if (/is not recognized as the name of a cmdlet|CommandNotFoundException|is not recognized as an internal or external command|command not found/i.test(out)) {
+    return { wrong: true, why: 'the check command itself does not exist' }
   }
-  return [...prefixes]
+  if (/No module named '?(pytest|unittest|nose2?)'?|Cannot find (module|package) '(node:test|vitest|jest|mocha|chai)'/i.test(out)) {
+    return { wrong: true, why: 'the test framework itself is not installed' }
+  }
+  if (/collected 0 items|no tests ran|No tests found|Ran 0 tests|# tests 0\b/i.test(out) || check.code === 5) {
+    return { wrong: true, why: 'the check runs no tests' }
+  }
+  if (/SyntaxError|IndentationError|TabError|Unexpected token|ParseError/i.test(out)) {
+    if (!paths.length || paths.some(isTest)) return { wrong: true, why: 'the test has a syntax error' }
+  }
+  const missing = out.match(/(?:can't open file|No such file or directory:?|file or directory not found:?|ENOENT[^']*'|Cannot find module)\s*['"]?([^'"\r\n]+)/i)
+  if (missing && isTest(missing[1])) return { wrong: true, why: `the test file is missing (${missing[1].trim()})` }
+  if (check.code === 4 && /usage:|error: unrecognized arguments/i.test(out)) {
+    return { wrong: true, why: 'the check command is malformed' }
+  }
+  return { wrong: false, why: 'fails because the feature is missing' }
+}
+
+function normalizeSlash(p) {
+  return String(p).replace(/\\/g, '/')
+}
+
+// Never allow these, even when a check command names them: they delete, fetch, commit or open
+// another shell, which would let a worker do anything.
+const RISKY = /^(rm|del|erase|rmdir|rd|remove-item|ri|format|git|curl|wget|invoke-webrequest|iwr|invoke-restmethod|irm|sudo|powershell|pwsh|cmd|sh|bash|start-process|set-executionpolicy)$/i
+
+// Harness permissions: the allow rules a headless worker needs to run its own checks, and no more.
+// Each segment of a chained command needs its own rule; a leading call operator needs its own form.
+export function allowRules(checks) {
+  const rules = new Set()
+  for (const c of checks) {
+    for (const segment of String(c.command).split(/;|&&|\|\|/)) {
+      let text = segment.trim()
+      if (!text) continue
+      const callOp = text.startsWith('&')
+      if (callOp) text = text.slice(1).trim()
+      const first = (text.split(/\s+/)[0] ?? '').replace(/["']/g, '')
+      if (!first || /[|$`<>(){}]/.test(first) || RISKY.test(first)) continue
+      rules.add(`Bash(${first}:*)`)
+      rules.add(`PowerShell(${first}:*)`)
+      if (callOp) rules.add(`PowerShell(& ${first}:*)`)
+    }
+  }
+  return [...rules]
 }
 
 export function commitMessage(raw, fallbackTitle) {

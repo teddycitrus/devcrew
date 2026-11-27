@@ -1,0 +1,164 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { classifyRed, allowRules, TEST_FILE } from '../src/checks.mjs'
+import { failureSignature, diffLines, summarize, trajectoryProblems, stuck } from '../src/trajectory.mjs'
+import { budgetStatus, usageFromTrace } from '../src/budget.mjs'
+import { assessCut, validatePlan, schedule } from '../src/graph.mjs'
+import { rollbackRateFor } from '../src/memory.mjs'
+import { gate } from '../src/gate.mjs'
+import { summarizeTrace, formatTraceSummary } from '../src/report.mjs'
+import * as P from '../src/prompts.mjs'
+
+const red = (output, extra = {}) => ({ command: 'python -m pytest tests/test_x.py', ok: false, code: 1, output, ...extra })
+const unit = (id, extra = {}) => ({ id, goal: `do ${id}`, lens: `${id} lens`, lane: 'contained', owns: [`src/${id}.py`], depends_on: [], checks: [{ name: id, command: `python tests/test_${id}.py` }], handoff: '', ...extra })
+
+test('b: checks failing for the wrong reason are told apart from a missing feature', () => {
+  const tf = { testFiles: ['tests/test_x.py'] }
+  assert.equal(classifyRed(red('  File "tests/test_x.py", line 3\n    assert x ==\nSyntaxError: invalid syntax'), tf).wrong, true)
+  assert.equal(classifyRed(red("python: can't open file 'C:\\\\r\\\\tests\\\\test_x.py': [Errno 2] No such file or directory"), tf).wrong, true)
+  assert.equal(classifyRed(red("ModuleNotFoundError: No module named 'pytest'"), tf).wrong, true)
+  assert.equal(classifyRed(red('collected 0 items', { code: 5 }), tf).wrong, true)
+  assert.equal(classifyRed(red("pyth0n : The term 'pyth0n' is not recognized as the name of a cmdlet"), tf).wrong, true)
+  // Right reasons: the feature under test does not exist yet.
+  assert.equal(classifyRed(red("ModuleNotFoundError: No module named 'double'"), tf).wrong, false)
+  assert.equal(classifyRed(red("Error: Cannot find module '../src/double.js'"), tf).wrong, false)
+  assert.equal(classifyRed(red('AssertionError: assert 18 == 12'), tf).wrong, false)
+  assert.equal(classifyRed({ ok: true }, tf).wrong, false)
+})
+
+test('test file recognition', () => {
+  for (const f of ['tests/a.py', 'test_x.py', 'src/x.test.js', 'pkg/a_test.go', 'test\\cli.test.js']) assert.ok(TEST_FILE.test(f), f)
+  for (const f of ['src/double.js', 'latest.js', 'contest.py']) assert.ok(!TEST_FILE.test(f), f)
+})
+
+test('c: trajectory measures diff size, repeated failures, turns and cost', () => {
+  const a = [{ command: 'x', ok: false, code: 1, output: 'AssertionError: 18 != 12\n(0.12s)' }]
+  const b = [{ command: 'x', ok: false, code: 1, output: 'AssertionError: 18 != 12\n(0.98s)' }]
+  assert.equal(failureSignature(a), failureSignature(b), 'timings do not change the signature')
+  assert.notEqual(failureSignature(a), failureSignature([{ ...a[0], output: 'AssertionError: 24 != 12' }]))
+  assert.equal(failureSignature([{ ok: true }]), '')
+  assert.equal(diffLines('3\t1\tsrc/a.py\n-\t-\timg.png\n'), 5)
+  const t = summarize([
+    { signature: 's1', outside: 0, diffLines: 10, turns: 4, costUsd: 0.1 },
+    { signature: 's1', outside: 1, diffLines: 700, turns: 6, costUsd: 0.2 },
+  ], { maxDiffLines: 600 })
+  assert.deepEqual([t.attempts, t.repeatedFailures, t.scopeViolations, t.diffLines, t.turns], [2, 1, 1, 700, 10])
+  assert.ok(Math.abs(t.costUsd - 0.3) < 1e-9)
+  const problems = trajectoryProblems(t)
+  assert.ok(problems.some(p => p.includes('same failure')) && problems.some(p => p.includes('700-line')))
+  assert.ok(stuck([{ signature: 'q' }, { signature: 'q' }]))
+  assert.ok(!stuck([{ signature: 'q' }, { signature: '' }]))
+})
+
+test('c: the wide gate holds on an unclean trajectory, the contained gate does not care', () => {
+  const ok = [{ command: 'x', ok: true }]
+  const scope = { changed: ['src/a.py'], violations: [] }
+  const dirty = { attempts: 2, repeatedFailures: 1, diffLines: 10, maxDiffLines: 600 }
+  assert.equal(gate({ lane: 'wide', checks: ok, scope, trajectory: dirty }).decision, 'hold')
+  assert.equal(gate({ lane: 'wide', checks: ok, scope, trajectory: { attempts: 1, diffLines: 900, maxDiffLines: 600 } }).decision, 'hold')
+  assert.equal(gate({ lane: 'contained', checks: ok, scope, trajectory: dirty }).decision, 'merge')
+})
+
+test('d: rollback rate per unit prefers similar units, then the lane', () => {
+  const stats = [
+    { lane: 'wide', owns: ['src/api/a.py'], rolledBack: true },
+    { lane: 'wide', owns: ['src/api/b.py'], rolledBack: false },
+    { lane: 'wide', owns: ['docs/x.md'], rolledBack: false },
+    { lane: 'contained', owns: ['lib/z.py'], rolledBack: true },
+  ]
+  const similar = rollbackRateFor({ lane: 'wide', owns: ['src/api/c.py'] }, stats)
+  assert.equal(similar.basis, 'similar units')
+  assert.equal(similar.rate, 0.5)
+  assert.equal(rollbackRateFor({ lane: 'wide', owns: ['web/q.ts'] }, stats).rate, 1 / 3)
+  assert.equal(rollbackRateFor({ lane: 'contained', owns: ['x'] }, []).samples, 0)
+  // Contained work with a bad rollback record earns a review instead of merging blind.
+  const ok = [{ command: 'x', ok: true }]
+  assert.equal(gate({ lane: 'contained', checks: ok, scope: { changed: ['a'], violations: [] }, rollbackRate: 1 }).decision, 'review')
+})
+
+test('e: budget caps Claude spend and Codex tokens, and survives a restart', () => {
+  assert.equal(budgetStatus({ costUsd: 1, codexTokens: 10 }, { claudeUsd: 2, codexTokens: 100 }).over, false)
+  assert.equal(budgetStatus({ costUsd: 2, codexTokens: 10 }, { claudeUsd: 2 }).over, true)
+  assert.match(budgetStatus({ costUsd: 0, codexTokens: 500 }, { codexTokens: 100 }).reasons[0], /Codex used 500/)
+  assert.equal(budgetStatus({ costUsd: 99 }, { claudeUsd: null }).over, false)
+  const text = ['{"event":"usage","costUsd":0.25,"tokens":0}', '{"event":"usage","costUsd":0,"tokens":1200}', '{"event":"usa'].join('\n')
+  assert.deepEqual(usageFromTrace(text), { costUsd: 0.25, codexTokens: 1200 })
+})
+
+test('e: the scheduler stops starting work once the budget is reached and skips the rest', async () => {
+  let spent = 0
+  const started = []
+  const units = [unit('a'), unit('b', { depends_on: [{ unit: 'a', consumes: 'x' }] }), unit('c')]
+  const { status } = await schedule(units, async u => { started.push(u.id); spent++; return { status: 'merged' } }, {
+    concurrency: 1, canStart: () => (spent >= 1 ? 'budget reached' : null),
+  })
+  assert.deepEqual(started, ['a'])
+  assert.equal(status.get('b'), 'skipped')
+  assert.equal(status.get('c'), 'skipped')
+})
+
+test('a: the scheduler resumes from saved statuses', async () => {
+  const started = []
+  const units = [unit('a'), unit('b', { depends_on: [{ unit: 'a', consumes: 'x' }] }), unit('c', { lane: 'hard' })]
+  const { status } = await schedule(units, async u => { started.push(u.id); return { status: 'merged' } }, {
+    initial: { a: 'merged', b: 'running', c: 'held' },
+  })
+  assert.deepEqual(started, ['b'], 'merged and held units are not run again; an interrupted one is')
+  assert.equal(status.get('c'), 'held')
+})
+
+test('f: the compact brief carries the unit, its files and only the latest return', () => {
+  const u = unit('cli', { owns: ['src/cli.py'] })
+  const brief = P.compactBrief({ unit: u, protectedFiles: ['tests/test_cli.py'], env: 'UNIT      cli\nREASON    latest' })
+  assert.match(brief, /src\/cli\.py/)
+  assert.match(brief, /REASON {4}latest/)
+  assert.match(brief, /tests\/test_cli\.py/)
+})
+
+test('g: plans cut by folder or with duplicate lenses go back to the splitter', () => {
+  const folders = [unit('a', { owns: ['src/**'] }), unit('b', { owns: ['lib/**'] })]
+  assert.match(assessCut(folders).join('\n'), /cut by folder/)
+  const oneFolder = [unit('a', { owns: ['src/a.py'] }), unit('b', { owns: ['src/b.py'] }), unit('c', { owns: ['src/c.py'] })]
+  assert.match(assessCut(oneFolder).join('\n'), /one top-level folder/)
+  const sameLens = [unit('a', { lens: 'security' }), unit('b', { lens: 'Security', owns: ['lib/b.py'] })]
+  assert.match(assessCut(sameLens).join('\n'), /same lens/)
+  const ordered = [unit('a', { lens: 'x' }), unit('b', { lens: 'x', owns: ['lib/b.py'], depends_on: [{ unit: 'a', consumes: 'y' }] })]
+  assert.deepEqual(assessCut(ordered), [], 'a lens may repeat along an edge')
+  assert.match(validatePlan([unit('a', { lens: '' })]).join('\n'), /no lens/)
+  assert.deepEqual(assessCut([unit('a'), unit('b', { owns: ['lib/b.py'] })]), [])
+})
+
+test('h: learned constraints reach the spec and splitter, never the worker', () => {
+  const specOut = { main_prompt: 'm', max_goal: 'g', definition_of_done: ['d'] }
+  const rule = 'adapters preserve keyword arguments exactly'
+  assert.match(P.spec({ brief: 'b', constraints: [rule], files: '' }), new RegExp(rule))
+  assert.match(P.split({ specOut, criteria: [], constraints: [rule], files: '' }), new RegExp(rule))
+  const w = P.worker({ unit: unit('a'), specOut, deps: [], protectedFiles: [], constraints: [rule] })
+  assert.doesNotMatch(w, new RegExp(rule))
+  assert.doesNotMatch(w, /Constraints learned/)
+})
+
+test('j: allow rules let a worker run its own checks and nothing risky', () => {
+  assert.deepEqual(allowRules([{ command: 'python -m pytest -q' }]), ['Bash(python:*)', 'PowerShell(python:*)'])
+  assert.deepEqual(allowRules([{ command: '& python check.py' }]), ['Bash(python:*)', 'PowerShell(python:*)', 'PowerShell(& python:*)'])
+  assert.deepEqual(allowRules([{ command: 'npm run build; node --test' }]).sort(), ['Bash(node:*)', 'Bash(npm:*)', 'PowerShell(node:*)', 'PowerShell(npm:*)'])
+  assert.deepEqual(allowRules([{ command: 'rm -rf x && git commit -am y' }]), [])
+  assert.ok(!allowRules([{ command: '& foo' }]).includes('PowerShell(&:*)'))
+  assert.match(P.worker({ unit: unit('a'), specOut: { main_prompt: '', max_goal: '' }, deps: [], protectedFiles: [] }), /on its own/)
+})
+
+test('measure the path: trace summary counts nodes, attempts, gates and cost', () => {
+  const lines = [
+    { node: '01-spec', event: 'end', ms: 1200 },
+    { node: '01-spec', event: 'cached' },
+    { event: 'usage', node: 'spec', tokens: 900 },
+    { event: 'usage', node: 'unit:a', costUsd: 0.4 },
+    { node: 'compact:a', returns: 2 },
+    { node: 'gate:a', decision: 'return', reason: 'red' },
+    { node: 'gate:a', decision: 'merge', reason: 'green' },
+  ].map(x => JSON.stringify(x)).join('\n')
+  const s = summarizeTrace(lines)
+  assert.deepEqual([s.nodes.length, s.cached, s.codexTokens, s.compactions, s.attempts.a], [1, 1, 900, 1, 2])
+  assert.equal(s.gates[1].decision, 'merge')
+  assert.match(formatTraceSummary(s), /a #2: merge/)
+})

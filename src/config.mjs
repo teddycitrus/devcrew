@@ -15,6 +15,10 @@ export const DEFAULTS = {
   replansPerUnit: 1,
   splitRetries: 2,
   integrationRounds: 2,
+  // A wide-lane diff larger than this is an unclean trajectory.
+  maxDiffLines: 600,
+  // Run budget. Once either cap is reached no new work starts; null means no cap.
+  budget: { claudeUsd: 25, codexTokens: 4000000 },
   timeoutMinutes: { codex: 25, max: 40, pro: 15, check: 10 },
 }
 

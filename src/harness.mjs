@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { spawn, execFileSync } from 'node:child_process'
 import { ensureDir, isWindows, readText, tail, writeText } from './util.mjs'
+import { usageFromTrace } from './budget.mjs'
 
 const resolved = new Map()
 
@@ -64,12 +65,20 @@ export class AgentError extends Error {
   }
 }
 
-// One trace per run: every node start, finish, attempt, verdict and cost lands here.
+// One trace per run: every node start, finish, attempt, verdict and cost lands here. Totals are
+// rebuilt from the file, so a resumed run keeps counting where it stopped.
 export class Trace {
   constructor(dir) {
     this.file = path.join(ensureDir(dir), 'trace.jsonl')
-    this.costUsd = 0
-    this.codexTokens = 0
+    const { costUsd, codexTokens } = usageFromTrace(readText(this.file))
+    this.costUsd = costUsd
+    this.codexTokens = codexTokens
+  }
+
+  usage({ node, costUsd = 0, tokens = 0 }) {
+    this.costUsd += costUsd
+    this.codexTokens += tokens
+    this.log({ event: 'usage', node, costUsd, tokens })
   }
 
   log(event) {
@@ -113,12 +122,11 @@ export function makeAgents({ cfg, trace }) {
       writeText(path.join(stageDir, 'events.jsonl'), r.stdout)
       writeText(path.join(stageDir, 'stderr.log'), r.stderr)
       const { commands, tokens } = parseCodexEvents(r.stdout)
-      trace.codexTokens += tokens
       const ok = r.code === 0 && fs.existsSync(answerFile)
       trace.log({ node, agent: 'codex', attempt, ok, ms: Date.now() - started, tokens, effort, timedOut: r.timedOut })
       if (ok) {
         try {
-          return { answer: JSON.parse(readText(answerFile)), commands }
+          return { answer: JSON.parse(readText(answerFile)), commands, tokens }
         } catch { /* malformed answer: retry */ }
       }
       if (attempt === 2) throw new AgentError(`Codex failed at ${node} (exit ${r.code}${r.timedOut ? ', timed out' : ''}).`, stageDir)
@@ -150,11 +158,11 @@ export function makeAgents({ cfg, trace }) {
       }
       const answer = result && !result.is_error ? (schema ? result.structured_output : result.result) : null
       const cost = result?.total_cost_usd ?? 0
-      trace.costUsd += cost
-      trace.log({ node, agent: account, attempt, ok: answer != null, ms: Date.now() - started, costUsd: cost, turns: result?.num_turns, timedOut: r.timedOut })
+      const denials = (result?.permission_denials ?? []).map(d => `${d.tool_name}: ${JSON.stringify(d.tool_input ?? {}).slice(0, 200)}`)
+      trace.log({ node, agent: account, attempt, ok: answer != null, ms: Date.now() - started, costUsd: cost, turns: result?.num_turns, denials, timedOut: r.timedOut })
       if (answer != null) {
         writeText(path.join(stageDir, 'handoff.txt'), typeof answer === 'string' ? answer : JSON.stringify(answer, null, 2))
-        return { answer, sessionId: result.session_id }
+        return { answer, sessionId: result.session_id, costUsd: cost, turns: result.num_turns ?? 0, denials }
       }
       if (attempt === 2) {
         throw new AgentError(`${account === 'pro' ? 'Pro' : 'Max'} failed at ${node} (exit ${r.code}${r.timedOut ? ', timed out' : ''}): ${tail(r.stderr || result?.result || '', 300)}.`, stageDir)

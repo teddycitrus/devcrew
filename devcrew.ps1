@@ -7,6 +7,10 @@ param(
 
     [string]$Folder,
 
+    [double]$BudgetUsd,
+
+    [long]$BudgetCodexTokens,
+
     [ValidateSet('codex', 'claude', 'claude2')]
     [string]$Session,
 
@@ -22,7 +26,11 @@ if ($Help -or !$Mode) {
 Build from one brief (automatic):
   dc new "Build a timer app"     Use the current folder.
   dc new -Folder my-app          Create or use my-app and ask for the idea.
+  dc new -BudgetUsd 3 -BudgetCodexTokens 500000 "..."
+                                 Cap spend; no new work starts past the cap.
   dc runs                        List recent runs.
+  dc resume <run>                Continue a failed or interrupted run.
+  dc trace <run>                 Nodes, attempts, gate decisions and cost.
   dc ship <run>                  Squash a finished run onto your branch.
   dc drop <run>                  Discard a run's branches and worktrees.
 
@@ -31,6 +39,7 @@ Build from one brief (automatic):
   Codex writes the tests first while Pro designs QA scenarios. Max builds each
   unit in its own worktree, in parallel where nothing crosses between units.
   Code runs each unit's checks and scope; the gate merges by blast radius.
+  Checks that fail for the wrong reason go back to the test writer first.
   Failures go back to their unit only, three tries, then the unit is replanned.
   Codex tests the merged build and returns defects to the units that own them.
   Pro writes the walkthrough, Max turns fixes into rules for future runs, and
@@ -46,12 +55,14 @@ You can use dc, dcrew, or devc anywhere you would type devcrew.
     return
 }
 
-if ($Mode -in 'new', 'ship', 'drop', 'runs') {
+if ($Mode -in 'new', 'resume', 'trace', 'ship', 'drop', 'runs') {
     $nodeArgs = @($cli, $Mode) + @($Rest | Where-Object { $_ })
     if ($Folder) {
         $target = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Folder)
         $nodeArgs += @('--folder', $target)
     }
+    if ($PSBoundParameters.ContainsKey('BudgetUsd')) { $nodeArgs += @('--budget-usd', [string]$BudgetUsd) }
+    if ($PSBoundParameters.ContainsKey('BudgetCodexTokens')) { $nodeArgs += @('--budget-codex-tokens', [string]$BudgetCodexTokens) }
     & node @nodeArgs
     exit $LASTEXITCODE
 }

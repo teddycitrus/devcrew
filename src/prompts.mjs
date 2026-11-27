@@ -176,7 +176,8 @@ ${list(criteria)}
 Return 4 to 10 scenarios across happy, edge and failure paths. Give exact inputs and exact expected results. These are proposals; do not claim anything was run.`
 }
 
-export function worker({ unit, specOut, constraints, deps, protectedFiles }) {
+// Learned constraints shape how work is cut (spec and splitter), so they are not repeated here.
+export function worker({ unit, specOut, deps, protectedFiles }) {
   return `You implement one unit of a larger build. Other units are being built in parallel in separate checkouts. You see only yours.
 
 Unit: ${unit.id}
@@ -189,7 +190,7 @@ ${list(unit.owns)}
 Files you must not change (they judge your work):
 ${list(protectedFiles)}
 
-Your work is accepted only when these commands exit 0. The harness runs them after you finish. Run them yourself before you answer.
+Your work is accepted only when these commands exit 0. The harness runs them after you finish. Run each one yourself before you answer, exactly as written and on its own (do not chain it with ; or add echo $? afterwards, which the sandbox denies).
 ${list(unit.checks.map(c => c.command))}
 
 What your dependencies already built for you:
@@ -204,8 +205,6 @@ ${specOut.main_prompt}
 Implementer goal:
 ${specOut.max_goal}
 
-${constraintBlock(constraints)}
-
 Rules:
 - Change only the files you may change. Read anything you need.
 - Do not commit; the harness commits your work.
@@ -213,6 +212,44 @@ Rules:
 - If a check is itself wrong, do not edit it. Explain in check_dispute with evidence. Leave check_dispute empty otherwise.
 
 Return summary (what you changed), handoff (exact names, signatures and paths dependents can rely on) and check_dispute.`
+}
+
+// Context compaction: after two or more returns the old session is mostly failed attempts.
+// A fresh session gets the unit, its files and the latest return, nothing else.
+export function compactBrief({ unit, protectedFiles, env }) {
+  return `You are fixing one unit of a larger build. Earlier attempts were returned more than once, so you start fresh with only what matters now.
+
+Unit: ${unit.id}
+Goal: ${unit.goal}
+
+Files you may change:
+${list(unit.owns)}
+
+Files you must not change:
+${list(protectedFiles)}
+
+Accepted only when these exit 0:
+${list(unit.checks.map(c => c.command))}
+
+Dependents rely on: ${unit.handoff || '(nothing specific)'}
+
+Latest return:
+${env}
+
+Read the current files, fix the unit, rerun the failing check, and do not commit. Return summary, handoff and check_dispute (empty unless a check is itself wrong).`
+}
+
+export function testsFix({ problems, plan }) {
+  return `Some checks you wrote fail for the wrong reason. Before any work, a check must fail only because the feature is missing. These fail because the check itself is broken, so no implementation could ever turn them green:
+
+${problems.map(p => `- ${p.command}: ${p.why}\n  output: ${p.output}`).join('\n')}
+
+Fix the test files or test configuration so each of these runs and fails only for the missing feature. Do not implement features. Test files:
+${list(plan.test_files)}
+
+${SHELL}
+
+Run each check again and return the files you changed, each outcome, and notes.`
 }
 
 export function retry(env) {

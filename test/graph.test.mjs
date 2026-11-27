@@ -3,10 +3,10 @@ import assert from 'node:assert/strict'
 import { validatePlan, schedule, findCycle } from '../src/graph.mjs'
 import { gate, envelope } from '../src/gate.mjs'
 import { matches, overlaps } from '../src/glob.mjs'
-import { commitMessage, dedupe, commandPrefixes } from '../src/checks.mjs'
+import { commitMessage, dedupe, allowRules } from '../src/checks.mjs'
 
 const unit = (id, extra = {}) => ({
-  id, goal: `do ${id}`, lens: 'x', lane: 'contained', owns: [`src/${id}.js`], depends_on: [],
+  id, goal: `do ${id}`, lens: `${id} lens`, lane: 'contained', owns: [`src/${id}.js`], depends_on: [],
   checks: [{ name: id, command: `node --test test/${id}.test.js` }], handoff: '', ...extra,
 })
 
@@ -20,7 +20,7 @@ test('an edge that names nothing it consumes is rejected', () => {
 })
 
 test('parallel units with overlapping ownership are rejected, ordered ones are not', () => {
-  const shared = { owns: ['src/**'] }
+  const shared = { owns: ['src/shared.js'] }
   assert.match(validatePlan([unit('a', shared), unit('b', shared)]).join('\n'), /overlapping files/)
   assert.deepEqual(validatePlan([unit('a', shared), unit('b', { ...shared, depends_on: [{ unit: 'a', consumes: 'x' }] })]), [])
 })
@@ -105,5 +105,4 @@ test('code nodes: commit messages, dedupe, command prefixes', () => {
   assert.equal(commitMessage('Added timer app.\nmore'), 'added timer app')
   assert.ok(commitMessage('added '.repeat(30)).length <= 72)
   assert.deepEqual(dedupe(['Keep kwargs!', 'keep kwargs', 'new rule'], ['old rule']), ['Keep kwargs!', 'new rule'])
-  assert.deepEqual(commandPrefixes([{ command: 'python -m pytest -q' }, { command: 'node --test' }]), ['python', 'node'])
 })

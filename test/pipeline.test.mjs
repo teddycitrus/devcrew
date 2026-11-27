@@ -5,118 +5,191 @@ import os from 'node:os'
 import path from 'node:path'
 import { execFileSync } from 'node:child_process'
 
-// End to end on a real temporary git repository. Only the model calls are faked; the graph,
-// worktrees, checks, scope, gate, merges, learning edge and ship all run for real.
+// End to end on real temporary git repositories. Only the model calls are faked; the graph,
+// worktrees, checks, scope, gate, merges, resume, budget, learning edge and ship run for real.
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'devcrew-home-'))
 process.env.DEVCREW_HOME = home
-const { newRun, ship, runs } = await import('../src/run.mjs')
+const { newRun, resume, ship, runs, traceSummary } = await import('../src/run.mjs')
+const { unitRollbacks } = await import('../src/memory.mjs')
 
 const write = (dir, file, text) => {
   fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true })
   fs.writeFileSync(path.join(dir, file), text)
 }
+const gitIn = dir => (...a) => execFileSync('git', a, { cwd: dir, encoding: 'utf8' }).trim()
+const unit = (id, extra) => ({ id, goal: `build ${id}`, lens: `${id} behavior`, lane: 'contained', owns: [`src/${id}.js`], depends_on: [], checks: [{ name: id, command: `node test/${id}.test.js` }], handoff: '', ...extra })
 
-const unit = (id, extra) => ({ id, goal: `build ${id}`, lens: id, lane: 'contained', owns: [`src/${id}.js`], depends_on: [], checks: [{ name: id, command: `node test/${id}.test.js` }], handoff: '', ...extra })
+const DOUBLE_TEST = "const assert = require('assert')\nconst { double } = require('../src/double.js')\nassert.strictEqual(double(6), 12)\nassert.strictEqual(double(-7), -14)\n"
+const CLI_TEST = "const assert = require('assert')\nconst { execFileSync } = require('child_process')\nassert.strictEqual(execFileSync(process.execPath, ['src/cli.js', '6'], { encoding: 'utf8' }), '12\\n')\n"
+const CLI_PLAIN = "const { double } = require('./double.js')\nprocess.stdout.write(double(Number(process.argv[2])) + '\\n')\n"
+const CLI_STRICT = "const { double } = require('./double.js')\nconst n = Number(process.argv[2])\nif (!Number.isInteger(n)) { process.stderr.write('usage: cli <int>\\n'); process.exit(2) }\nprocess.stdout.write(double(n) + '\\n')\n"
 
-function fakeAgents(calls) {
+// opts: brokenTest, doubleWrongTimes, strayEdit, reviewFindsOnce, crashReview, cost, gaps
+function fakeAgents(calls, opts = {}) {
   const count = {}
   const n = key => (count[key] = (count[key] ?? 0) + 1)
+  const prompts = {}
+  const codexOut = answer => ({ answer, commands: [{ command: 'node src/cli.js 6', exitCode: 0 }], tokens: 1000 })
+  const claudeOut = (answer, sessionId) => ({ answer, sessionId, costUsd: opts.cost ?? 0.01, turns: 3 })
   return {
-    async codex({ node, cwd }) {
+    prompts,
+    async codex({ node, cwd, prompt }) {
       calls.push(`codex:${node}`)
+      prompts[node] = prompt
       if (node === 'spec') {
-        return { answer: {
+        return codexOut({
           title: 'Doubling CLI', main_prompt: 'A CLI that doubles an integer.', max_goal: 'Build src/double.js and src/cli.js.',
           pro_goal: 'Check the CLI doubles numbers.', definition_of_done: ['node test/double.test.js exits 0', 'node test/cli.test.js exits 0'],
           global_checks: [{ name: 'cli', command: 'node test/cli.test.js' }], assumptions: [], commit_message: 'Added doubling cli',
-        }, commands: [] }
+        })
       }
       if (node === 'split') {
         const bad = n('split') === 1
-        return { answer: {
+        return codexOut({
           units: [
-            unit('double'),
-            unit('cli', { lane: 'wide', depends_on: [{ unit: 'double', consumes: bad ? '' : 'double(n) exported from src/double.js' }] }),
-            unit('migrate', { lane: 'hard', owns: ['db/**'], checks: [{ name: 'm', command: 'exit 1' }] }),
+            unit('double', { lens: 'arithmetic' }),
+            unit('cli', { lane: 'wide', lens: 'command line contract', depends_on: [{ unit: 'double', consumes: bad ? '' : 'double(n) exported from src/double.js' }] }),
+            unit('migrate', { lane: 'hard', lens: 'data', owns: ['db/schema.sql'], checks: [{ name: 'm', command: 'exit 1' }] }),
           ],
           test_files: ['test/double.test.js', 'test/cli.test.js'], rationale: 'Core function, then the CLI that reads it.',
-        }, commands: [] }
+        })
       }
       if (node === 'tests') {
-        write(cwd, 'test/double.test.js', "const assert = require('assert')\nconst { double } = require('../src/double.js')\nassert.strictEqual(double(6), 12)\nassert.strictEqual(double(-7), -14)\n")
-        write(cwd, 'test/cli.test.js', "const assert = require('assert')\nconst { execFileSync } = require('child_process')\nassert.strictEqual(execFileSync(process.execPath, ['src/cli.js', '6'], { encoding: 'utf8' }), '12\\n')\n")
-        return { answer: { files: ['test/double.test.js', 'test/cli.test.js'], results: [], notes: '' }, commands: [] }
+        write(cwd, 'test/double.test.js', DOUBLE_TEST)
+        write(cwd, 'test/cli.test.js', opts.brokenTest ? "const assert = require('assert'\nassert.ok(\n" : CLI_TEST)
+        return codexOut({ files: ['test/double.test.js', 'test/cli.test.js'], results: [], notes: '' })
       }
-      if (node.startsWith('unit-review:')) return { answer: { verdict: 'pass', reason: '', evidence: '', scope: '' }, commands: [] }
+      if (node === 'tests-fix') {
+        write(cwd, 'test/cli.test.js', CLI_TEST)
+        return codexOut({ files: ['test/cli.test.js'], results: [], notes: 'fixed syntax' })
+      }
+      if (node.startsWith('unit-review:')) return codexOut({ verdict: 'pass', reason: '', evidence: '', scope: '' })
       if (node === 'review') {
-        const round = n('review')
-        if (round === 1) {
-          return { answer: {
+        if (opts.crashReview && n('crash') === 1) throw new Error('network down')
+        if (opts.reviewFindsOnce && n('review') === 1) {
+          return codexOut({
             verdict: 'fix', checks: [{ command: 'node src/cli.js abc', outcome: 'printed NaN' }],
             findings: [{ unit: 'cli', reason: 'non-numeric input prints NaN', evidence: 'node src/cli.js abc printed NaN, expected exit 2', scope: 'src/cli.js only', files: ['src/cli.js'] }],
             optional_polish: [], user_facing_summary: '',
-          }, commands: [{ command: 'node src/cli.js abc', exitCode: 0 }] }
+          })
         }
-        return { answer: {
+        return codexOut({
           verdict: 'pass', checks: [{ command: 'node src/cli.js 6', outcome: 'printed 12' }], findings: [],
           optional_polish: ['add --help'], user_facing_summary: 'Run node src/cli.js 6 to print 12. Invalid input exits 2.',
-        }, commands: [{ command: 'node src/cli.js 6', exitCode: 0 }] }
+        })
       }
       throw new Error(`unexpected codex node ${node}`)
     },
-    async claude({ node, account, cwd, resume }) {
-      calls.push(`${account}:${node}${resume ? ':resume' : ''}`)
-      if (node === 'acceptance') return { answer: { criteria: [{ id: 'a1', text: 'cli 6 prints 12', kind: 'requirement' }], journey: 'run it', tradeoff: 'none', gaps: [] } }
-      if (node === 'scenarios') return { answer: { scenarios: [{ name: 'six', kind: 'happy', steps: 'node src/cli.js 6', expected: '12' }] } }
+    async claude({ node, account, cwd, resume: session, prompt }) {
+      calls.push(`${account}:${node}${session ? ':resume' : ''}`)
+      prompts[`${node}#${calls.length}`] = prompt
+      if (node === 'acceptance') return claudeOut({ criteria: [{ id: 'a1', text: 'cli 6 prints 12', kind: 'requirement' }], journey: 'run it', tradeoff: 'none', gaps: opts.gaps ?? [] })
+      if (node === 'scenarios') return claudeOut({ scenarios: [{ name: 'six', kind: 'happy', steps: 'node src/cli.js 6', expected: '12' }] })
       if (node === 'unit:double') {
-        write(cwd, 'src/double.js', n('double') === 1 ? 'exports.double = n => n * 3\n' : 'exports.double = n => n * 2\n')
-        return { answer: { summary: 'double', handoff: 'double(n) in src/double.js', check_dispute: '' }, sessionId: 'sess-double' }
+        const k = n('double')
+        const factor = k <= (opts.doubleWrongTimes ?? 0) ? 2 + k : 2
+        write(cwd, 'src/double.js', `exports.double = n => n * ${factor}\n`)
+        return claudeOut({ summary: 'double', handoff: 'double(n) in src/double.js', check_dispute: '' }, `sess-double-${k}`)
       }
       if (node === 'unit:cli') {
         const k = n('cli')
-        if (k === 1) write(cwd, 'README.md', 'stray edit outside scope\n')
-        if (k === 2) { fs.rmSync(path.join(cwd, 'README.md'), { force: true }) }
-        write(cwd, 'src/cli.js', k < 3
-          ? "const { double } = require('./double.js')\nprocess.stdout.write(double(Number(process.argv[2])) + '\\n')\n"
-          : "const { double } = require('./double.js')\nconst n = Number(process.argv[2])\nif (!Number.isInteger(n)) { process.stderr.write('usage: cli <int>\\n'); process.exit(2) }\nprocess.stdout.write(double(n) + '\\n')\n")
-        return { answer: { summary: 'cli', handoff: 'src/cli.js', check_dispute: '' }, sessionId: 'sess-cli' }
+        if (opts.strayEdit && k === 1) write(cwd, 'README.md', 'stray edit outside scope\n')
+        if (opts.strayEdit && k === 2) fs.rmSync(path.join(cwd, 'README.md'), { force: true })
+        write(cwd, 'src/cli.js', opts.reviewFindsOnce && k < 3 ? CLI_PLAIN : CLI_STRICT)
+        return claudeOut({ summary: 'cli', handoff: 'src/cli.js', check_dispute: '' }, `sess-cli-${k}`)
       }
-      if (node === 'walkthrough') return { answer: { walkthrough: 'node src/cli.js 6', uncovered: [] } }
-      if (node === 'learn') return { answer: { constraints: [{ rule: 'CLIs validate input before computing', because: 'NaN finding' }] } }
+      if (node === 'walkthrough') return claudeOut({ walkthrough: 'node src/cli.js 6', uncovered: [] })
+      if (node === 'learn') return claudeOut({ constraints: [{ rule: 'CLIs validate input before computing', because: 'NaN finding' }] })
       throw new Error(`unexpected claude node ${node}`)
     },
   }
 }
 
-test('a full run builds, corrects, gates, learns and ships', { timeout: 240000 }, async () => {
-  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'devcrew-proj-'))
+const freshProject = () => fs.mkdtempSync(path.join(os.tmpdir(), 'devcrew-proj-'))
+
+test('full run: wrong-reason checks, a gap question, returns, compaction, gates, learning, ship and rollback', { timeout: 300000 }, async () => {
+  const project = freshProject()
   const calls = []
-  const state = await newRun({ project, brief: 'Build a doubling CLI', agents: fakeAgents(calls), interactive: false })
+  const asked = []
+  const agents = fakeAgents(calls, { brokenTest: true, doubleWrongTimes: 2, strayEdit: true, reviewFindsOnce: true, gaps: ['What should negative input do?'] })
+  const ask = async q => { asked.push(q); return q.startsWith('Answer') ? 'negatives double too' : 'n' }
+  const state = await newRun({ project, brief: 'Build a doubling CLI', agents, interactive: true, ask })
 
-  assert.equal(state.status, 'awaiting-approval')
+  assert.equal(state.status, 'awaiting-approval', 'the run waits for the one human approval')
   assert.equal(state.review, 'pass')
+  assert.equal(asked.length, 2, 'asked once about gaps and once about shipping')
+  assert.equal(state.gapAnswer, 'negatives double too')
+  assert.match(agents.prompts.split, /\[answered by you\] negatives double too/)
+  // b: the broken check went back to the test writer before any worker started.
+  assert.ok(calls.indexOf('codex:tests-fix') > calls.indexOf('codex:tests'))
+  assert.ok(calls.indexOf('codex:tests-fix') < calls.indexOf('max:unit:double'))
+  // Loop and compaction: two returns, then a fresh session with a compact brief.
   assert.equal(state.units.double.status, 'merged')
-  assert.equal(state.units.double.attempts, 2, 'double was returned once with red checks, then accepted')
+  assert.equal(state.units.double.attempts, 3)
+  assert.deepEqual(calls.filter(c => c.startsWith('max:unit:double')), ['max:unit:double', 'max:unit:double:resume', 'max:unit:double'])
+  // Scope, wide gate, correction edge to one unit.
   assert.equal(state.units.cli.status, 'merged')
+  assert.ok(calls.includes('codex:unit-review:cli'))
   assert.equal(state.units.migrate.status, 'held', 'the hard lane never opens')
-  assert.ok(calls.filter(c => c === 'codex:split').length === 2, 'the validator sent the first plan back')
-  assert.ok(calls.includes('max:unit:double:resume'), 'returns resume the same worker context')
-  assert.ok(calls.includes('codex:unit-review:cli'), 'the wide lane asked for a review after deterministic evidence')
-  assert.ok(calls.indexOf('codex:tests') < calls.indexOf('max:unit:double'), 'checks are written before work starts')
+  assert.equal(calls.filter(c => c === 'codex:split').length, 2, 'the validator sent the first plan back')
+  assert.ok(state.units.double.costUsd > 0 && state.units.double.turns > 0, 'turns and cost per unit are recorded')
 
-  const runDir = path.join(home, 'runs', state.runId)
-  const trace = fs.readFileSync(path.join(runDir, 'trace.jsonl'), 'utf8')
-  assert.match(trace, /"decision":"return"/)
+  const summary = traceSummary(state.runId)
+  assert.match(summary, /Context compactions: [1-9]/)
+  assert.match(summary, /double #3: merge/)
+  const trace = fs.readFileSync(path.join(home, 'runs', state.runId, 'trace.jsonl'), 'utf8')
   assert.match(trace, /diff changed files this unit does not own/)
+  assert.match(trace, /"repeatedFailures"/)
 
   const shipped = await ship(state.runId)
   assert.equal(shipped.status, 'shipped')
-  const git = (...a) => execFileSync('git', a, { cwd: project, encoding: 'utf8' }).trim()
+  const git = gitIn(project)
   assert.equal(git('log', '-1', '--format=%s'), 'added doubling cli')
   assert.match(fs.readFileSync(path.join(project, '.devcrew', 'constraints.md'), 'utf8'), /CLIs validate input/)
   assert.equal(execFileSync(process.execPath, ['src/cli.js', '21'], { cwd: project, encoding: 'utf8' }), '42\n')
   assert.ok(!fs.existsSync(path.join(project, 'README.md')), 'the out-of-scope edit never shipped')
   assert.equal(git('branch', '--list', 'devcrew/*'), '', 'ship cleans up branches')
-  assert.equal(runs()[0].status, 'shipped')
+
+  // d: rollback history per unit, from real git.
+  let stats = await unitRollbacks(project)
+  assert.deepEqual(stats.map(s => [s.unit, s.rolledBack]).sort(), [['cli', false], ['double', false]])
+  git('rm', '-q', 'src/cli.js')
+  git('commit', '-q', '-m', 'removed cli')
+  stats = await unitRollbacks(project)
+  assert.deepEqual(stats.map(s => [s.unit, s.rolledBack]).sort(), [['cli', true], ['double', false]], 'only the undone unit counts as rolled back')
+})
+
+test('a: a crashed run resumes from its last completed node', { timeout: 300000 }, async () => {
+  const project = freshProject()
+  const first = []
+  await assert.rejects(newRun({ project, brief: 'Build a doubling CLI', agents: fakeAgents(first, { crashReview: true }), interactive: false }), /network down/)
+  const crashed = runs().find(r => r.project === project)
+  assert.equal(crashed.status, 'failed')
+  assert.equal(crashed.units.double.status, 'merged')
+
+  const second = []
+  const state = await resume(crashed.runId, { agents: fakeAgents(second), interactive: false })
+  assert.equal(state.status, 'awaiting-approval')
+  assert.equal(state.review, 'pass')
+  for (const paid of ['codex:spec', 'codex:split', 'codex:tests', 'pro:acceptance', 'pro:scenarios']) {
+    assert.ok(!second.includes(paid), `${paid} came back from its saved output`)
+  }
+  assert.ok(!second.some(c => c.startsWith('max:unit:')), 'merged units are not rebuilt')
+  assert.ok(second.includes('codex:review'))
+  assert.match(traceSummary(state.runId), /reused from cache/)
+})
+
+test('e: the run budget stops new work and reports what was skipped', { timeout: 300000 }, async () => {
+  const project = freshProject()
+  const calls = []
+  const state = await newRun({ project, brief: 'Build a doubling CLI', agents: fakeAgents(calls, { cost: 0.03 }), interactive: false, budget: { claudeUsd: 0.05 } })
+  assert.equal(state.status, 'awaiting-approval')
+  assert.equal(state.units.double.status, 'skipped')
+  assert.equal(state.units.cli.status, 'blocked', 'its dependency never started')
+  assert.ok(!calls.some(c => c.startsWith('max:unit:')), 'no unit started after the cap')
+  assert.ok(!calls.includes('codex:review'), 'the integration review was skipped')
+  assert.ok(state.skipped.some(s => /budget reached/.test(s)))
+  const report = fs.readFileSync(path.join(home, 'runs', state.runId, 'report.md'), 'utf8')
+  assert.match(report, /## Skipped[\s\S]*cap/)
 })

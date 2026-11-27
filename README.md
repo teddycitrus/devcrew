@@ -7,7 +7,10 @@ One brief in, one verified change out. Codex, Claude Max and Claude Pro work the
 ```powershell
 dc new "Build a CLI that converts CSV to JSON and errors on bad rows"   # current folder
 dc new -Folder my-app                                                  # new folder, asks for the idea
+dc new -BudgetUsd 3 -BudgetCodexTokens 500000 "..."                    # cap the run's spend
 dc runs                                                                # recent runs
+dc resume <run>                                                        # continue a failed or interrupted run
+dc trace <run>                                                         # nodes, attempts, gate decisions, cost
 dc ship <run>                                                          # squash the run onto your branch
 dc drop <run>                                                          # discard its branches and worktrees
 dc consulting | dc hackathon                                           # three manual windows with roles
@@ -20,34 +23,35 @@ dc consulting | dc hackathon                                           # three m
 ```mermaid
 flowchart LR
     U([You]) -->|brief| SPEC["Spec<br/><sub>Codex, read-only</sub>"]
-    SPEC -->|refined brief| ACC["Acceptance<br/><sub>Pro, brief only</sub>"]
+    SPEC -->|spec| ACC["Acceptance<br/><sub>Pro, brief only</sub>"]
+    ACC -.->|"gaps: ask once or assume"| U
     ACC -->|criteria| SPLIT["Splitter<br/><sub>Codex</sub>"]
     SPLIT -->|plan| VAL["Validator<br/><sub>code node</sub>"]
-    VAL -.->|errors| SPLIT
+    VAL -.->|"errors, bad cut"| SPLIT
     VAL --> TESTS["Checks first<br/><sub>Codex writes tests</sub>"]
-    VAL --> SCEN["QA scenarios<br/><sub>Pro</sub>"]
+    TESTS --> PRE{"Precheck<br/><sub>red for the right reason?</sub>"}
+    PRE -.->|"wrong reason, max 2"| TESTS
     subgraph UNITS["Unit graph, parallel where no edge"]
         W["Worker loop<br/><sub>Max in own worktree</sub>"] --> G{"Gate<br/><sub>lane by blast radius</sub>"}
         G -.->|"return envelope, max 3"| W
     end
-    TESTS --> W
+    PRE --> W
     G -->|merge| INT["Integration<br/><sub>checks, then Codex review</sub>"]
-    SCEN --> INT
     INT -.->|"findings to owning unit"| W
     G -.->|"3 failures: replan unit"| SPLIT
     INT --> FIN["Walkthrough + learning<br/><sub>Pro and Max</sub>"]
     FIN -->|rules| MEM[(".devcrew/constraints.md")]
-    MEM -.->|next run| SPLIT
+    MEM -.->|"next run: spec and splitter only"| SPLIT
     FIN --> SHIP([You approve ship])
 ```
 
 The five layers, and where each lives:
 
-1. **Prompt.** Every node gets a role, the task, constraints, a definition of done and a strict JSON schema for its answer (`src/prompts.mjs`, `src/schemas.mjs`). The spec defines done as conditions a program can evaluate, never "looks good" or "the model is confident".
-2. **Context.** One context per agent. A worker sees its unit, its owned files, the protected tests and the handoffs of the units it consumes, nothing else. Pro sees the brief and verified summaries only, never source. Returns resume the worker's own session and add only the envelope.
-3. **Harness.** `src/harness.mjs` spawns the real CLI binaries (no `.cmd` shims), sets Codex effort per node instead of using the global setting, uses `--strict-mcp-config` to skip MCP servers, retries once, enforces timeouts, parses structured output and appends every step to `trace.jsonl`.
-4. **Loop.** Inside each unit: Max produces, code commits, code runs the unit's checks and a scope check, the gate decides. A red result goes back as an envelope (`UNIT`, `VERDICT`, `REASON`, `EVIDENCE`, `SCOPE`). After three failed corrections the plan is the suspect, so the splitter replans that one unit (once).
-5. **Graph.** The splitter cuts work by blast radius. The validator rejects edges that name nothing they consume, cycles, parallel units with overlapping files, units without checks, units that own tests, and automatic work waiting on the hard lane. The scheduler runs every unit whose inputs have merged, up to `maxParallel` at a time.
+1. **Prompt.** Every node gets a role, the task, a definition of done and a strict JSON schema for its answer (`src/prompts.mjs`, `src/schemas.mjs`). The spec defines done as conditions a program can evaluate, never "looks good" or "the model is confident".
+2. **Context.** One context per agent. A worker sees its unit, its owned files, the protected tests and the handoffs of the units it consumes, nothing else. Learned constraints go to the spec and the splitter, never to a worker. Pro sees the brief and verified summaries only, never source. The first return resumes the worker's session; after two returns the worker starts a fresh session with a compact brief (unit, owned files, latest envelope).
+3. **Harness.** `src/harness.mjs` spawns the real CLI binaries (no `.cmd` shims), sets Codex effort per node instead of using the global setting, uses `--strict-mcp-config` to skip MCP servers, retries once, enforces timeouts, parses structured output, meters Claude cost and Codex tokens, and appends every step to `trace.jsonl`. Workers get `--permission-mode acceptEdits` plus allow rules derived from their own check commands (`Bash(python:*)`, `PowerShell(python:*)`), never a global bypass; git, shells and delete commands are never allowed.
+4. **Loop.** Inside each unit: Max produces, code commits, code runs the unit's checks and a scope check, the gate decides. A red result goes back as an envelope (`UNIT`, `VERDICT`, `REASON`, `EVIDENCE`, `SCOPE`). The same failure twice, or three failed corrections, means the plan is the suspect, so the splitter replans that one unit (once).
+5. **Graph.** The splitter cuts work by blast radius. The validator rejects edges that name nothing they consume, cycles, parallel units with overlapping files, units without checks or a lens, units that own tests, automatic work waiting on the hard lane, plans where every unit owns whole folders or three or more units share one top-level folder, and parallel units with the same lens. The scheduler runs every unit whose inputs have merged, up to `maxParallel` at a time.
 
 ```mermaid
 sequenceDiagram
@@ -58,20 +62,24 @@ sequenceDiagram
     participant M as Max
     Y->>H: dc new "brief"
     H->>C: spec
-    H->>P: acceptance criteria
+    H->>P: acceptance criteria and gaps
+    H-->>Y: gaps? (interactive only, once)
     H->>C: split into units
-    H->>H: validate plan (send back on errors)
+    H->>H: validate plan and cut (send back on errors)
     par checks first
         H->>C: write failing tests
     and
         H->>P: QA scenarios
     end
-    loop each ready unit, in parallel
+    H->>H: run checks, classify each red
+    H->>C: fix checks that fail for the wrong reason
+    loop each ready unit, in parallel, while under budget
         H->>M: build unit in its worktree
-        H->>H: commit, run checks, scope check
+        H->>H: commit, run checks, scope, diff size, failure signature
         alt red or out of scope
-            H->>M: envelope, same session
+            H->>M: envelope (fresh session after two returns)
         else wide lane and green
+            H->>H: trajectory and rollback history
             H->>C: review diff (evidence read last)
         end
         H->>H: merge unit
@@ -91,13 +99,17 @@ sequenceDiagram
 
 Rules the harness always applies:
 
-1. Tests are written and committed before any worker starts. Workers cannot change them; a diff that touches them fails the scope check.
-2. A check is green only when its command exits 0. A deterministic red check outranks a model's pass.
-3. Codex's integration pass counts only if Codex actually ran a command that succeeded.
-4. Gate evidence is read in order: checks, scope, trajectory (attempts and scope violations), rollback history for the lane, then the model's review.
-5. Lanes: `contained` merges on green checks and clean scope. `wide` also needs a clean trajectory, a rollback rate at or below 25 percent and a passing review, otherwise it is held. `hard` (migrations, data deletion, production writes, money, credentials) never runs.
+1. Tests are written and committed before any worker starts. Every check must fail before work begins, and fail because the feature is missing. A check that fails because its command is missing, its framework is not installed, it collects no tests, or the test file has a syntax error goes back to the test writer, twice at most.
+2. Workers cannot change tests; a diff that touches them fails the scope check.
+3. A check is green only when its command exits 0. A deterministic red check outranks a model's pass, and Codex's integration pass counts only if Codex actually ran a command that succeeded.
+4. Gate evidence is read in order: checks, scope, trajectory, rollback history, then the model's review.
+5. Lanes: `contained` merges on green checks and clean scope, unless similar units in this project were rolled back more than 25 percent of the time, in which case it needs a review. `wide` also needs a clean trajectory (fewer than 3 attempts, at most one scope violation, no repeated identical failure, diff within `maxDiffLines`), a rollback rate at or below 25 percent and a passing review, otherwise it is held. `hard` (migrations, data deletion, production writes, money, credentials) never runs.
 6. A failure returns its unit only, never the batch, with a scope line that fences the fix.
-7. The only human step is `ship`. Shipping takes merged work only; held, failed and blocked units are listed in the report.
+7. Every verdict changes what runs next: a return gets a new envelope, a repeated failure stops the retries and replans, a hold waits for you.
+8. Rollback history is per unit: a shipped unit counts as rolled back when its run was reverted or every file it changed is back to its pre-ship content. Similar past units (same lane, overlapping or same-folder ownership) are preferred over the lane as a whole.
+9. Once the budget is reached no new unit, replan, correction, review or learning step starts; running units finish, and the report lists what was skipped.
+10. Every node's output is saved. `dc resume <run>` reuses finished nodes, keeps merged and held units, and reopens unfinished units in their worktrees with their sessions and envelopes.
+11. The only human step is `ship`. Shipping takes merged work only; held, failed, blocked and skipped units are listed in the report.
 
 Limits and defaults (override in `<project>/.devcrew/config.json`):
 
@@ -107,12 +119,16 @@ Limits and defaults (override in `<project>/.devcrew/config.json`):
 | Attempts per unit | 3 |
 | Replans per unit | 1 |
 | Plan validation retries | 2 |
+| Wrong-reason test repairs | 2 |
 | Integration review rounds | 2 |
+| Wide-lane diff limit | 600 lines |
+| Rollback rate limit | 25 percent |
+| Run budget | $25 Claude, 4,000,000 Codex tokens |
 | Codex effort | medium for spec, split, tests and unit review; high for integration review |
 | Max effort / Pro effort | high / medium |
 | Timeouts (minutes) | Codex 25, Max 40, Pro 15, each check 10 |
 
-Run data (trace, plan, prompts, handoffs, report, worktrees) lives in `%LOCALAPPDATA%\DevCrew\runs\<run>`. Shipping history used for rollback rates lives in `%LOCALAPPDATA%\DevCrew\projects\<hash>`. Learned constraints live in the project at `.devcrew/constraints.md` and ship with the code.
+Run data (state, trace, node outputs, prompts, handoffs, report, worktrees) lives in `%LOCALAPPDATA%\DevCrew\runs\<run>`. Shipping history used for rollback rates lives in `%LOCALAPPDATA%\DevCrew\projects\<hash>`. Learned constraints live in the project at `.devcrew/constraints.md` and ship with the code.
 
 ## Getting Started
 
@@ -133,7 +149,7 @@ Run the tests:
 npm test
 ```
 
-The end-to-end test builds a small CLI in a temporary repository with real git, worktrees, checks, gate, merges, learning and ship. Only the model calls are faked.
+The end-to-end tests build a small CLI in temporary repositories with real git, worktrees, checks, gate, merges, learning, rollback detection and ship, then crash and resume a run and cap one by budget. Only the model calls are faked.
 
 ## License
 

@@ -1,5 +1,6 @@
 // The gate opens on blast radius, not on confidence. It reads evidence in a fixed order:
 // deterministic checks, then this run's trajectory, then past rollbacks, then the model last.
+import { trajectoryProblems } from './trajectory.mjs'
 
 export const WIDE_ROLLBACK_LIMIT = 0.25
 
@@ -26,16 +27,19 @@ export function gate({ lane, checks = [], scope = { changed: [], violations: [] 
   }
 
   if (lane === 'contained') {
-    return { decision: 'merge', reason: 'Contained lane: checks green and diff in scope.' }
+    // Rollback history still counts here: similar work that kept getting undone earns a review.
+    if (rollbackRate <= WIDE_ROLLBACK_LIMIT) return { decision: 'merge', reason: 'Contained lane: checks green and diff in scope.' }
+    if (!review) return { decision: 'review' }
+    if (review.verdict === 'pass') return { decision: 'merge', reason: 'Contained lane with past rollbacks: checks green and review found no defect.' }
+    return { decision: 'return', reason: review.reason, evidence: review.evidence, scope: review.scope }
   }
 
-  const attempts = trajectory.attempts ?? 1
-  const violations = trajectory.scopeViolations ?? 0
-  if (attempts >= 3 || violations > 1) {
-    return { decision: 'hold', reason: `Wide lane with an unclean trajectory (${attempts} attempts, ${violations} scope violations).` }
+  const problems = trajectoryProblems(trajectory)
+  if (problems.length) {
+    return { decision: 'hold', reason: `Wide lane with an unclean trajectory: ${problems.join(', ')}.` }
   }
   if (rollbackRate > WIDE_ROLLBACK_LIMIT) {
-    return { decision: 'hold', reason: `Wide-lane work in this project was rolled back ${Math.round(rollbackRate * 100)}% of the time.` }
+    return { decision: 'hold', reason: `Similar wide-lane work in this project was rolled back ${Math.round(rollbackRate * 100)}% of the time.` }
   }
   if (!review) return { decision: 'review' }
   if (review.verdict === 'pass') {
