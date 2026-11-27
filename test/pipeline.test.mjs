@@ -28,7 +28,7 @@ const CLI_STRICT = "const { double } = require('./double.js')\nconst n = Number(
 
 // opts: brokenTest, doubleWrongTimes, strayEdit, reviewFindsOnce, crashReview, cost, gaps, limitCli,
 // limitUnitReview, cliBreaksOnCorrection, doubleAlwaysWrong, reviewFindsTestGap, reviewFindsNew, limitFix,
-// ownsTestConfig, missingDep, unitFixture, codexLimitFrom, proLimitFrom
+// ownsTestConfig, missingDep, unitFixture, codexLimitFrom, proLimitFrom, hardFinding
 function fakeAgents(calls, opts = {}) {
   const count = {}
   const n = key => (count[key] = (count[key] ?? 0) + 1)
@@ -89,6 +89,13 @@ function fakeAgents(calls, opts = {}) {
           return codexOut({
             verdict: 'fix', checks: [{ command: 'node src/cli.js abc', outcome: 'exited 2, but no test covers it' }],
             findings: [{ unit: 'cli', reason: 'no check covers bad input', evidence: 'test/cli.test.js never runs node src/cli.js abc', scope: '', files: ['test/cli.test.js'] }],
+            optional_polish: [], user_facing_summary: '',
+          })
+        }
+        if (opts.hardFinding && n('hardFinding') === 1) {
+          return codexOut({
+            verdict: 'fix', checks: [{ command: 'sqlite3 db check', outcome: 'schema not migrated' }],
+            findings: [{ unit: 'new', reason: 'the schema migration was never applied', evidence: 'db/schema.sql is unchanged', scope: 'db/schema.sql', files: ['db/schema.sql'] }],
             optional_polish: [], user_facing_summary: '',
           })
         }
@@ -437,4 +444,15 @@ test('when Pro hits its limit, Max runs Pro\'s nodes and the walkthrough is stil
   assert.ok(!calls.includes('pro:walkthrough'), 'Pro is not called again once it is down')
   const report = fs.readFileSync(path.join(home, 'runs', state.runId, 'report.md'), 'utf8')
   assert.doesNotMatch(report, /Pro was unavailable/)
+})
+
+test('a finding that needs a hard-lane unit\'s files is never turned into a fix unit', { timeout: 300000 }, async () => {
+  const calls = []
+  const state = await newRun({ project: freshProject(), brief: 'Build a doubling CLI', agents: fakeAgents(calls, { hardFinding: true }), interactive: false })
+  assert.equal(state.units.migrate.status, 'held')
+  assert.ok(!state.known.some(k => k.id.startsWith('fix-')), 'no correction may do hard-lane work')
+  assert.ok(!calls.some(c => c.startsWith('max:unit:fix-')))
+  assert.ok(state.hardWaits.some(w => /needs migrate, a hard-lane unit only you can run/.test(w)))
+  const report = fs.readFileSync(path.join(home, 'runs', state.runId, 'report.md'), 'utf8')
+  assert.match(report, /## Waiting on hard-lane work\s+- the schema migration was never applied/)
 })

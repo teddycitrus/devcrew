@@ -4,6 +4,7 @@ import * as P from './prompts.mjs'
 import * as S from './schemas.mjs'
 import { loadConfig } from './config.mjs'
 import { validatePlan, schedule } from './graph.mjs'
+import { matches } from './glob.mjs'
 import { gate, envelope } from './gate.mjs'
 import { runChecks, scopeCheck, allowRules, denyRules, commitMessage, classifyRed, TEST_FILE } from './checks.mjs'
 import { git, gitTry, isRepoRoot, isClean, commitAll, changedFiles, excludeArtifacts } from './git.mjs'
@@ -454,7 +455,10 @@ async function execute({ state, agents: injected, interactive, ask }) {
           save()
         }
         const checks = await runChecks(st.wt, u.checks, checkOpts)
-        const scope = await scopeCheck(st.wt, st.base, u.owns, protectedFiles)
+        // Gate on blast radius: only a hard-lane unit may touch a hard-lane unit's files, and it never runs
+        // automatically. Fixes, corrections and replans included.
+        const fenced = u.lane === 'hard' ? protectedFiles : [...protectedFiles, ...known.filter(k => k.lane === 'hard').flatMap(k => k.owns ?? [])]
+        const scope = await scopeCheck(st.wt, st.base, u.owns, fenced)
         const lines = diffLines(await git(st.wt, 'diff', '--numstat', st.base, 'HEAD'))
         const metrics = {
           attempt: st.history.length + 1, signature: failureSignature(checks), outside: scope.violations.length,
@@ -681,10 +685,19 @@ async function execute({ state, agents: injected, interactive, ask }) {
       if (!red && review.verdict === 'blocked') break
       if (round > cfg.integrationRounds || !findings.length) break
 
+      // A finding that needs a hard-lane unit's files waits for you: no correction may do hard work.
+      const hardOwner = f => known.find(h => h.lane === 'hard' && (f.files ?? []).some(x => matches(x, h.owns ?? [])))
+      for (const f of findings.filter(hardOwner)) {
+        const why = `${f.reason} (needs ${hardOwner(f).id}, a hard-lane unit only you can run)`
+        say(`  Not sent to any unit: ${why}.`)
+        state.hardWaits = [...new Set([...(state.hardWaits ?? []), why])]
+      }
+      const actionable = findings.filter(f => !hardOwner(f))
+
       // Correction edge: each finding goes back to the node that produced what it names.
       // Findings about the checks go to the test writer, since no worker may change tests.
       let progressed = false
-      const testFindings = findings.filter(isTestFinding)
+      const testFindings = actionable.filter(isTestFinding)
       if (testFindings.length) {
         if (budgetNow().over) skip(`revising the checks (round ${round})`)
         else {
@@ -706,7 +719,7 @@ async function execute({ state, agents: injected, interactive, ask }) {
       stopIfPaused()
       // Everything else returns its unit with its own findings, never the batch.
       const byUnit = new Map()
-      for (const f of findings.filter(x => !isTestFinding(x))) {
+      for (const f of actionable.filter(x => !isTestFinding(x))) {
         const key = merged().some(u => u.id === f.unit) ? f.unit : 'new'
         byUnit.set(key, [...(byUnit.get(key) ?? []), f])
       }
@@ -838,6 +851,10 @@ async function execute({ state, agents: injected, interactive, ask }) {
       '## Skipped',
       '',
       list(state.skipped),
+      '',
+      '## Waiting on hard-lane work',
+      '',
+      list(state.hardWaits ?? []),
       '',
       '## Optional polish',
       '',
