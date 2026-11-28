@@ -13,6 +13,7 @@ dc new "a Python CLI double.py that prints twice an integer argument, exits 2 wi
 - [Getting Started](#getting-started)
 - [Usage](#usage)
 - [Accounts](#accounts)
+- [Self-improvement](#self-improvement)
 - [Configuration](#configuration)
 - [Files and data](#files-and-data)
 - [Troubleshooting](#troubleshooting)
@@ -30,6 +31,7 @@ dc new "a Python CLI double.py that prints twice an integer argument, exits 2 wi
 - **Learning.** Fixes become constraints in `.devcrew/constraints.md`, read by the spec and the splitter on later runs.
 - **One approval.** Nothing reaches your branch until you run `ship`, which squashes the run into one commit.
 - **One crew from many accounts.** Every step asks for a role, and the crew hands it to the best account for that role that still has usage. Builders run in parallel across accounts, tests and reviews come from a different provider than the builders where possible, and an account that hits its limit hands its work to the next one.
+- **A harness that improves itself.** `dc evolve` has an improver agent change devcrew's prompts, rules and settings (and, in the code tier, its pipeline code), scores each change on benchmark briefs with hidden checks, and keeps only what holds up on held-out briefs. The improver's own strategy is one of the files it may change.
 
 | Role | Default account | Does |
 | --- | --- | --- |
@@ -39,6 +41,7 @@ dc new "a Python CLI double.py that prints twice an integer argument, exits 2 wi
 | Reviewer | Codex | Reviews wide-lane diffs, tests and reviews the merged build |
 | Outsider | Claude Pro | Acceptance criteria, QA scenarios and the walkthrough, from the brief and verified summaries only, never source or logs |
 | Learner | Claude Max | Turns accepted fixes into rules for future runs |
+| Improver | Claude Max | In `dc evolve`, changes the harness itself from the raw runs of earlier candidates |
 | Validator, checks, scope, gate, merges | Code | Every rule with one correct answer is a program, not a model |
 
 The default column is the crew devcrew uses when you have no accounts file. With one, each role goes to the account ranked best for it; see [Accounts](#accounts).
@@ -87,6 +90,25 @@ flowchart LR
     CL -.->|"usage limit"| CREW
     DV -.->|"usage limit"| CREW
     CREW -.->|"reset time"| USAGE
+```
+
+`dc evolve` runs the whole pipeline as the unit of evaluation, inside an outer loop that changes the harness:
+
+```mermaid
+flowchart LR
+    ARCH[("Campaign archive<br/>every candidate, raw runs")] -->|"clade success counts"| SEL["Parent selection<br/><sub>Thompson over clades</sub>"]
+    SEL -->|"parent commit"| WT["Candidate worktree<br/><sub>bench/ left out</sub>"]
+    ARCH -->|".evolve/ evidence"| IMP["Improver<br/><sub>improver role</sub>"]
+    WT --> IMP
+    IMP -->|"one change, hypothesis"| VAL{"Validate<br/><sub>tier, leaks, npm test</sub>"}
+    VAL -.->|"invalid: reason"| ARCH
+    VAL -->|commit| SCR{"Screen<br/><sub>minibatch vs parent</sub>"}
+    SCR -.->|"rejected"| ARCH
+    SCR --> RUN["devcrew runs<br/><sub>search tasks</sub>"]
+    BENCH[("bench/ hidden checks")] -.->|"after each run"| RUN
+    RUN -->|"scores, transitions, verdict"| ARCH
+    ARCH -->|"floor, Pareto, mode"| PICK["Pick + held-out check"]
+    PICK -.->|"promote"| REPO[("devcrew repository")]
 ```
 
 The five layers, and where each lives:
@@ -217,6 +239,12 @@ devcrew creates the folder, runs `git init`, prints each step as it goes, and en
 | `dc accounts` | Anywhere, or the project folder to include its config | Lists the accounts a run would use and who takes each role, best first |
 | `dc accounts detect` | Anywhere | Finds signed-in Codex, Claude and Devin CLIs and reads each plan, never a token |
 | `dc accounts detect -Write` | Anywhere | Adds what it found to your accounts file, keeping fields you set by hand |
+| `dc evolve` | Anywhere | Starts a self-improvement campaign on devcrew itself; see [Self-improvement](#self-improvement) |
+| `dc evolve status [<campaign>]` | Anywhere | Lists campaigns, or prints one campaign's report |
+| `dc evolve resume <campaign>` | Anywhere | Continues a campaign a usage limit or crash stopped |
+| `dc evolve promote <campaign> [<candidate>]` | Anywhere; the devcrew repository must be clean | Applies the best, or a named, candidate to devcrew |
+| `dc evolve drop <campaign>` | Anywhere | Removes a campaign's branches and worktrees; its history stays |
+| `dc bench [--split heldout] [--task <id>]` | Anywhere | Runs benchmark tasks on the current harness and prints their hidden-check results |
 | `dc consulting` | The project folder | Opens three windows: Codex implements, Claude verifies, Pro checks public docs |
 | `dc hackathon` | The project folder | Opens three windows: Codex builds the demo, Claude proves the riskiest idea, Pro researches or drafts the pitch |
 | `dc -h` | Anywhere | Prints help |
@@ -418,6 +446,110 @@ A `command` account runs any agent CLI that can take its prompt from a file. `co
 
 A command account has no allow or deny rules from devcrew; what it may run is up to that CLI's own permissions.
 
+## Self-improvement
+
+`dc evolve` improves devcrew's own harness. An improver agent changes the harness, devcrew runs the changed version on a benchmark of briefs, checks it never saw decide each run, and only changes that help survive. The improver's own strategy is part of what it may change, so the loop can also get better at improving.
+
+```powershell
+dc evolve -Generations 4 -BudgetUsd 40       # search for a better harness
+dc evolve status                             # campaigns and their best candidates
+dc evolve status <campaign>                  # one campaign's report
+dc evolve promote <campaign>                 # apply the best candidate to this repository
+dc bench                                     # score the current harness
+```
+
+### One generation, end to end
+
+```mermaid
+sequenceDiagram
+    participant E as evolve.mjs
+    participant G as git
+    participant I as Improver
+    participant B as bench.mjs
+    participant D as devcrew run
+    E->>E: Thompson draw over clades picks parent
+    E->>G: worktree of parent, bench/ excluded
+    E->>I: rules, proposer.md, .evolve/ evidence
+    I-->>E: one change plus hypothesis and expected fixes
+    E->>E: validate tier, size, leaks, overlay, syntax
+    E->>G: commit on evolve/<campaign>/<cid>
+    loop screening batch, then the rest of search
+        E->>B: runTask(task, candidate worktree)
+        B->>D: devcrew new in a fresh repo, DEVCREW_EVAL=1
+        D-->>B: integration branch, cost, trace
+        B->>B: copy hidden/ in, run hidden checks
+        B-->>E: pass or fail per check, cost
+    end
+    E->>E: transitions vs parent, verdict, INDEX.md
+    Note over E: after the last generation, floor + Pareto + mode pick,<br/>held-out check against the start, promote if it holds
+```
+
+### What it may change
+
+| Tier | Files | Checked by |
+| --- | --- | --- |
+| `overlay` (default) | `harness/config.json` (bounded run settings), `harness/steering.json` (guidance per node kind), `harness/proposer.md` (the improver's strategy), `node-rules.md` | Each file loads, every value is in range |
+| `code` | The overlay, plus `src/prompts.mjs`, `src/run.mjs`, `src/crew.mjs`, `src/accounts.mjs`, `src/trajectory.mjs`, `src/memory.mjs`, `src/graph.mjs` | The above, every changed module parses, and `npm test` passes |
+
+Never changed by a candidate, whatever the tier: the evolve loop, the benchmark runner and tasks, the overlay's bounds, the gate, the check runner, the harness adapters, the budget, config loading, the CLI, the tests and `package.json`. `harness/config.json` accepts only `unitAttempts` (1 to 5), `replansPerUnit` (0 to 2), `splitRetries` (0 to 3), `integrationRounds` (0 to 3), `maxDiffLines` (100 to 3000), `maxParallel` and `effort`; anything else is dropped with a warning at the start of every run. A project's own `.devcrew/config.json` still overrides the overlay.
+
+### One generation
+
+1. **Pick a parent.** Each candidate's clade (itself and every candidate built from it) has a count of hidden-check successes and failures on the search tasks. A Thompson draw from each clade's Beta distribution picks the parent, with a temperature that rises each generation, so early generations explore and later ones build on lineages that keep producing better harnesses. This is the Huxley-Godel Machine's productivity estimate, not the parent's own score.
+2. **Lay out the evidence.** A git worktree of the parent is checked out without `bench/`. Its `.evolve/` folder holds `INDEX.md` (every candidate's hypothesis, verdict, the tasks it fixed and broke, score and cost, and a pass or fail grid per task), the full record of the parent's lineage, the frontier and the latest candidates (intent, outcome, patch and the raw devcrew run of every benchmark task: trace, report, state and each node's request and answer), and the reports of your recent real runs. Raw runs, not summaries: Meta-Harness found summaries lose the detail that explains a failure.
+3. **Propose one change.** The improver (the `improver` role, Claude first by default) gets the rules, `harness/proposer.md` and the evidence, and makes one falsifiable change tagged `capability` (a setting, a rule, a mechanism) or `steering` (guidance text). The first third of the generations asks for capability changes, the rest for steering or refinement. It answers with its hypothesis, the evidence it read, and the tasks it expects to flip.
+4. **Validate.** Code discards the candidate if it changed a file outside its tier, changed nothing, exceeds 300 changed lines, names a benchmark task or repeats a line of a hidden check, leaves the overlay unloadable, breaks a module's syntax, or (code tier) fails `npm test`. The reason goes into the history.
+5. **Screen.** The candidate runs on a small batch: the parent's failing search tasks plus one it passes. It goes on only if its summed score beats the parent's on that batch, or ties it at least 10 percent cheaper.
+6. **Score.** The rest of the search tasks run. Every task is a full devcrew run of the brief in a fresh repository; afterwards the hidden checks are copied in and run against the run's integration branch.
+7. **Record.** Each task is labeled fixed, regressed, still failing or still passing against the parent, and the hypothesis gets a verdict: supported, refuted, mixed, cheaper or uncertain. A single unpredicted flip is uncertain, because one run per task is noisy (raise `--repeats` to vote over several).
+
+### Choosing and promoting
+
+- The Pareto frontier is every fully scored candidate no other candidate beats on both score (mean share of hidden checks passed) and cost (estimated dollars per task, Codex tokens priced at $1.50 per million).
+- Candidates scoring below the starting harness are dropped (the floor). Among the rest, `--mode` picks the one closest to the ideal point with weights on score and cost: `heavy` 2 to 1 (the default), `balanced` 1 to 1, `lite` 1 to 2.
+- The pick and the starting harness then run on the held-out tasks, which no selection step has seen. The pick is promotable only if it beats the start on search (higher score, or at least 10 percent cheaper) and does at least as well held out.
+- `dc evolve promote <campaign>` fast-forwards this repository to the candidate, or cherry-picks its lineage when the repository has moved on, and never pushes. Start with `-Promote` to promote automatically when the pick qualifies.
+- A usage limit during a campaign pauses it; `dc evolve resume <campaign>` continues without rerunning scored work.
+
+### The benchmark
+
+`bench/` holds six small tasks with no dependencies: four for search (`slugify`, `wordfreq`, `roman`, `intervals`) and two held out (`tempconv`, `semver`), in Python and Node, each in its own group so held-out tasks share nothing with search tasks. Each has a precise brief, and hidden checks split into named groups for partial credit. Every hidden check passes against a reference solution written from its brief alone. Add a task by creating a folder:
+
+```text
+bench/<id>/task.json     { "id", "group", "split": "search" | "heldout", "brief", "checks": [{ "name", "command" }], "budgetUsd"? }
+bench/<id>/seed/         optional starting files, committed before the run
+bench/<id>/hidden/       copied in only after the run, never shown to an agent
+```
+
+`--tasks <dir>` points a campaign or `dc bench` at another benchmark. A real task run costs about $0.50 to $1 in estimated Claude spend and 300k to 400k Codex tokens, and takes about five minutes.
+
+### Options
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--generations` (`-Generations`) | 4 | Candidates to propose |
+| `--budget-usd` (`-BudgetUsd`) | 40 | Cap on estimated Claude spend for the whole campaign |
+| `--budget-codex-tokens` (`-BudgetCodexTokens`) | 6000000 | Cap on Codex tokens for the whole campaign |
+| `--tier` (`-Tier`) | `overlay` | `overlay` or `code` |
+| `--mode` (`-EvolveMode`) | `heavy` | Final pick weights: `lite`, `balanced`, `heavy` |
+| `--minibatch` | 2 | Tasks in the screening batch |
+| `--repeats` | 1 | Runs per task; the majority decides pass, the mean decides score |
+| `--tasks` | `bench/` | Benchmark folder |
+| `--seed` | 1 | Seed for parent selection |
+| `--promote` (`-Promote`) | off | Promote the pick when it qualifies |
+
+Per-task spend is capped at $3 by default (`budgetUsd` in a task overrides it).
+
+### Where the design comes from
+
+- [Meta-Harness](https://arxiv.org/abs/2603.28052): the proposer reads the full history of earlier harnesses, with raw traces on a filesystem, rather than summaries; a Pareto frontier over accuracy and cost; held-out evaluation only at the end.
+- [AutoSaddler](https://arxiv.org/abs/2608.23041): capability and steering patches, phased; a screening batch before a wider evaluation; fixed, regressed, still failing and still passing per task; patches that must be general.
+- [Causal Improvement Graph](https://arxiv.org/abs/2610.05039): each change as a falsifiable hypothesis with its evidence, intervention and outcome, and verdicts kept per hypothesis.
+- [Huxley-Godel Machine](https://arxiv.org/abs/2510.21614): parents chosen by clade productivity with Thompson sampling, so an improvement to the improver is judged by its descendants.
+- [HarnessPro](https://arxiv.org/abs/2610.26770): a floor at the starting harness's score and a final pick by weighted distance over performance and cost, in lite, balanced and heavy modes.
+- [A Self-Improving Coding Agent](https://arxiv.org/abs/2504.15228): a coding agent that edits its own code, scored by a utility that counts cost and time as well as benchmark score.
+- [Darwin Godel Machine](https://arxiv.org/abs/2505.22954): an open archive of every candidate, and evaluation functions hidden from the agent, since visible ones were gamed.
+
 ## Configuration
 
 Put overrides in `<project>/.devcrew/config.json`. Every key is optional; nested objects merge with the defaults.
@@ -463,6 +595,9 @@ The budget is in estimated API-equivalent dollars, as the Claude CLI reports the
 | `<project>\.devcrew\config.json` | Your configuration |
 | `%LOCALAPPDATA%\DevCrew\accounts.json` | Your accounts and role order |
 | `%LOCALAPPDATA%\DevCrew\usage.json` | When each account last hit its usage limit and when that limit resets |
+| `%LOCALAPPDATA%\DevCrew\evolve\<campaign>\` | One campaign: `state.json`, `INDEX.md`, `report.md`, and per candidate its intent, outcome, patch, improver call and the raw run of every benchmark task |
+| `harness/` (this repository) | The overlay evolve tunes: `config.json`, `steering.json`, `proposer.md` |
+| `bench/` (this repository) | The benchmark: briefs, seeds and hidden checks |
 | `node-rules.md` (this repository) | The rules every node gets in place of your personal instruction files |
 
 ## Troubleshooting
@@ -496,6 +631,8 @@ The budget is in estimated API-equivalent dollars, as the Claude CLI reports the
 - Devin and command accounts report no cost or tokens, so the budget does not count them.
 - Role strengths and plan tiers are starting points, not measurements. Adjust with `weight`, `roles` and `plan`.
 - Ten-account runs are covered by the end-to-end tests with faked agents; real runs have used Codex, two Claude logins and Devin together.
+- Evolve is expensive: every candidate costs several full devcrew runs. Six benchmark tasks are a small sample, one run per task is noisy (use `--repeats`), and a gain on six small briefs may not carry to large codebases. The held-out check guards against the worst of it, not all of it.
+- Hidden checks are kept from the improver and from every run's agents by being absent from what they are given (the candidate checkout leaves `bench/` out, checks are copied in only after a run, and patches are scanned for benchmark text). That is not a sandbox: an agent that went looking on disk could find the repository's `bench/` folder. In the code tier, candidate code itself runs the benchmark.
 - The Windows PowerShell path is the tested one. On macOS and Linux checks run under `sh -c` and the `node` entry point works, but they have seen less use.
 - Tested end to end on small projects (CLIs, a SQLite migration, a CSV converter), not yet on large existing codebases.
 
@@ -505,12 +642,15 @@ The budget is in estimated API-equivalent dollars, as the Claude CLI reports the
 npm test
 ```
 
-The end-to-end tests build a small CLI in temporary repositories with real git, worktrees, checks, gate, merges, learning, rollback detection and ship. They also crash and resume a run, cap one by budget and reopen it with more, pause one on a usage limit, replan a unit that keeps failing, keep a unit merged when its integration correction fails, send findings about the checks back to the test writer, route a correction the worker refuses to the test writer, keep integration fixes away from hard-lane files, drop a stale integration fix on resume, hand Codex's and Pro's nodes to Max when they hit their limits, and run one brief on ten accounts of four providers (roles by strength and plan, a limit that falls through, reviews kept off the builders' provider). Only the model calls are faked. `test/accounts.test.mjs` covers ranking, detection on a fake home folder, roster validation, reset-time parsing, the crew's fallback, spreading and pinning, schema checks on text answers, and a command account run against a real stand-in CLI.
+The end-to-end tests build a small CLI in temporary repositories with real git, worktrees, checks, gate, merges, learning, rollback detection and ship. They also crash and resume a run, cap one by budget and reopen it with more, pause one on a usage limit, replan a unit that keeps failing, keep a unit merged when its integration correction fails, send findings about the checks back to the test writer, route a correction the worker refuses to the test writer, keep integration fixes away from hard-lane files, drop a stale integration fix on resume, hand Codex's and Pro's nodes to Max when they hit their limits, and run one brief on ten accounts of four providers (roles by strength and plan, a limit that falls through, reviews kept off the builders' provider). Only the model calls are faked. `test/accounts.test.mjs` covers ranking, detection on a fake home folder, roster validation, reset-time parsing, the crew's fallback, spreading and pinning, schema checks on text answers, and a command account run against a real stand-in CLI. `test/evolve.test.mjs` runs whole campaigns on a throwaway devcrew repository with real git worktrees: a helpful change survives and is promoted, a change to the gate and a change naming a task are discarded, a regression stops at screening, the improver never sees `bench/`, a usage limit pauses and resumes without rescoring, and the budget stops new work. It also covers clade counts, Thompson selection, the floor, the modes, overlay bounds and the shipped benchmark.
 
 | File | Role |
 | --- | --- |
 | `devcrew.ps1` | PowerShell entry point and the manual session modes |
 | `src/cli.mjs` | Command parsing for `new`, `resume`, `trace`, `ship`, `drop`, `runs`, `accounts` |
+| `src/evolve.mjs` | The self-improvement loop: archive, parent selection, validation, screening, scoring, verdicts, Pareto pick, held-out check, promotion |
+| `src/bench.mjs` | Benchmark loading, one scored devcrew run per task, leak terms |
+| `src/overlay.mjs` | Loads `harness/` with strict bounds and adds per-node guidance to prompts |
 | `src/accounts.mjs` | Roster, provider strengths, plan tiers, ranking, builder pool, detection, usage memory |
 | `src/crew.mjs` | Turns a role request into a call on one account: picking, spreading, pinning, independence, limit fallthrough |
 | `src/run.mjs` | The pipeline: nodes, unit loop, integration, report, ship, drop, resume |
@@ -524,7 +664,8 @@ The end-to-end tests build a small CLI in temporary repositories with real git, 
 | `src/budget.mjs`, `src/codexUsage.mjs` | Spend caps and Codex subagent metering |
 | `src/report.mjs` | `dc trace` summary |
 | `src/git.mjs`, `src/glob.mjs`, `src/config.mjs`, `src/util.mjs` | Git helpers, ownership globs, defaults, utilities |
-| `node-rules.md` | Rules every node gets |
+| `node-rules.md` | Rules every node gets (part of the overlay evolve may change) |
+| `harness/`, `bench/` | The evolve overlay and the benchmark |
 
 ## License
 
