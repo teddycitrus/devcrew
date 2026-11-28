@@ -4,7 +4,7 @@
 2. Name the node that lost the run. Common places:
    - spec or split misread the brief: a requirement is missing from the definition of done, or a unit owns the wrong files.
    - tests checked something the brief did not ask for, or missed an edge the brief named (bad input, exit codes, exact output format).
-   - a unit used all its attempts on the same failure, or the gate held it.
+   - a unit used all its attempts on the same failure, or the gate held it. A unit held because its worker "disputes a check" means a check may be wrong: grep the run folders for the disputed literal to find the first node that wrote it (often acceptance, then copied by tests). In the overlay tier a held dispute never reaches the test writer, so the fix must land before the units run.
    - the integration review blocked, or the run spent its budget before review.
 3. Write one hypothesis that names that node and the mechanism, for example "the spec drops exit-code requirements, so tests never check them". It must be one a later run can refute.
 4. Pick the smallest lever that tests it:

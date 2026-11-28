@@ -1,3 +1,11 @@
 {
-  "_about": "Extra prompt guidance per node kind, appended to that node prompt. Keys: spec, split, replan, tests, tests-fix, tests-revise, unit, unit-review, review, acceptance, scenarios, walkthrough, learn."
+  "_about": "Extra prompt guidance per node kind, appended to that node prompt. Keys: spec, split, replan, tests, tests-fix, tests-revise, unit, unit-review, review, acceptance, scenarios, walkthrough, learn.",
+  "tests": [
+    "Expected values in the acceptance criteria and the definition of done were worked out by hand and can be wrong. A wrong literal in a check cannot be fixed by any worker, so it sinks the whole unit.",
+    "Before you finish, verify every literal expected value you assert (returned data, printed output, error type, exit code) by computing it, not by reading it:",
+    "1. Write a throwaway reference script in the working directory, outside every test path, that applies the rules exactly as the brief states them to each test input. Work at the level the brief defines (characters, code points, bytes, tokens), so non-ASCII and edge inputs are handled exactly as written.",
+    "2. Run it with an allowed plain command and compare each result with the value in your test.",
+    "3. If they differ, re-read the brief. Literal examples written in the brief itself are authoritative. Otherwise the brief's stated rule wins over an example in the criteria: assert the rule's result, or drop the input if the rule is genuinely ambiguous for it, and say which criterion you corrected in your notes.",
+    "4. Delete the reference script before you answer (for example node -e \"require('fs').rmSync('scratch_ref.js')\" or python -c \"__import__('os').remove('scratch_ref.py')\", whichever your shell allows), so no implementation is left behind and the checks still fail because the feature is missing."
+  ]
 }
