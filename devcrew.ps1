@@ -59,6 +59,9 @@ Improve devcrew itself:
   dc evolve resume <campaign>    Continue after a usage limit or a crash.
   dc evolve promote <campaign>   Apply the best candidate to devcrew.
   dc bench [--split heldout]     Score the current harness on the benchmark.
+                                 Evolve also takes -EvolveMode lite|balanced|heavy and
+                                 -Accounts max,devin; --minibatch, --repeats, --seed,
+                                 --tasks, --split and --task pass through as written.
 
   Each step takes the account best suited to its role (dc accounts shows who).
   The architect writes a checkable spec and splits it into units with named
