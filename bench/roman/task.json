@@ -1,0 +1,11 @@
+{
+  "id": "roman",
+  "group": "numerals",
+  "split": "search",
+  "brief": "A Python module roman.py with to_roman(n) and from_roman(s). to_roman accepts integers from 1 to 3999 and returns the canonical uppercase numeral (subtractive pairs IV, IX, XL, XC, CD, CM). from_roman accepts only canonical uppercase numerals in that range and returns the integer. Both raise ValueError for anything else: 0, 4000, negative numbers, bools, floats, strings passed to to_roman, and for from_roman an empty string, lowercase, non-canonical forms such as IIII, VV, IC or XM, and any other characters. Standard library only.",
+  "checks": [
+    { "name": "roman encode", "command": "python -m unittest hidden_test_roman.Encode" },
+    { "name": "roman decode", "command": "python -m unittest hidden_test_roman.Decode" },
+    { "name": "roman rejects", "command": "python -m unittest hidden_test_roman.Rejects" }
+  ]
+}

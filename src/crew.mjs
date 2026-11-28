@@ -12,7 +12,7 @@ export const NODE_ROLES = {
   tests: ['tester', 'write'], 'tests-fix': ['tester', 'write'], 'tests-revise': ['tester', 'write'],
   'unit-review': ['reviewer', 'read'], review: ['reviewer', 'write'],
   unit: ['builder', 'write'], acceptance: ['outsider', 'web'], scenarios: ['outsider', 'none'],
-  walkthrough: ['outsider', 'none'], learn: ['learner', 'none'],
+  walkthrough: ['outsider', 'none'], learn: ['learner', 'none'], improve: ['improver', 'write'],
 }
 export const roleOf = node => NODE_ROLES[String(node).split(':')[0]] ?? ['architect', 'read']
 

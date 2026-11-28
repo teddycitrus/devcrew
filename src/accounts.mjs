@@ -8,7 +8,7 @@ import { dataRoot, readJson, writeJson } from './util.mjs'
 // behind the login, and whether it is out of usage, then the crew calls the best one available.
 
 export const MAX_ACCOUNTS = 10
-export const ROLES = ['architect', 'tester', 'reviewer', 'builder', 'outsider', 'learner']
+export const ROLES = ['architect', 'tester', 'reviewer', 'builder', 'outsider', 'learner', 'improver']
 
 // The work each role does. Heavy roles want the strongest plan; light roles prefer a smaller plan,
 // so premium usage goes to planning, building and review.
@@ -19,16 +19,17 @@ export const ROLE_WORK = {
   builder: 'builds units in their own worktrees, in parallel across accounts',
   outsider: 'writes acceptance criteria, QA scenarios and the walkthrough without seeing source',
   learner: 'turns accepted fixes into constraints for future runs',
+  improver: 'changes the devcrew harness itself in devcrew evolve, from the traces of earlier candidates',
 }
 const LIGHT = new Set(['outsider', 'learner'])
 
 // What each provider is good at, 0 to 10, and what its CLI supports. Scores are a starting
 // point; an account's `weight` scales them and `roles` restricts them.
 export const PROVIDERS = {
-  codex: { label: 'Codex', schema: true, resume: false, scores: { architect: 9, tester: 9, reviewer: 9, builder: 7, outsider: 6, learner: 6 } },
-  claude: { label: 'Claude', schema: true, resume: true, scores: { architect: 8, tester: 7, reviewer: 8, builder: 9, outsider: 8, learner: 8 } },
-  devin: { label: 'Devin', schema: false, resume: false, scores: { architect: 5, tester: 6, reviewer: 6, builder: 7, outsider: 5, learner: 5 } },
-  command: { label: 'Command', schema: false, resume: false, scores: { architect: 4, tester: 4, reviewer: 4, builder: 4, outsider: 4, learner: 4 } },
+  codex: { label: 'Codex', schema: true, resume: false, scores: { architect: 9, tester: 9, reviewer: 9, builder: 7, outsider: 6, learner: 6, improver: 8 } },
+  claude: { label: 'Claude', schema: true, resume: true, scores: { architect: 8, tester: 7, reviewer: 8, builder: 9, outsider: 8, learner: 8, improver: 9 } },
+  devin: { label: 'Devin', schema: false, resume: false, scores: { architect: 5, tester: 6, reviewer: 6, builder: 7, outsider: 5, learner: 5, improver: 5 } },
+  command: { label: 'Command', schema: false, resume: false, scores: { architect: 4, tester: 4, reviewer: 4, builder: 4, outsider: 4, learner: 4, improver: 3 } },
 }
 
 // Plan strength, 0 to 1. Unknown plans count as 0.6.
@@ -77,7 +78,7 @@ export function legacyRoster(cfg = {}) {
     ],
     roles: {
       architect: ['codex', 'max'], tester: ['codex', 'max'], reviewer: ['codex', 'max'],
-      builder: ['max'], outsider: ['pro', 'max'], learner: ['max'],
+      builder: ['max'], outsider: ['pro', 'max'], learner: ['max'], improver: ['max', 'codex'],
     },
   }
 }

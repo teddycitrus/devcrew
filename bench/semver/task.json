@@ -1,0 +1,10 @@
+{
+  "id": "semver",
+  "group": "versions",
+  "split": "heldout",
+  "brief": "A Node.js CommonJS module semver.js exporting compare(a, b), which returns -1, 0 or 1 by Semantic Versioning 2.0.0 precedence for versions of the form MAJOR.MINOR.PATCH with an optional -prerelease part (dot-separated identifiers; numeric identifiers compare numerically, others in ASCII order, numeric ones sort before others, and a version with fewer identifiers sorts first when all shared ones are equal). A version with a prerelease sorts before the same version without one. Build metadata is not supported. A string that is not a valid version, including leading zeros in a numeric part, throws a TypeError. No dependencies.",
+  "checks": [
+    { "name": "semver order", "command": "node hidden_test_semver.js order" },
+    { "name": "semver invalid", "command": "node hidden_test_semver.js invalid" }
+  ]
+}

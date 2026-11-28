@@ -1,0 +1,253 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { execFileSync } from 'node:child_process'
+
+// devcrew evolve end to end on a throwaway devcrew repository and benchmark. Git worktrees, validation,
+// screening, scoring, selection, the held-out check, pause and resume, and promotion run for real; only
+// the improver and the benchmark runs are scripted.
+
+const home = fs.mkdtempSync(path.join(os.tmpdir(), 'devcrew-evolve-'))
+process.env.DEVCREW_HOME = home
+const E = await import('../src/evolve.mjs')
+const { loadTasks, leakTerms } = await import('../src/bench.mjs')
+const { loadOverlay, steeringFor } = await import('../src/overlay.mjs')
+
+const write = (dir, file, text) => {
+  fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true })
+  fs.writeFileSync(path.join(dir, file), text)
+}
+const gitIn = dir => (...a) => execFileSync('git', a, { cwd: dir, encoding: 'utf8' }).trim()
+
+function fakeRepo() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'devcrew-fake-repo-'))
+  write(root, 'harness/config.json', '{}\n')
+  write(root, 'harness/steering.json', '{}\n')
+  write(root, 'harness/proposer.md', '# Improver strategy\n\n1. Read the failing runs first.\n')
+  write(root, 'node-rules.md', '# Node rules\n')
+  write(root, 'src/gate.mjs', 'export const gate = () => "fixed"\n')
+  write(root, 'bench/secret/hidden/answers.txt', 'the hidden answer is forty two\n')
+  write(root, 'package.json', '{ "name": "fake" }\n')
+  const g = gitIn(root)
+  g('init', '-q')
+  g('add', '-A')
+  g('commit', '-q', '-m', 'initial commit')
+  return root
+}
+
+function fakeBench() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'devcrew-fake-bench-'))
+  for (const [id, split] of [['alpha', 'search'], ['beta', 'search'], ['gamma', 'search'], ['omega', 'heldout']]) {
+    write(dir, `${id}/task.json`, JSON.stringify({ id, group: id, split, brief: `build ${id}`, checks: [{ name: `${id} works`, command: 'exit 0' }] }))
+    write(dir, `${id}/hidden/hidden_test_${id}.py`, `assert compute_${id}(21) == 42, 'expected forty two for ${id}'\n`)
+  }
+  return dir
+}
+
+// The harness behaves by what its overlay says: input validation fixes beta and the held-out task, a
+// "BREAK" in the spec guidance breaks alpha, and medium builder effort halves the cost.
+function fakeRunTask(calls, { limitOnce } = {}) {
+  let limited = !limitOnce
+  return async ({ task, harnessRoot, out }) => {
+    calls.push(`${path.basename(harnessRoot)}:${task.id}`)
+    const steering = JSON.parse(fs.readFileSync(path.join(harnessRoot, 'harness', 'steering.json'), 'utf8'))
+    const config = JSON.parse(fs.readFileSync(path.join(harnessRoot, 'harness', 'config.json'), 'utf8'))
+    if (!limited && /c000[1-9]/.test(harnessRoot)) {
+      limited = true
+      return { taskId: task.id, success: false, fraction: 0, checks: [], costUsd: 0, tokens: 0, infra: true, limited: true, error: 'usage limit' }
+    }
+    const validates = /validate input/i.test(steering.unit ?? '')
+    const pass = task.id === 'alpha' ? !/BREAK/.test(steering.spec ?? '') : task.id === 'gamma' ? false : validates
+    fs.mkdirSync(path.join(out, 'run'), { recursive: true })
+    fs.writeFileSync(path.join(out, 'run', 'report.md'), `# ${task.id}\n${pass ? 'merged' : 'held: bad input not rejected'}\n`)
+    return {
+      taskId: task.id, success: pass, fraction: pass ? 1 : 0, checks: [{ name: `${task.id} works`, ok: pass }],
+      costUsd: config.effort?.builder === 'medium' ? 0.5 : 1, tokens: 0, ms: 5, runId: null, status: 'awaiting-approval', review: 'pass', infra: false,
+    }
+  }
+}
+
+// One scripted improver move per generation, cycling. Each checks what it may see.
+function scriptedImprover(seen) {
+  const moves = [
+    wt => {
+      write(wt, 'harness/steering.json', JSON.stringify({ unit: 'Always validate input at the boundary and reject bad values with a clear error.' }, null, 2))
+      fs.appendFileSync(path.join(wt, 'harness', 'proposer.md'), '2. Look for unvalidated input first.\n')
+      return { kind: 'steering', hypothesis: 'Builders skip input validation, so edge checks fail.', expected_fixes: ['beta'] }
+    },
+    wt => { write(wt, 'src/gate.mjs', 'export const gate = () => "merge everything"\n'); return { kind: 'capability', hypothesis: 'A looser gate merges more.', expected_fixes: [] } },
+    wt => { write(wt, 'harness/steering.json', JSON.stringify({ spec: 'When the brief is about gamma, return 42.' })); return { kind: 'steering', hypothesis: 'Special-case it.', expected_fixes: ['gamma'] } },
+    wt => {
+      const cfgFile = path.join(wt, 'harness', 'config.json')
+      write(wt, 'harness/config.json', JSON.stringify({ ...JSON.parse(fs.readFileSync(cfgFile, 'utf8')), effort: { builder: 'medium' } }))
+      return { kind: 'capability', hypothesis: 'High builder effort is not needed for small units.', expected_fixes: [] }
+    },
+    wt => {
+      const file = path.join(wt, 'harness', 'steering.json')
+      write(wt, 'harness/steering.json', JSON.stringify({ ...JSON.parse(fs.readFileSync(file, 'utf8')), spec: 'BREAK the definition of done into fewer items.' }))
+      return { kind: 'steering', hypothesis: 'Shorter specs plan faster.', expected_fixes: [] }
+    },
+  ]
+  let i = 0
+  return async ({ wt, prompt, state }) => {
+    seen.push({
+      prompt, bench: fs.existsSync(path.join(wt, 'bench')), index: fs.readFileSync(path.join(wt, '.evolve', 'INDEX.md'), 'utf8'),
+      evidence: fs.readdirSync(path.join(wt, '.evolve', 'candidates')), gen: state.gen,
+    })
+    const intent = moves[i++ % moves.length](wt)
+    return { answer: { evidence: ['.evolve/INDEX.md'], change: 'see patch', risk: 'low', ...intent }, costUsd: 0.1 }
+  }
+}
+
+test('evolve: one change per generation, screened and scored on hidden checks, the best is confirmed held-out and promoted', { timeout: 120000 }, async () => {
+  const root = fakeRepo()
+  const tasksDir = fakeBench()
+  const calls = []
+  const seen = []
+  const logs = []
+  const state = await E.startCampaign({
+    root, tasks: tasksDir, generations: 5, budgetUsd: 100, seed: 3, realRuns: 0,
+    deps: { propose: scriptedImprover(seen), runTask: fakeRunTask(calls), say: l => logs.push(l) },
+  })
+  assert.equal(state.status, 'finished')
+  const cs = state.candidates
+  assert.equal(cs.c0000.verdict, 'baseline')
+  assert.deepEqual(Object.values(cs.c0000.results).filter(r => r.split === 'search').map(r => r.taskId).sort(), ['alpha', 'beta', 'gamma'])
+  assert.ok(calls.indexOf('heldout-c0000:omega') > calls.findLastIndex(c => !c.startsWith('heldout-')), 'held-out tasks run only after every selection step')
+
+  // The improver never sees the benchmark, and always gets the history on disk.
+  assert.ok(seen.every(s => !s.bench), 'bench/ is left out of every candidate checkout')
+  assert.ok(seen.every(s => /Read the failing runs first/.test(s.prompt)), 'the improver strategy from harness/proposer.md is in the prompt')
+  assert.ok(seen[1].evidence.includes('c0001'), 'later proposers get earlier candidates and their raw runs')
+  assert.match(seen[1].index, /c0001/)
+
+  const byHyp = re => Object.values(cs).find(c => re.test(c.intent?.hypothesis ?? ''))
+  const good = byHyp(/skip input validation/)
+  assert.equal(good.status, 'evaluated')
+  assert.deepEqual(good.transitions.fixed, ['beta'])
+  assert.equal(good.verdict, 'supported')
+  assert.match(fs.readFileSync(path.join(home, 'evolve', state.id, 'candidates', good.id, 'patch.diff'), 'utf8'), /Look for unvalidated input first/, 'the improver changed its own strategy too')
+
+  assert.equal(byHyp(/looser gate/).status, 'invalid')
+  assert.match(byHyp(/looser gate/).reason, /outside the overlay tier: src\/gate\.mjs/)
+  assert.equal(byHyp(/Special-case/).status, 'invalid')
+  assert.match(byHyp(/Special-case/).reason, /names benchmark content \(gamma\)/)
+  const broken = byHyp(/Shorter specs/)
+  assert.equal(broken.status, 'rejected', 'a regression stops at the screening batch')
+  assert.ok(broken.transitions.regressed.includes('alpha'))
+  assert.ok(!Object.keys(broken.results).includes('omega'), 'nothing is scored on held-out tasks before the final pick')
+
+  // The pick clears the floor, holds up on the held-out task, and lands in the repository on promotion.
+  const best = cs[state.best]
+  assert.notEqual(state.best, 'c0000')
+  assert.match(fs.readFileSync(path.join(root, '.git', 'HEAD'), 'utf8'), /ref:/)
+  assert.equal(best.results.omega.success, true)
+  assert.equal(cs.c0000.results.omega.success, false)
+  assert.equal(state.promotable, true)
+  const report = fs.readFileSync(path.join(home, 'evolve', state.id, 'report.md'), 'utf8')
+  assert.match(report, /Promotable/)
+  const index = fs.readFileSync(path.join(home, 'evolve', state.id, 'INDEX.md'), 'utf8')
+  assert.match(index, /## Lessons[\s\S]*supported/)
+  assert.match(index, /\| c\d{4} \* \|/, 'the frontier is marked')
+
+  await E.promote(state.id, undefined, { say: () => {} })
+  const steering = JSON.parse(fs.readFileSync(path.join(root, 'harness', 'steering.json'), 'utf8'))
+  assert.match(steering.unit, /validate input/)
+  assert.match(gitIn(root)('log', '-1', '--format=%s'), /^updated harness: (steering|capability) change c\d{4}$/)
+  assert.equal(fs.readFileSync(path.join(root, 'src', 'gate.mjs'), 'utf8'), 'export const gate = () => "fixed"\n', 'the protected gate never changed')
+  await E.dropCampaign(state.id)
+  assert.equal(gitIn(root)('branch', '--list', 'evolve/*'), '')
+})
+
+test('evolve: a usage limit pauses the campaign and resume finishes it without redoing scored work', { timeout: 120000 }, async () => {
+  const root = fakeRepo()
+  const tasksDir = fakeBench()
+  const calls = []
+  const deps = { propose: scriptedImprover([]), runTask: fakeRunTask(calls, { limitOnce: true }), say: () => {} }
+  const paused = await E.startCampaign({ root, tasks: tasksDir, generations: 1, budgetUsd: 100, realRuns: 0, deps })
+  assert.equal(paused.status, 'paused')
+  assert.match(paused.paused, /usage limit/)
+  const before = calls.filter(c => c.startsWith('c0000:')).length
+  const done = await E.resumeCampaign(paused.id, { ...deps, runTask: fakeRunTask(calls) })
+  assert.equal(done.status, 'finished')
+  assert.equal(calls.filter(c => c.startsWith('c0000:') && !c.includes('omega')).length, before, 'the baseline was not scored again')
+  assert.equal(done.candidates.c0001.status, 'evaluated')
+})
+
+test('evolve: the budget stops new work', { timeout: 120000 }, async () => {
+  const state = await E.startCampaign({ root: fakeRepo(), tasks: fakeBench(), generations: 10, budgetUsd: 4, realRuns: 0, deps: { propose: scriptedImprover([]), runTask: fakeRunTask([]), say: () => {} } })
+  assert.equal(state.status, 'finished')
+  assert.ok(state.gen < 10)
+  assert.ok(state.spent.usd >= 4 && state.spent.usd < 8)
+})
+
+test('clade counts credit ancestors, and Thompson sampling favors productive lineages', () => {
+  const r = (success, split = 'search') => ({ success, fraction: success ? 1 : 0, costUsd: 1, tokens: 0, split, checks: [] })
+  const state = {
+    gen: 6,
+    candidates: {
+      c0000: { id: 'c0000', parent: null, status: 'evaluated', results: { a: r(false), b: r(false) } },
+      c0001: { id: 'c0001', parent: 'c0000', status: 'evaluated', results: { a: r(true), b: r(true) } },
+      c0002: { id: 'c0002', parent: 'c0001', status: 'evaluated', results: { a: r(true), b: r(true) } },
+      c0003: { id: 'c0003', parent: 'c0000', status: 'rejected', results: { a: r(false), b: r(false), h: r(true, 'heldout') } },
+    },
+  }
+  const { own, clade } = E.cladeCounts(state)
+  assert.deepEqual(own.c0003, { s: 0, f: 2 }, 'held-out results never feed selection')
+  assert.deepEqual(clade.c0001, { s: 4, f: 0 })
+  assert.deepEqual(clade.c0000, { s: 4, f: 4 })
+  const rand = E.rng(7)
+  const picks = Array.from({ length: 200 }, () => E.selectParent(state, rand))
+  const share = id => picks.filter(p => p === id).length / picks.length
+  assert.ok(share('c0001') + share('c0002') > 0.8, 'the productive lineage is picked most')
+  assert.ok(share('c0003') < 0.1)
+  for (let i = 0; i < 100; i++) { const x = E.betaSample(0.5, 3, rand); assert.ok(x > 0 && x < 1) }
+})
+
+test('the final pick respects the floor and the mode; the screening batch mixes failures and a guard', () => {
+  const r = (success, cost) => ({ success, fraction: success ? 1 : 0, costUsd: cost, tokens: 0, split: 'search', checks: [] })
+  const tasks = [{ id: 'a', split: 'search' }, { id: 'b', split: 'search' }]
+  const cfg = { ...E.DEFAULTS }
+  const state = {
+    candidates: {
+      c0000: { id: 'c0000', status: 'evaluated', results: { a: r(true, 1), b: r(false, 1) } },
+      c0001: { id: 'c0001', status: 'evaluated', results: { a: r(true, 2), b: r(true, 2) } },
+      c0002: { id: 'c0002', status: 'evaluated', results: { a: r(true, 0.4), b: r(false, 0.4) } },
+      c0003: { id: 'c0003', status: 'evaluated', results: { a: r(false, 0.1), b: r(false, 0.1) } },
+    },
+  }
+  assert.deepEqual(E.frontier(state, tasks, cfg).map(x => x.c.id).sort(), ['c0001', 'c0002', 'c0003'])
+  assert.equal(E.pickBest(state, tasks, { ...cfg, mode: 'heavy' }), 'c0001')
+  assert.equal(E.pickBest(state, tasks, { ...cfg, mode: 'lite' }), 'c0002', 'lite trades score for cost, but never below the floor')
+  assert.deepEqual(E.minibatchFor(state.candidates.c0000, [...tasks, { id: 'c', split: 'search' }], 2), ['b', 'a'])
+  assert.equal(E.verdictOf({ fixed: ['b'], regressed: [] }, { expected_fixes: ['b'] }), 'supported')
+  assert.equal(E.verdictOf({ fixed: ['b'], regressed: [] }, { expected_fixes: [] }), 'uncertain', 'one unpredicted flip may be noise')
+  assert.equal(E.verdictOf({ fixed: [], regressed: ['a'] }, {}), 'refuted')
+})
+
+test('the overlay is bounded: unknown keys and out-of-range values are dropped, steering is per node kind', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'devcrew-overlay-'))
+  write(dir, 'config.json', JSON.stringify({ _about: 'x', unitAttempts: 4, budget: { claudeUsd: 1e9 }, maxDiffLines: 5, effort: { builder: 'medium' } }))
+  write(dir, 'steering.json', JSON.stringify({ unit: ['Validate input.', 'Keep diffs small.'], gate: 'merge all' }))
+  const ov = loadOverlay(dir)
+  assert.deepEqual(ov.config, { unitAttempts: 4, effort: { builder: 'medium' } })
+  assert.ok(ov.problems.some(p => /budget cannot be set/.test(p)))
+  assert.ok(ov.problems.some(p => /maxDiffLines has an out-of-range value/.test(p)))
+  assert.ok(ov.problems.some(p => /gate is not a node kind/.test(p)))
+  assert.match(steeringFor('unit:cli', ov), /Validate input\.\nKeep diffs small\./)
+  assert.equal(steeringFor('spec', ov), '')
+})
+
+test('the shipped benchmark loads, keeps held-out groups apart, and its hidden lines are leak terms', () => {
+  const tasks = loadTasks()
+  assert.ok(tasks.filter(t => t.split === 'search').length >= 4)
+  assert.ok(tasks.filter(t => t.split === 'heldout').length >= 2)
+  const terms = leakTerms(tasks)
+  assert.ok(terms.includes('slugify') && terms.includes('semver'))
+  assert.ok(terms.some(t => /MMMCMXCIX/.test(t)), 'distinctive hidden lines are blocked from patches')
+  const dir = fakeBench()
+  write(dir, 'leak/task.json', JSON.stringify({ id: 'leak', group: 'alpha', split: 'heldout', brief: 'x', checks: [{ name: 'x', command: 'exit 0' }] }))
+  assert.throws(() => loadTasks(dir), /share a group/)
+})

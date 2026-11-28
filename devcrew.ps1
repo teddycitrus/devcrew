@@ -15,6 +15,14 @@ param(
 
     [switch]$Write,
 
+    [int]$Generations,
+
+    [string]$Tier,
+
+    [string]$EvolveMode,
+
+    [switch]$Promote,
+
     [ValidateSet('codex', 'claude', 'claude2')]
     [string]$Session,
 
@@ -41,6 +49,15 @@ Build from one brief (automatic):
   dc accounts detect [-Write]    Find logged-in Codex, Claude and Devin CLIs; -Write
                                  saves them to your accounts file.
 
+Improve devcrew itself:
+  dc evolve -Generations 4 -BudgetUsd 40 [-Tier overlay|code] [-Promote]
+                                 Change the harness, score each change on the
+                                 benchmark's hidden checks, keep what helps.
+  dc evolve status [<campaign>]  Campaigns, or one campaign's report.
+  dc evolve resume <campaign>    Continue after a usage limit or a crash.
+  dc evolve promote <campaign>   Apply the best candidate to devcrew.
+  dc bench [--split heldout]     Score the current harness on the benchmark.
+
   Each step takes the account best suited to its role (dc accounts shows who).
   The architect writes a checkable spec and splits it into units with named
   dependencies; code validates the plan. The outsider writes acceptance
@@ -64,7 +81,7 @@ You can use dc, dcrew, or devc anywhere you would type devcrew.
     return
 }
 
-if ($Mode -in 'new', 'resume', 'trace', 'ship', 'drop', 'runs', 'accounts') {
+if ($Mode -in 'new', 'resume', 'trace', 'ship', 'drop', 'runs', 'accounts', 'evolve', 'bench') {
     $nodeArgs = @($cli, $Mode) + @($Rest | Where-Object { $_ })
     if ($Folder) {
         $target = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Folder)
@@ -74,6 +91,10 @@ if ($Mode -in 'new', 'resume', 'trace', 'ship', 'drop', 'runs', 'accounts') {
     if ($PSBoundParameters.ContainsKey('BudgetCodexTokens')) { $nodeArgs += @('--budget-codex-tokens', [string]$BudgetCodexTokens) }
     if ($Force) { $nodeArgs += '--force' }
     if ($Write) { $nodeArgs += '--write' }
+    if ($Generations) { $nodeArgs += @('--generations', [string]$Generations) }
+    if ($Tier) { $nodeArgs += @('--tier', $Tier) }
+    if ($EvolveMode) { $nodeArgs += @('--mode', $EvolveMode) }
+    if ($Promote) { $nodeArgs += '--promote' }
     & node @nodeArgs
     exit $LASTEXITCODE
 }

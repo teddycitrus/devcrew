@@ -1,0 +1,3 @@
+{
+  "_about": "Run settings devcrew evolve may tune. Allowed keys: unitAttempts, replansPerUnit, splitRetries, integrationRounds, maxDiffLines, maxParallel, effort. A project config still overrides these."
+}

@@ -6,6 +6,8 @@ import { execFileSync } from 'node:child_process'
 import { loadConfig } from './config.mjs'
 import { loadRoster, describeRoster, detectAccounts, mergeDetected, accountsFile, MAX_ACCOUNTS } from './accounts.mjs'
 import { isWindows, readJson, say, writeJson } from './util.mjs'
+import { startCampaign, resumeCampaign, campaigns, loadCampaign, promote, dropCampaign, reportMarkdown, DEFAULTS as EVOLVE, REPO_ROOT } from './evolve.mjs'
+import { loadTasks, runTask } from './bench.mjs'
 
 const HELP = `devcrew new [brief] [--folder <dir>] [--budget-usd <n>] [--budget-codex-tokens <n>]
                                        Build from one brief, then ask you to ship it.
@@ -18,7 +20,17 @@ devcrew drop <run>                     Discard the run's branches and worktrees.
 devcrew runs                           List recent runs.
 devcrew accounts [--folder <dir>]      Show the accounts a run would use and who takes each role.
 devcrew accounts detect [--write]      Find the coding-agent logins on this machine; --write
-                                       adds them to your accounts file.`
+                                       adds them to your accounts file.
+devcrew evolve [--generations <n>] [--budget-usd <n>] [--tier overlay|code] [--mode lite|balanced|heavy]
+               [--minibatch <n>] [--repeats <n>] [--tasks <dir>] [--promote]
+                                       Improve devcrew's own harness against the benchmark.
+devcrew evolve resume <campaign>       Continue a paused or interrupted campaign.
+devcrew evolve status [<campaign>]     List campaigns, or show one campaign's report.
+devcrew evolve promote <campaign> [<candidate>]
+                                       Apply the best (or a named) candidate to devcrew.
+devcrew evolve drop <campaign>         Remove a campaign's branches and worktrees.
+devcrew bench [--split search|heldout] [--task <id>] [--tasks <dir>]
+                                       Score the current harness on the benchmark.`
 
 function parse(argv) {
   const out = { _: [] }
@@ -29,6 +41,16 @@ function parse(argv) {
     else if (a === '--budget-codex-tokens') out.budgetTokens = Number(argv[++i])
     else if (a === '--force') out.force = true
     else if (a === '--write') out.write = true
+    else if (a === '--promote') out.promote = true
+    else if (a === '--generations') out.generations = Number(argv[++i])
+    else if (a === '--tier') out.tier = argv[++i]
+    else if (a === '--mode') out.mode = argv[++i]
+    else if (a === '--minibatch') out.minibatch = Number(argv[++i])
+    else if (a === '--repeats') out.repeats = Number(argv[++i])
+    else if (a === '--tasks') out.tasks = argv[++i]
+    else if (a === '--split') out.split = argv[++i]
+    else if (a === '--task') out.task = argv[++i]
+    else if (a === '--seed') out.seed = Number(argv[++i])
     else if (a === '-h' || a === '--help') out.help = true
     else out._.push(a)
   }
@@ -82,6 +104,45 @@ Saved ${merged.accounts.length} account(s) to ${file}.
   say(describeRoster(loadRoster({})))
 }
 
+async function evolve([sub, id, candidate], args) {
+  if (sub === 'resume') return resumeCampaign(id ?? needId())
+  if (sub === 'promote') return promote(id ?? needId(), candidate)
+  if (sub === 'drop') return dropCampaign(id ?? needId())
+  if (sub === 'status') {
+    if (id) {
+      const st = loadCampaign(id)
+      say(st.status === 'finished' ? reportMarkdown(st, loadTasks(st.tasksDir), { ...EVOLVE, ...st.opts }) : `${st.id}: ${st.status}, generation ${st.gen} of ${st.opts.generations}${st.paused ? `. ${st.paused}` : ''}`)
+      return
+    }
+    for (const c of campaigns()) say(`${c.id}  ${String(c.status).padEnd(9)}  gen ${c.gen}/${c.opts.generations}  best ${c.best ?? '-'}${c.promoted ? `  promoted ${c.promoted}` : ''}`)
+    return
+  }
+  if (sub) throw new Error(`Unknown evolve command ${sub}. See devcrew -h.`)
+  function needId() { throw new Error('Name the campaign. See devcrew evolve status.') }
+  return startCampaign({
+    generations: args.generations, budgetUsd: args.budgetUsd, codexTokens: args.budgetTokens, tier: args.tier, mode: args.mode,
+    minibatch: args.minibatch, repeats: args.repeats, tasks: args.tasks, promote: args.promote, seed: args.seed,
+  })
+}
+
+async function bench(args) {
+  const { drop } = await import('./run.mjs')
+  const root = REPO_ROOT
+  const tasks = loadTasks(args.tasks ? path.resolve(args.tasks) : undefined)
+    .filter(t => (!args.split || t.split === args.split) && (!args.task || t.id === args.task))
+  if (!tasks.length) throw new Error('No benchmark task matches.')
+  let pass = 0, score = 0, cost = 0
+  for (const task of tasks) {
+    say(`${task.id} (${task.split})...`)
+    const r = await runTask({ task, harnessRoot: root, budgetUsd: Number.isFinite(args.budgetUsd) ? args.budgetUsd : 3, dropRun: id => drop(id) })
+    say(`  ${r.infra ? `infra failure: ${r.error}` : r.success ? 'pass' : 'fail'}: ${r.checks.filter(c => c.ok).length}/${task.checks.length} hidden checks, $${r.costUsd.toFixed(2)}, ${r.tokens} Codex tokens, ${Math.round(r.ms / 1000)}s, run ${r.runId ?? '-'}`)
+    pass += r.success ? 1 : 0
+    score += r.fraction
+    cost += r.costUsd
+  }
+  say(`${pass}/${tasks.length} tasks pass, mean score ${(score / tasks.length).toFixed(2)}, $${cost.toFixed(2)} estimated.`)
+}
+
 async function main() {
   const args = parse(process.argv.slice(2))
   const [command, ...rest] = args._
@@ -107,6 +168,10 @@ async function main() {
     await drop(needRun())
   } else if (command === 'runs') {
     for (const r of runs()) say(`${r.runId}  ${String(r.status).padEnd(17)}  ${r.title ?? ''}  ${r.project}`)
+  } else if (command === 'evolve') {
+    await evolve(rest, args)
+  } else if (command === 'bench') {
+    await bench(args)
   } else if (command === 'accounts') {
     await accounts(rest[0], args)
   } else {

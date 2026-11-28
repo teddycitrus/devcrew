@@ -1,0 +1,665 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { loadConfig } from './config.mjs'
+import { loadRoster } from './accounts.mjs'
+import { createCrew } from './crew.mjs'
+import { Trace, makeAgents, runProcess, resolveCli } from './harness.mjs'
+import { loadOverlay, TUNABLE, STEERABLE } from './overlay.mjs'
+import { loadTasks, leakTerms, runTask as benchRunTask, BENCH_DIR } from './bench.mjs'
+import { matches } from './glob.mjs'
+import { git, gitTry, isClean } from './git.mjs'
+import * as S from './schemas.mjs'
+import { dataRoot, ensureDir, readJson, readText, runsRoot, say as print, writeJson, writeText } from './util.mjs'
+
+// devcrew evolve: recursive self-improvement of devcrew's own harness.
+//
+// Each generation an improver agent reads the full history of earlier candidates (their patches,
+// hypotheses, verdicts and the raw traces of every benchmark run) and makes one falsifiable change to
+// the harness in its own git worktree. Code validates the change, a small batch of benchmark tasks
+// screens it, the rest of the search split scores it, and hidden checks the agents never see decide
+// every task. Parents are picked by how well their descendants do, so a change to the improver's own
+// strategy (harness/proposer.md, which is part of the harness) survives only if candidates built after it
+// improve. The evaluator, the selection rules, the gate, the checks and the benchmark are fixed.
+
+export const REPO_ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..')
+
+export const TIERS = {
+  overlay: ['harness/**', 'node-rules.md'],
+  code: ['harness/**', 'node-rules.md', 'src/prompts.mjs', 'src/run.mjs', 'src/crew.mjs', 'src/accounts.mjs', 'src/trajectory.mjs', 'src/memory.mjs', 'src/graph.mjs'],
+}
+// Never changed by a candidate, whatever the tier: what scores, selects, gates and checks.
+export const PROTECTED = ['src/evolve.mjs', 'src/bench.mjs', 'src/overlay.mjs', 'src/gate.mjs', 'src/checks.mjs', 'src/harness.mjs', 'src/budget.mjs', 'src/config.mjs', 'src/cli.mjs', 'src/git.mjs', 'test/**', 'bench/**', 'package.json', 'devcrew.ps1']
+
+// Final pick weights over (score, cost), as in HarnessPro's lite, medium and heavy modes.
+export const MODES = { lite: [1, 2], balanced: [1, 1], heavy: [2, 1] }
+
+export const DEFAULTS = {
+  generations: 4, budgetUsd: 40, codexTokens: 6000000, taskBudgetUsd: 3, minibatch: 2, repeats: 1,
+  mode: 'heavy', tier: 'overlay', seed: 1, maxPatchLines: 300, realRuns: 5, codexUsdPerMTok: 1.5, promote: false,
+}
+
+const campaignsRoot = () => ensureDir(path.join(dataRoot(), 'evolve'))
+const dirOf = id => path.join(campaignsRoot(), id)
+const pad = n => `c${String(n).padStart(4, '0')}`
+
+// Seeded randomness, so a campaign's choices are reproducible.
+export function rng(seed) {
+  let a = seed >>> 0
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0
+    let t = a
+    t = Math.imul(t ^ (t >>> 15), t | 1)
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+  }
+}
+function gamma(k, rand) {
+  if (k < 1) return gamma(k + 1, rand) * rand() ** (1 / k)
+  const d = k - 1 / 3
+  const c = 1 / Math.sqrt(9 * d)
+  for (;;) {
+    let x, v
+    do {
+      const u1 = rand() || 1e-12, u2 = rand()
+      x = Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2)
+      v = 1 + c * x
+    } while (v <= 0)
+    v = v ** 3
+    const u = rand()
+    if (u < 1 - 0.0331 * x ** 4 || Math.log(u) < 0.5 * x * x + d * (1 - v + Math.log(v))) return d * v
+  }
+}
+export function betaSample(a, b, rand) {
+  const x = gamma(a, rand)
+  return x / (x + gamma(b, rand))
+}
+
+// Search-split success counts per candidate, and summed over each candidate's clade (itself and every
+// descendant). The clade ratio is the Huxley-Godel Machine's estimate of a candidate's productivity:
+// how good the agents built from it turn out, not only how good it is.
+export function cladeCounts(state) {
+  const own = {}
+  for (const c of Object.values(state.candidates)) {
+    const rs = Object.values(c.results ?? {}).filter(r => r.split === 'search' && !r.infra)
+    own[c.id] = { s: rs.filter(r => r.success).length, f: rs.filter(r => !r.success).length }
+  }
+  const clade = Object.fromEntries(Object.keys(own).map(id => [id, { ...own[id] }]))
+  for (const c of Object.values(state.candidates)) {
+    for (let p = c.parent; p; p = state.candidates[p]?.parent) {
+      clade[p].s += own[c.id].s
+      clade[p].f += own[c.id].f
+    }
+  }
+  return { own, clade }
+}
+
+const scoreable = c => ['evaluated', 'rejected'].includes(c.status) && Object.keys(c.results ?? {}).length
+
+// Thompson sampling over clades. Temperature grows with the generation, so later picks exploit more.
+export function selectParent(state, rand) {
+  const { clade } = cladeCounts(state)
+  const tau = 1 + state.gen / 2
+  let best = null
+  for (const c of Object.values(state.candidates).filter(scoreable)) {
+    const k = clade[c.id]
+    const draw = betaSample(tau * (1 + k.s), tau * (1 + k.f), rand)
+    if (!best || draw > best.draw) best = { id: c.id, draw }
+  }
+  return best?.id ?? 'c0000'
+}
+
+const costOf = (r, cfg) => r.costUsd + (r.tokens / 1e6) * cfg.codexUsdPerMTok
+export function summarize(c, tasks, cfg, split = 'search') {
+  const rs = tasks.filter(t => t.split === split).map(t => c.results?.[t.id]).filter(Boolean)
+  if (!rs.length) return null
+  const n = rs.length
+  return {
+    n, score: rs.reduce((s, r) => s + r.fraction, 0) / n, pass: rs.filter(r => r.success).length / n,
+    cost: rs.reduce((s, r) => s + costOf(r, cfg), 0) / n, complete: n === tasks.filter(t => t.split === split).length,
+  }
+}
+
+// Candidates no other candidate beats on both score and cost, among those scored on the whole search split.
+export function frontier(state, tasks, cfg) {
+  const scored = Object.values(state.candidates).filter(c => c.status === 'evaluated')
+    .map(c => ({ c, s: summarize(c, tasks, cfg) })).filter(x => x.s?.complete)
+  return scored.filter(x => !scored.some(y => y !== x && y.s.score >= x.s.score && y.s.cost <= x.s.cost && (y.s.score > x.s.score || y.s.cost < x.s.cost)))
+}
+
+// The final pick: candidates at or above the starting harness's score (the floor), closest to the ideal
+// point under the mode's weights on normalized score and cost.
+export function pickBest(state, tasks, cfg) {
+  const front = frontier(state, tasks, cfg)
+  const floor = summarize(state.candidates.c0000, tasks, cfg)?.score ?? 0
+  const eligible = front.filter(x => x.s.score >= floor - 1e-9)
+  if (!eligible.length) return 'c0000'
+  const [wp, wc] = MODES[cfg.mode] ?? MODES.heavy
+  const lo = Math.min(...eligible.map(x => x.s.cost)), hi = Math.max(...eligible.map(x => x.s.cost))
+  const smin = Math.min(...eligible.map(x => x.s.score)), smax = Math.max(...eligible.map(x => x.s.score))
+  const j = x => wp * (smax > smin ? (smax - x.s.score) / (smax - smin) : 0) ** 2 + wc * (hi > lo ? (x.s.cost - lo) / (hi - lo) : 0) ** 2
+  return eligible.sort((a, b) => j(a) - j(b) || b.s.score - a.s.score)[0].c.id
+}
+
+// Per-task change against the parent, as AutoSaddler records it.
+export function transitions(child, parent) {
+  const out = { fixed: [], regressed: [], stillFailing: [], stillPassing: [] }
+  for (const [id, r] of Object.entries(child.results ?? {})) {
+    const p = parent.results?.[id]
+    if (!p || r.infra || p.infra) continue
+    if (r.success && !p.success) out.fixed.push(id)
+    else if (!r.success && p.success) out.regressed.push(id)
+    else if (r.success) out.stillPassing.push(id)
+    else out.stillFailing.push(id)
+  }
+  return out
+}
+
+// What the outcome says about the hypothesis. A single run per task is noisy, so one flip is "uncertain"
+// unless it matches what the improver predicted.
+export function verdictOf(t, intent, sChild, sParent) {
+  const predicted = new Set(intent?.expected_fixes ?? [])
+  const hit = t.fixed.filter(id => predicted.has(id)).length
+  if (t.fixed.length && !t.regressed.length) return hit || t.fixed.length > 1 ? 'supported' : 'uncertain'
+  if (t.regressed.length && !t.fixed.length) return 'refuted'
+  if (t.fixed.length && t.regressed.length) return 'mixed'
+  if (sChild && sParent && sChild.cost < sParent.cost * 0.85) return 'cheaper'
+  if (sChild && sParent && Math.abs(sChild.score - sParent.score) > 0.05) return sChild.score > sParent.score ? 'supported' : 'refuted'
+  return predicted.size ? 'refuted' : 'uncertain'
+}
+
+// Stage one screens on a small batch: the parent's failures (where a change can show) plus one task it
+// passes (where a change can break something).
+export function minibatchFor(parent, tasks, size) {
+  const search = tasks.filter(t => t.split === 'search').map(t => t.id)
+  const failing = search.filter(id => !parent.results?.[id]?.success)
+  const passing = search.filter(id => parent.results?.[id]?.success)
+  const pick = [...failing.slice(0, Math.max(1, size - (passing.length ? 1 : 0))), ...passing.slice(0, 1)]
+  for (const id of search) if (pick.length < size && !pick.includes(id)) pick.push(id)
+  return pick.slice(0, Math.max(1, size))
+}
+
+// The change must stay inside the tier, leave protected files alone, carry no benchmark content, parse,
+// and (in the code tier) keep the test suite green.
+export async function validateCandidate(wt, { tier, terms, maxPatchLines, testCommand }) {
+  const allowed = TIERS[tier]
+  const status = (await git(wt, 'status', '--porcelain', '--untracked-files=all')).split(/\r?\n/).filter(Boolean)
+  const changed = []
+  const outside = []
+  for (const line of status) {
+    // The output is trimmed, so the first line may have lost the leading space of its status code.
+    const m = line.match(/^([MADRCTU?! ]{1,2}) (.+)$/)
+    if (!m) continue
+    const code = m[1]
+    const file = m[2].replace(/^"|"$/g, '').split(' -> ').pop()
+    if (file.startsWith('.evolve/')) continue
+    if (file.startsWith('bench/') && code.includes('D')) continue
+    if (matches(file, allowed) && !matches(file, PROTECTED)) changed.push(file)
+    else outside.push(file)
+  }
+  if (outside.length) return { ok: false, reason: `changed files outside the ${tier} tier: ${outside.slice(0, 8).join(', ')}` }
+  if (!changed.length) return { ok: false, reason: 'the improver changed nothing' }
+  await git(wt, 'add', '-A', '--', ...changed)
+  const diff = await git(wt, 'diff', '--cached')
+  const added = diff.split(/\r?\n/).filter(l => l.startsWith('+') && !l.startsWith('+++'))
+  if (added.length + diff.split(/\r?\n/).filter(l => l.startsWith('-') && !l.startsWith('---')).length > maxPatchLines) {
+    return { ok: false, reason: `the patch is larger than ${maxPatchLines} lines`, changed }
+  }
+  const text = added.join('\n').toLowerCase()
+  const leak = [...terms, 'bench/', 'hidden_test'].find(t => text.includes(String(t).toLowerCase()))
+  if (leak) return { ok: false, reason: `the patch names benchmark content (${String(leak).slice(0, 60)})`, changed }
+  const problems = loadOverlay(path.join(wt, 'harness')).problems
+  if (problems.length) return { ok: false, reason: `the overlay does not load: ${problems.join('; ')}`, changed }
+  for (const f of changed.filter(f => f.endsWith('.mjs'))) {
+    const r = await runProcess([process.execPath], ['--check', path.join(wt, f)], { cwd: wt, timeoutMs: 60000 })
+    if (r.code !== 0) return { ok: false, reason: `${f} does not parse: ${r.stderr.slice(0, 300)}`, changed }
+  }
+  if (tier === 'code' && testCommand) {
+    const r = await runProcess(testCommand[0], testCommand.slice(1), { cwd: wt, timeoutMs: 20 * 60000 })
+    if (r.code !== 0) return { ok: false, reason: `the test suite fails: ${(r.stdout + r.stderr).slice(-600)}`, changed }
+  }
+  return { ok: true, changed, diff }
+}
+
+// A worktree of the devcrew repository at a commit, with the benchmark left out of its checkout.
+async function checkout(root, wt, commit, branch) {
+  await gitTry(root, 'worktree', 'remove', '--force', wt)
+  fs.rmSync(wt, { recursive: true, force: true })
+  if (branch && (await gitTry(root, 'rev-parse', '--verify', `refs/heads/${branch}`)).code === 0) {
+    await git(root, 'worktree', 'add', '--no-checkout', '-q', wt, branch)
+  } else if (branch) {
+    await git(root, 'worktree', 'add', '--no-checkout', '-q', '-b', branch, wt, commit)
+  } else {
+    await git(root, 'worktree', 'add', '--no-checkout', '-q', '--detach', wt, commit)
+  }
+  await git(wt, 'reset', '-q')
+  await git(wt, 'checkout', '--', '.', ':(exclude)bench')
+}
+
+function copyDir(from, to) {
+  if (fs.existsSync(from)) fs.cpSync(from, to, { recursive: true })
+}
+
+// Everything the improver may read, laid out on disk: the index, then for the parent's lineage, the
+// frontier and the latest candidates, each one's intent, outcome, patch and raw benchmark runs.
+function writeEvidence(state, wt, parentId, tasks, cfg) {
+  const ev = ensureDir(path.join(wt, '.evolve'))
+  writeText(path.join(ev, 'INDEX.md'), indexMarkdown(state, tasks, cfg))
+  const ids = new Set()
+  for (let p = parentId; p; p = state.candidates[p]?.parent) ids.add(p)
+  for (const x of frontier(state, tasks, cfg)) ids.add(x.c.id)
+  for (const id of Object.keys(state.candidates).slice(-4)) ids.add(id)
+  for (const id of ids) copyDir(path.join(dirOf(state.id), 'candidates', id), path.join(ev, 'candidates', id))
+  if (cfg.realRuns > 0) {
+    const real = ensureDir(path.join(ev, 'real-runs'))
+    const root = runsRoot()
+    const recent = fs.existsSync(root) ? fs.readdirSync(root).sort().reverse() : []
+    let n = 0
+    for (const runId of recent) {
+      if (n >= cfg.realRuns) break
+      const st = readJson(path.join(root, runId, 'state.json'), null)
+      const report = path.join(root, runId, 'report.md')
+      if (!st || st.eval || !fs.existsSync(report)) continue
+      fs.copyFileSync(report, path.join(real, `${runId}.md`))
+      n++
+    }
+  }
+}
+
+export function indexMarkdown(state, tasks, cfg) {
+  const fmt = s => (s ? `${s.score.toFixed(2)} | ${(s.pass * 100).toFixed(0)}% | $${s.cost.toFixed(2)}` : '- | - | -')
+  const search = tasks.filter(t => t.split === 'search')
+  const front = new Set(frontier(state, tasks, cfg).map(x => x.c.id))
+  const rows = Object.values(state.candidates).map(c => {
+    const s = summarize(c, tasks, cfg)
+    const t = c.transitions ?? {}
+    const cell = v => String(v ?? '').replace(/\|/g, '/').replace(/\r?\n/g, ' ').slice(0, 220)
+    return `| ${c.id}${front.has(c.id) ? ' *' : ''} | ${c.parent ?? '-'} | ${c.status} | ${c.intent?.kind ?? '-'} | ${fmt(s)} | ${(t.fixed ?? []).join(' ') || '-'} | ${(t.regressed ?? []).join(' ') || '-'} | ${c.verdict ?? '-'} | ${cell(c.intent?.hypothesis ?? c.reason ?? '')} |`
+  })
+  const grid = search.map(t => `| ${t.id} | ${Object.values(state.candidates).map(c => {
+    const r = c.results?.[t.id]
+    return !r ? '' : r.infra ? 'infra' : r.success ? 'pass' : `fail ${r.checks.filter(k => k.ok).length}/${r.checks.length}`
+  }).join(' | ')} |`)
+  const lessons = Object.values(state.candidates).filter(c => c.verdict && c.id !== 'c0000')
+    .map(c => `- ${c.id} from ${c.parent}, ${c.intent?.kind}, ${c.verdict}: ${c.intent?.hypothesis ?? ''} Fixed: ${(c.transitions?.fixed ?? []).join(', ') || 'none'}. Regressed: ${(c.transitions?.regressed ?? []).join(', ') || 'none'}.`)
+  const invalid = Object.values(state.candidates).filter(c => c.status === 'invalid').map(c => `- ${c.id}: ${c.reason}`)
+  return [
+    `# Evolve campaign ${state.id}`,
+    '',
+    `Tier: ${state.opts.tier}. Generation ${state.gen} of ${state.opts.generations}. Spent: $${state.spent.usd.toFixed(2)} estimated, ${state.spent.tokens} Codex tokens.`,
+    'Score is the mean fraction of hidden checks passed per search task; pass is the share of tasks with every hidden check green; cost is estimated dollars per task. * marks the Pareto frontier (no other candidate is both better and cheaper).',
+    '',
+    '| Candidate | Parent | Status | Kind | Score | Pass | Cost | Fixed | Regressed | Verdict | Hypothesis or reason |',
+    '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |',
+    ...rows,
+    '',
+    '## Hidden check results per search task',
+    '',
+    `| Task | ${Object.keys(state.candidates).join(' | ')} |`,
+    `| --- | ${Object.keys(state.candidates).map(() => '---').join(' | ')} |`,
+    ...grid,
+    '',
+    '## Lessons',
+    '',
+    ...(lessons.length ? lessons : ['(none yet)']),
+    '',
+    '## Rejected before evaluation',
+    '',
+    ...(invalid.length ? invalid : ['(none)']),
+    '',
+    'Raw runs: candidates/<id>/tasks/<task>/run/ holds trace.jsonl, report.md, state.json and one folder per node with its request and answer. candidates/<id>/patch.diff is the change.',
+    '',
+  ].join('\n')
+}
+
+export function improverPrompt({ state, parentId, tasks, cfg, wt }) {
+  const strategy = readText(path.join(wt, 'harness', 'proposer.md')).trim()
+  const gen = state.gen
+  const phase = gen <= Math.ceil(state.opts.generations / 3)
+    ? 'This early generation, prefer a capability change: a setting, a rule or a mechanism.'
+    : 'This generation, prefer steering or refining what already helped.'
+  return `You are improving devcrew, a harness that turns one brief into verified code by running coding agents through a graph of nodes (spec, split, tests, unit builders, reviews). README.md and src/ describe it. The goal is a higher hidden-check pass rate on devcrew runs over a benchmark of briefs, then a lower cost per run.
+
+You are in a git worktree of candidate ${parentId}. Make one change that tests one falsifiable hypothesis about why runs fail or cost too much.
+
+Evidence:
+- .evolve/INDEX.md lists every earlier candidate: parent, kind, hypothesis, verdict, the tasks it fixed or broke, score and cost, and the hidden-check result of every task.
+- .evolve/candidates/<id>/ holds each candidate's intent.json, outcome.json, patch.diff and, under tasks/<task>/run/, the raw devcrew run of every benchmark task: trace.jsonl, report.md, state.json and one folder per node with its request and answer. Read the raw runs of the failing tasks before deciding. A summary loses the detail that explains a failure.
+- .evolve/real-runs/ holds reports of recent real devcrew runs, as extra evidence of how runs go wrong.
+
+Rules, enforced by code. A candidate that breaks one is discarded:
+- Change only files matching: ${TIERS[state.opts.tier].join(', ')}. The evaluator, the gate, the checks, the tests and the benchmark are fixed.
+- The hidden checks and task files are not available to you. Do not name tasks, add task-specific text or special-case any brief; a change must help briefs in general.
+- harness/config.json accepts only: ${Object.keys(TUNABLE).join(', ')} (unitAttempts 1-5, replansPerUnit 0-2, splitRetries 0-3, integrationRounds 0-3, maxDiffLines 100-3000, maxParallel "auto" or 1-8, effort values low, medium, high or xhigh per node: spec, split, replan, tests, unitReview, review, builder, outsider, learn). harness/steering.json maps a node kind (${STEERABLE.join(', ')}) to guidance appended to that node's prompt.
+- Keep the patch under ${cfg.maxPatchLines} changed lines. Prefer one additive change; a bundle of edits cannot tell you which one helped.
+${state.opts.tier === 'code' ? '- npm test must pass. Run it before you answer.\n' : ''}- Do not run devcrew or any benchmark. Do not commit; devcrew commits your change.
+- ${phase}
+
+The improver's strategy follows. It is harness/proposer.md, and it is part of the harness: you may change it too, and a better strategy is judged by how the candidates built after it do.
+
+${strategy}
+
+Answer with: kind (capability or steering), hypothesis, evidence (files you read and what they showed), change (what you edited), expected_fixes (task ids from INDEX.md you expect to flip from fail to pass; may be empty), risk.`
+}
+
+function newState(opts, base, tasksDir) {
+  const id = `evo-${new Date().toISOString().replace(/[-:]/g, '').replace(/\..*/, '').replace('T', '-')}-${Math.random().toString(16).slice(2, 6)}`
+  return {
+    version: 1, id, root: opts.root, base, tasksDir, status: 'running', started: new Date().toISOString(), gen: 0,
+    opts, spent: { usd: 0, tokens: 0 }, candidates: { c0000: { id: 'c0000', parent: null, commit: base, branch: null, status: 'evaluating', results: {} } },
+    heldout: {}, best: null, promoted: null,
+  }
+}
+
+export class Paused extends Error {}
+
+// Runs the campaign until its generations or budget are used up. deps can replace the improver and the
+// task runner (the tests do); everything else is the real thing.
+export async function runCampaign(state, deps = {}) {
+  const cfg = { ...DEFAULTS, ...state.opts }
+  const say = deps.say ?? print
+  const dir = ensureDir(dirOf(state.id))
+  const save = () => writeJson(path.join(dir, 'state.json'), state)
+  const tasks = deps.tasks ?? loadTasks(state.tasksDir)
+  const terms = leakTerms(tasks)
+  const rand = rng(cfg.seed + state.gen * 7919)
+  const wtRoot = ensureDir(path.join(dir, 'wt'))
+  const over = () => state.spent.usd >= cfg.budgetUsd || state.spent.tokens >= cfg.codexTokens
+  const runTask = deps.runTask ?? (async (args) => {
+    const { drop } = await import('./run.mjs')
+    return benchRunTask({ ...args, dropRun: id => drop(id) })
+  })
+  let crew = null
+  const propose = deps.propose ?? (async ({ wt, prompt, stageDir }) => {
+    if (!crew) {
+      const pcfg = loadConfig(state.root)
+      const trace = new Trace(dir)
+      crew = createCrew({ roster: loadRoster(pcfg), raw: makeAgents({ cfg: pcfg, trace }), cfg: pcfg, trace, say })
+    }
+    const checks = state.opts.tier === 'code' ? [{ name: 'tests', command: 'npm test' }] : []
+    return crew.ask({ node: 'improve', stageDir, cwd: wt, prompt, schema: S.IMPROVE, checks, effort: loadConfig(state.root).effort.improve })
+  })
+
+  const evaluate = async (c, wt, ids) => {
+    for (const id of ids) {
+      if (c.results[id] && !c.results[id].infra) continue
+      if (over()) return false
+      const task = tasks.find(t => t.id === id)
+      const runs = []
+      for (let k = 0; k < cfg.repeats; k++) {
+        say(`  ${c.id} on ${id}${cfg.repeats > 1 ? ` (run ${k + 1})` : ''}...`)
+        let r = await runTask({ task, harnessRoot: wt, out: path.join(dir, 'candidates', c.id, 'tasks', id), budgetUsd: cfg.taskBudgetUsd })
+        if (r.infra && !r.limited) r = await runTask({ task, harnessRoot: wt, out: path.join(dir, 'candidates', c.id, 'tasks', id), budgetUsd: cfg.taskBudgetUsd })
+        state.spent.usd += r.costUsd
+        state.spent.tokens += r.tokens
+        if (r.limited) { save(); throw new Paused(`A usage limit paused the benchmark run of ${id}. ${r.error}`) }
+        runs.push(r)
+      }
+      // Repeated runs reduce noise: the majority decides success, the mean decides the fraction.
+      const base = runs[runs.length - 1]
+      c.results[id] = {
+        ...base, split: task.split, success: runs.filter(r => r.success).length * 2 > runs.length,
+        fraction: runs.reduce((s, r) => s + r.fraction, 0) / runs.length,
+        costUsd: runs.reduce((s, r) => s + r.costUsd, 0) / runs.length, tokens: runs.reduce((s, r) => s + r.tokens, 0) / runs.length,
+      }
+      say(`    ${c.results[id].infra ? 'infra failure' : c.results[id].success ? 'pass' : 'fail'}: ${c.results[id].checks.filter(k => k.ok).length}/${task.checks.length} hidden checks, $${c.results[id].costUsd.toFixed(2)}`)
+      save()
+    }
+    return true
+  }
+  const recordOutcome = c => {
+    writeJson(path.join(dir, 'candidates', c.id, 'outcome.json'), {
+      status: c.status, verdict: c.verdict ?? null, transitions: c.transitions ?? null, reason: c.reason ?? null,
+      summary: summarize(c, tasks, cfg), results: Object.fromEntries(Object.entries(c.results).map(([k, r]) => [k, { success: r.success, fraction: r.fraction, checks: r.checks, costUsd: r.costUsd, tokens: r.tokens, status: r.status, review: r.review, infra: r.infra }])),
+    })
+    writeText(path.join(dir, 'INDEX.md'), indexMarkdown(state, tasks, cfg))
+    save()
+  }
+
+  try {
+    // The starting harness, scored on the whole search split: the floor every candidate must clear.
+    const root = state.candidates.c0000
+    if (root.status === 'evaluating') {
+      say(`Scoring the starting harness (${root.commit.slice(0, 8)}) on ${tasks.filter(t => t.split === 'search').length} search task(s).`)
+      const wt = path.join(wtRoot, 'c0000')
+      await checkout(state.root, wt, root.commit)
+      try {
+        if (!(await evaluate(root, wt, tasks.filter(t => t.split === 'search').map(t => t.id)))) { say('The budget ran out while scoring the starting harness.') }
+      } finally { await gitTry(state.root, 'worktree', 'remove', '--force', wt) }
+      root.status = 'evaluated'
+      root.verdict = 'baseline'
+      recordOutcome(root)
+    }
+
+    // A candidate interrupted mid-evaluation is finished first; one interrupted while proposing is redone.
+    const unfinished = () => Object.values(state.candidates).find(x => x.id !== 'c0000' && (x.status === 'evaluating' || x.status === 'screening'))
+    for (const x of Object.values(state.candidates)) {
+      if (x.status === 'proposing') { delete state.candidates[x.id]; state.gen-- }
+    }
+    while ((state.gen < cfg.generations || unfinished()) && !over()) {
+      let c = unfinished()
+      if (!c) {
+        state.gen++
+        const parentId = selectParent(state, rand)
+        const parent = state.candidates[parentId]
+        const id = pad(Object.keys(state.candidates).length)
+        c = { id, parent: parentId, depth: (parent.depth ?? 0) + 1, branch: `evolve/${state.id}/${id}`, status: 'proposing', results: {} }
+        state.candidates[id] = c
+        save()
+        say(`Generation ${state.gen}: ${id} from ${parentId}.`)
+        const wt = path.join(wtRoot, id)
+        await checkout(state.root, wt, parent.commit, c.branch)
+        try {
+          writeEvidence(state, wt, parentId, tasks, cfg)
+          const stageDir = ensureDir(path.join(dir, 'candidates', id, 'improver'))
+          let answer
+          try {
+            const r = await propose({ wt, prompt: improverPrompt({ state, parentId, tasks, cfg, wt }), stageDir, state, parentId })
+            answer = r.answer
+            state.spent.usd += r.costUsd ?? 0
+            state.spent.tokens += r.tokens ?? 0
+          } catch (err) {
+            if (err.limited) { delete state.candidates[id]; state.gen--; save(); throw new Paused(`A usage limit stopped the improver: ${err.message}`) }
+            c.status = 'invalid'
+            c.reason = `the improver failed: ${err.message.slice(0, 300)}`
+            recordOutcome(c)
+            say(`  ${id} discarded: ${c.reason}`)
+            continue
+          }
+          c.intent = answer
+          writeJson(path.join(dir, 'candidates', id, 'intent.json'), answer)
+          const v = await validateCandidate(wt, { tier: cfg.tier, terms, maxPatchLines: cfg.maxPatchLines, testCommand: deps.testCommand ?? [...resolveCli('npm'), 'test'] })
+          if (!v.ok) {
+            c.status = 'invalid'
+            c.reason = v.reason
+            recordOutcome(c)
+            say(`  ${id} discarded: ${v.reason}`)
+            continue
+          }
+          writeText(path.join(dir, 'candidates', id, 'patch.diff'), v.diff)
+          const kind = answer.kind === 'capability' ? 'capability' : 'steering'
+          await git(wt, 'commit', '-q', '-m', `updated harness: ${kind} change ${id}`.slice(0, 72))
+          c.commit = await git(wt, 'rev-parse', 'HEAD')
+          c.files = v.changed
+          c.status = 'screening'
+          save()
+          say(`  ${id} (${kind}): ${String(answer.hypothesis).slice(0, 200)}`)
+        } finally { await gitTry(state.root, 'worktree', 'remove', '--force', wt) }
+      }
+
+      const parent = state.candidates[c.parent]
+      const wt = path.join(wtRoot, c.id)
+      await checkout(state.root, wt, c.commit)
+      try {
+        if (c.status === 'screening') {
+          const batch = minibatchFor(parent, tasks, cfg.minibatch)
+          say(`  Screening ${c.id} on ${batch.join(', ')}.`)
+          if (!(await evaluate(c, wt, batch))) break
+          const sum = (x, ids) => ids.reduce((s, id) => s + (x.results[id]?.fraction ?? 0), 0)
+          const cost = (x, ids) => ids.reduce((s, id) => s + (x.results[id] ? costOf(x.results[id], cfg) : 0), 0)
+          const better = sum(c, batch) > sum(parent, batch) + 1e-9
+          const cheaper = Math.abs(sum(c, batch) - sum(parent, batch)) < 1e-9 && cost(c, batch) < cost(parent, batch) * 0.9
+          if (!better && !cheaper) {
+            c.status = 'rejected'
+            c.transitions = transitions(c, parent)
+            c.verdict = verdictOf(c.transitions, c.intent, null, null)
+            c.reason = 'did not beat its parent on the screening batch'
+            recordOutcome(c)
+            say(`  ${c.id} rejected on the screening batch (${c.verdict}).`)
+            continue
+          }
+          c.status = 'evaluating'
+          save()
+        }
+        say(`  ${c.id} passed screening; scoring it on the rest of the search split.`)
+        const done = await evaluate(c, wt, tasks.filter(t => t.split === 'search').map(t => t.id))
+        c.transitions = transitions(c, parent)
+        c.verdict = verdictOf(c.transitions, c.intent, summarize(c, tasks, cfg), summarize(parent, tasks, cfg))
+        c.status = 'evaluated'
+        if (!done) c.reason = 'the budget ran out before every search task was scored'
+        recordOutcome(c)
+        const s = summarize(c, tasks, cfg)
+        say(`  ${c.id}: score ${s.score.toFixed(2)}, pass ${(s.pass * 100).toFixed(0)}%, $${s.cost.toFixed(2)} per task, ${c.verdict}.`)
+      } finally { await gitTry(state.root, 'worktree', 'remove', '--force', wt) }
+    }
+
+    // Held-out confirmation: the pick and the starting harness on tasks no selection step has seen.
+    state.best = pickBest(state, tasks, cfg)
+    const heldout = tasks.filter(t => t.split === 'heldout').map(t => t.id)
+    if (heldout.length && state.best !== 'c0000') {
+      for (const id of [state.best, 'c0000']) {
+        const c = state.candidates[id]
+        const wt = path.join(wtRoot, `heldout-${id}`)
+        await checkout(state.root, wt, c.commit)
+        try {
+          say(`Held-out check: ${id} on ${heldout.join(', ')}.`)
+          await evaluate(c, wt, heldout)
+        } finally { await gitTry(state.root, 'worktree', 'remove', '--force', wt) }
+        recordOutcome(c)
+      }
+    }
+    const hb = summarize(state.candidates[state.best], tasks, cfg, 'heldout')
+    const h0 = summarize(state.candidates.c0000, tasks, cfg, 'heldout')
+    const sb = summarize(state.candidates[state.best], tasks, cfg)
+    const s0 = summarize(state.candidates.c0000, tasks, cfg)
+    state.heldout = { best: hb, baseline: h0 }
+    state.promotable = state.best !== 'c0000' && sb && s0 && (sb.score > s0.score + 1e-9 || sb.cost < s0.cost * 0.9)
+      && (!heldout.length || (hb && h0 && hb.score >= h0.score - 1e-9))
+    state.status = 'finished'
+    save()
+    writeText(path.join(dir, 'INDEX.md'), indexMarkdown(state, tasks, cfg))
+    writeText(path.join(dir, 'report.md'), reportMarkdown(state, tasks, cfg))
+    say(reportMarkdown(state, tasks, cfg))
+    if (state.promotable && cfg.promote) await promote(state.id, state.best, { say })
+    return state
+  } catch (err) {
+    if (err instanceof Paused) {
+      state.status = 'paused'
+      state.paused = err.message
+      save()
+      say(`${err.message}\nResume with devcrew evolve resume ${state.id} once the limit resets.`)
+      return state
+    }
+    state.status = 'failed'
+    state.error = err.message
+    save()
+    throw err
+  }
+}
+
+export function reportMarkdown(state, tasks, cfg) {
+  const f = s => (s ? `score ${s.score.toFixed(2)}, pass ${(s.pass * 100).toFixed(0)}%, $${s.cost.toFixed(2)} per task` : 'not scored')
+  const best = state.candidates[state.best]
+  const lineage = []
+  for (let p = state.best; p && p !== 'c0000'; p = state.candidates[p]?.parent) lineage.unshift(p)
+  return [
+    `# Evolve ${state.id}`,
+    '',
+    `Generations: ${state.gen}. Candidates: ${Object.keys(state.candidates).length}. Spent: $${state.spent.usd.toFixed(2)} estimated, ${state.spent.tokens} Codex tokens.`,
+    '',
+    `Starting harness: search ${f(summarize(state.candidates.c0000, tasks, cfg))}; held-out ${f(state.heldout?.baseline)}.`,
+    `Best (${state.best}, ${cfg.mode} mode): search ${f(summarize(best, tasks, cfg))}; held-out ${f(state.heldout?.best)}.`,
+    lineage.length ? `Lineage: ${lineage.map(id => `${id} (${state.candidates[id].intent?.kind}: ${String(state.candidates[id].intent?.hypothesis ?? '').slice(0, 140)})`).join(' -> ')}` : 'No candidate beat the starting harness.',
+    '',
+    state.promotable
+      ? `Promotable: it beats the starting harness on search and holds up on held-out tasks. Apply it with devcrew evolve promote ${state.id}${state.promoted ? ` (done: ${state.promoted})` : ''}.`
+      : 'Not promotable: no candidate both beat the starting harness on search and held up on held-out tasks.',
+    '',
+    `Full history: ${path.join(dirOf(state.id), 'INDEX.md')}`,
+  ].join('\n')
+}
+
+export async function startCampaign(options = {}) {
+  const opts = { ...DEFAULTS, ...Object.fromEntries(Object.entries(options).filter(([, v]) => v !== undefined)) }
+  opts.root = path.resolve(opts.root ?? REPO_ROOT)
+  if (!TIERS[opts.tier]) throw new Error(`Tier must be ${Object.keys(TIERS).join(' or ')}.`)
+  if (!MODES[opts.mode]) throw new Error(`Mode must be ${Object.keys(MODES).join(', ')}.`)
+  const tasksDir = path.resolve(opts.tasks ?? BENCH_DIR)
+  const tasks = loadTasks(tasksDir)
+  if (!tasks.some(t => t.split === 'search')) throw new Error('The benchmark has no search tasks.')
+  const base = await git(opts.root, 'rev-parse', 'HEAD')
+  if (!(await isClean(opts.root))) print('Note: the devcrew repository has uncommitted changes; the campaign starts from its last commit.')
+  const state = newState(opts, base, tasksDir)
+  writeJson(path.join(ensureDir(dirOf(state.id)), 'state.json'), state)
+  print(`Evolve ${state.id}: ${opts.generations} generation(s), ${opts.tier} tier, budget $${opts.budgetUsd} and ${opts.codexTokens} Codex tokens.`)
+  print(`History: ${dirOf(state.id)}`)
+  return runCampaign(state, options.deps)
+}
+
+export function loadCampaign(id) {
+  const state = readJson(path.join(dirOf(id), 'state.json'), null)
+  if (!state) throw new Error(`No evolve campaign named ${id}. See devcrew evolve status.`)
+  return state
+}
+
+export async function resumeCampaign(id, deps) {
+  const state = loadCampaign(id)
+  if (state.status === 'finished') throw new Error(`${id} is finished. Start a new campaign, or promote it.`)
+  state.status = 'running'
+  delete state.paused
+  return runCampaign(state, deps)
+}
+
+export function campaigns() {
+  const root = campaignsRoot()
+  return fs.readdirSync(root).map(id => readJson(path.join(root, id, 'state.json'), null)).filter(Boolean)
+    .sort((a, b) => String(b.started).localeCompare(String(a.started)))
+}
+
+// Applies a candidate's lineage to the devcrew repository: a fast-forward when the repository is still at
+// the campaign's base, otherwise its commits cherry-picked on top.
+export async function promote(id, candidateId, { say = print } = {}) {
+  const state = loadCampaign(id)
+  const cid = candidateId ?? state.best
+  const c = state.candidates[cid]
+  if (!c?.commit || cid === 'c0000') throw new Error(`${cid} has no change to promote.`)
+  if (!(await isClean(state.root))) throw new Error('The devcrew repository has uncommitted changes. Commit or stash them first.')
+  const head = await git(state.root, 'rev-parse', 'HEAD')
+  if (head === state.base) {
+    await git(state.root, 'merge', '--ff-only', '-q', c.commit)
+  } else {
+    const commits = (await git(state.root, 'rev-list', '--reverse', `${state.base}..${c.commit}`)).split(/\r?\n/).filter(Boolean)
+    const r = await gitTry(state.root, 'cherry-pick', ...commits)
+    if (r.code !== 0) {
+      await gitTry(state.root, 'cherry-pick', '--abort')
+      throw new Error(`${cid} does not apply on top of the current devcrew commit: ${r.stderr.slice(0, 300)}`)
+    }
+  }
+  state.promoted = cid
+  writeJson(path.join(dirOf(id), 'state.json'), state)
+  say(`Promoted ${cid} into ${state.root}. Push it when you are ready.`)
+  return state
+}
+
+// Removes a campaign's worktrees and branches; its history stays.
+export async function dropCampaign(id) {
+  const state = loadCampaign(id)
+  for (const c of Object.values(state.candidates)) {
+    await gitTry(state.root, 'worktree', 'remove', '--force', path.join(dirOf(id), 'wt', c.id))
+    if (c.branch) await gitTry(state.root, 'branch', '-D', c.branch)
+  }
+  await gitTry(state.root, 'worktree', 'prune')
+  state.status = state.status === 'finished' ? 'finished' : 'dropped'
+  writeJson(path.join(dirOf(id), 'state.json'), state)
+  print(`Dropped the branches and worktrees of ${id}. Its history stays in ${dirOf(id)}.`)
+}

@@ -1,0 +1,10 @@
+{
+  "id": "tempconv",
+  "group": "units",
+  "split": "heldout",
+  "brief": "A Python CLI temp.py: python temp.py <value><unit> <target> converts a temperature between the units C, F and K (uppercase, the unit written directly after the number, for example 100C or -40.5F). It prints the converted value rounded to two decimals followed by the target unit and a newline, for example python temp.py 100C F prints 212.00F. Wrong argument count, an unknown unit, a value that is not a number, or a temperature below absolute zero prints a message to stderr, prints nothing to stdout, and exits 2. Standard library only.",
+  "checks": [
+    { "name": "tempconv convert", "command": "python -m unittest hidden_test_tempconv.Convert" },
+    { "name": "tempconv errors", "command": "python -m unittest hidden_test_tempconv.Errors" }
+  ]
+}

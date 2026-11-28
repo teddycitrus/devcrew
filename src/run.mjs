@@ -12,6 +12,7 @@ import { readConstraints, addConstraints, appendHistory, unitRollbacks, rollback
 import { Trace, makeAgents, runProcess, resolveCli } from './harness.mjs'
 import { loadRoster, autoParallel, builderPool, ROLES } from './accounts.mjs'
 import { createCrew } from './crew.mjs'
+import { overlay, steeringFor } from './overlay.mjs'
 import { budgetStatus } from './budget.mjs'
 import { failureSignature, diffLines, summarize, stuck } from './trajectory.mjs'
 import { summarizeTrace, formatTraceSummary } from './report.mjs'
@@ -94,7 +95,7 @@ export async function newRun({ project, brief, agents, interactive = process.std
   const runId = newRunId()
   const runDir = ensureDir(runDirOf(runId))
   const state = {
-    version: 2, runId, project: root, base, branch: `devcrew/${runId}`, status: 'running', brief,
+    version: 2, runId, project: root, ...(process.env.DEVCREW_EVAL === '1' ? { eval: true } : {}), base, branch: `devcrew/${runId}`, status: 'running', brief,
     started: new Date().toISOString(), budget: budget ?? null, nodes: {}, units: {}, unitStates: {},
     handoffs: {}, replanCount: {}, learn: { corrections: [], replans: [], findings: [] }, skipped: [],
     pid: process.pid,
@@ -164,11 +165,13 @@ async function execute({ state, agents: injected, interactive, ask }) {
   const mainBuilders = () => builders.slice(0, 1).map(a => a.id)
   // Writing nodes on a Claude account get the allow and deny rules of every known check.
   let fallbackChecks = []
-  const call = req => crew.ask({ checks: fallbackChecks, ...req })
+  // Every call carries the harness overlay's guidance for its node kind.
+  const call = req => crew.ask({ checks: fallbackChecks, ...req, prompt: req.prompt + steeringFor(req.node), ...(req.freshPrompt ? { freshPrompt: req.freshPrompt + steeringFor(req.node) } : {}) })
   const who = role => crew.label(role)
   if (!state.crewShown) {
     say(`Crew (${roster.source === 'default' ? 'default' : roster.source}): ${ROLES.map(r => `${r} ${who(r)}`).join(', ')}.`)
     for (const [id, why] of crew.downList()) say(`  ${id} goes last: ${why}.`)
+    for (const p of overlay().problems) say(`  Harness overlay: ${p}; ignored.`)
     state.crewShown = true
   }
   // A provider usage limit pauses the run: nothing new starts, and the run stops once in-flight work ends.

@@ -124,3 +124,12 @@ export function extractJson(text) {
   }
   return null
 }
+
+export const IMPROVE = obj({
+  kind: { type: 'string', enum: ['capability', 'steering'] },
+  hypothesis: str,
+  evidence: strs,
+  change: str,
+  expected_fixes: strs,
+  risk: str,
+})

@@ -1,0 +1,15 @@
+# Improver strategy
+
+1. Start from the failures. In .evolve/INDEX.md, find the search tasks the parent fails or passes only partly, then open those runs under candidates/<parent>/tasks/<task>/run/. Read report.md first, then trace.jsonl, then the request and answer of the node where the run went wrong.
+2. Name the node that lost the run. Common places:
+   - spec or split misread the brief: a requirement is missing from the definition of done, or a unit owns the wrong files.
+   - tests checked something the brief did not ask for, or missed an edge the brief named (bad input, exit codes, exact output format).
+   - a unit used all its attempts on the same failure, or the gate held it.
+   - the integration review blocked, or the run spent its budget before review.
+3. Write one hypothesis that names that node and the mechanism, for example "the spec drops exit-code requirements, so tests never check them". It must be one a later run can refute.
+4. Pick the smallest lever that tests it:
+   - steering: guidance for one node kind in harness/steering.json, written as a general rule about briefs, never about one task.
+   - capability: a run setting in harness/config.json (attempts, rounds, effort), a rule in node-rules.md, or in the code tier a change to how a node is prompted or scheduled.
+5. Check the lessons before choosing. Do not repeat a refuted change unless the raw runs show new evidence. Build on supported ones. A change that cut cost without losing score is also progress.
+6. When several runs fail the same way, prefer the change that addresses the shared cause over a fix for one symptom.
+7. Keep this file useful: when the history shows a better way to find and test improvements, update these steps.

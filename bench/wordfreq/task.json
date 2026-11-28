@@ -1,0 +1,11 @@
+{
+  "id": "wordfreq",
+  "group": "counting",
+  "split": "search",
+  "brief": "A Node.js CommonJS module wordfreq.js exporting topWords(text, n). Words are maximal runs of the letters a to z, matched case-insensitively and returned lowercased. It returns the n most frequent words as [word, count] pairs, most frequent first, with ties ordered alphabetically; if n is larger than the number of distinct words it returns them all, and n of 0 returns an empty array. A negative or non-integer n throws a RangeError. It is also a CLI: node wordfreq.js <n> reads text from stdin and prints one line per result in the form 'word count'. No dependencies.",
+  "checks": [
+    { "name": "wordfreq ranking", "command": "node hidden_test_wordfreq.js ranking" },
+    { "name": "wordfreq edges", "command": "node hidden_test_wordfreq.js edges" },
+    { "name": "wordfreq cli", "command": "node hidden_test_wordfreq.js cli" }
+  ]
+}

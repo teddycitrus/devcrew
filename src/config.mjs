@@ -1,5 +1,6 @@
 import path from 'node:path'
 import { readJson } from './util.mjs'
+import { overlay } from './overlay.mjs'
 
 // Which accounts exist and which roles they take come from the roster (src/accounts.mjs). This file
 // holds the run's own settings. Effort and timeouts are set per role or node, whichever account runs it,
@@ -7,7 +8,7 @@ import { readJson } from './util.mjs'
 export const DEFAULTS = {
   effort: {
     spec: 'medium', split: 'medium', replan: 'medium', tests: 'medium', unitReview: 'medium', review: 'high',
-    builder: 'high', outsider: 'medium', learn: 'medium',
+    builder: 'high', outsider: 'medium', learn: 'medium', improve: 'high',
   },
   // When an account hits its usage limit, the next account ranked for that role takes its work ('next'),
   // or the run pauses until the limit resets ('pause').
@@ -25,7 +26,7 @@ export const DEFAULTS = {
   maxDiffLines: 600,
   // Run budget. Once either cap is reached no new work starts; null means no cap.
   budget: { claudeUsd: 25, codexTokens: 4000000 },
-  timeoutMinutes: { architect: 25, tester: 25, reviewer: 25, builder: 40, outsider: 15, learner: 15, check: 10 },
+  timeoutMinutes: { architect: 25, tester: 25, reviewer: 25, builder: 40, outsider: 15, learner: 15, improver: 45, check: 10 },
 }
 
 function merge(base, over) {
@@ -55,6 +56,7 @@ export function upgrade(user) {
   return out
 }
 
-export function loadConfig(project) {
-  return merge(DEFAULTS, upgrade(readJson(path.join(project, '.devcrew', 'config.json'), {})))
+// Defaults, then the harness overlay (what devcrew evolve tunes), then the project's own config.
+export function loadConfig(project, { harness = overlay() } = {}) {
+  return merge(merge(DEFAULTS, harness.config), upgrade(readJson(path.join(project, '.devcrew', 'config.json'), {})))
 }

@@ -1,0 +1,3 @@
+{
+  "_about": "Extra prompt guidance per node kind, appended to that node prompt. Keys: spec, split, replan, tests, tests-fix, tests-revise, unit, unit-review, review, acceptance, scenarios, walkthrough, learn."
+}
