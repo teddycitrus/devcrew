@@ -375,6 +375,15 @@ export async function runCampaign(state, deps = {}) {
   const rand = rng(cfg.seed + state.gen * 7919)
   const wtRoot = ensureDir(path.join(dir, 'wt'))
   const over = () => state.spent.usd >= cfg.budgetUsd || state.spent.tokens >= cfg.codexTokens
+  // The held-out check runs two candidates on every held-out task, so new generations stop early enough to
+  // leave that much budget, estimated from the mean cost of the runs so far. The check itself always finishes.
+  const heldoutCount = tasks.filter(t => t.split === 'heldout').length
+  const reserve = () => {
+    const rs = Object.values(state.candidates).flatMap(c => Object.values(c.results ?? {}))
+    const mean = rs.length ? rs.reduce((x, r) => x + r.costUsd, 0) / rs.length : cfg.taskBudgetUsd
+    return 2 * heldoutCount * mean
+  }
+  const noRoomForGeneration = () => over() || state.spent.usd + reserve() >= cfg.budgetUsd
   const runTask = deps.runTask ?? (async (args) => {
     const { drop } = await import('./run.mjs')
     return benchRunTask({ ...args, dropRun: id => drop(id) })
@@ -390,10 +399,10 @@ export async function runCampaign(state, deps = {}) {
     return crew.ask({ node: 'improve', stageDir, cwd: wt, prompt, schema: S.IMPROVE, checks, effort: loadConfig(state.root).effort.improve })
   })
 
-  const evaluate = async (c, wt, ids) => {
+  const evaluate = async (c, wt, ids, { always = false } = {}) => {
     for (const id of ids) {
       if (c.results[id] && !c.results[id].infra) continue
-      if (over()) return false
+      if (!always && over()) return false
       const task = tasks.find(t => t.id === id)
       const runs = []
       for (let k = 0; k < cfg.repeats; k++) {
@@ -448,7 +457,7 @@ export async function runCampaign(state, deps = {}) {
     for (const x of Object.values(state.candidates)) {
       if (x.status === 'proposing') { delete state.candidates[x.id]; state.gen-- }
     }
-    while ((state.gen < cfg.generations || unfinished()) && !over()) {
+    while ((state.gen < cfg.generations && !noRoomForGeneration()) || (unfinished() && !over())) {
       let c = unfinished()
       if (!c) {
         state.gen++
@@ -545,7 +554,7 @@ export async function runCampaign(state, deps = {}) {
         await checkout(state.root, wt, c.commit)
         try {
           say(`Held-out check: ${id} on ${heldout.join(', ')}.`)
-          await evaluate(c, wt, heldout)
+          await evaluate(c, wt, heldout, { always: true })
         } finally { await gitTry(state.root, 'worktree', 'remove', '--force', wt) }
         recordOutcome(c)
       }
@@ -556,7 +565,7 @@ export async function runCampaign(state, deps = {}) {
     const s0 = summarize(state.candidates.c0000, tasks, cfg)
     state.heldout = { best: hb, baseline: h0 }
     state.promotable = state.best !== 'c0000' && sb && s0 && (sb.score > s0.score + 1e-9 || sb.cost < s0.cost * 0.9)
-      && (!heldout.length || (hb && h0 && hb.score >= h0.score - 1e-9))
+      && (!heldout.length || (hb?.complete && h0?.complete && hb.score >= h0.score - 1e-9))
     state.status = 'finished'
     save()
     writeText(path.join(dir, 'INDEX.md'), indexMarkdown(state, tasks, cfg))

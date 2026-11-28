@@ -199,11 +199,14 @@ test('evolve: a flip where a run fell through to another account is confounded, 
   await E.dropCampaign(state.id)
 })
 
-test('evolve: the budget stops new work', { timeout: 120000 }, async () => {
-  const state = await E.startCampaign({ root: fakeRepo(), tasks: fakeBench(), generations: 10, budgetUsd: 4, realRuns: 0, deps: { propose: scriptedImprover([]), runTask: fakeRunTask([]), say: () => {} } })
+test('evolve: the budget stops new generations but leaves room to finish the held-out check', { timeout: 120000 }, async () => {
+  const state = await E.startCampaign({ root: fakeRepo(), tasks: fakeBench(), generations: 10, budgetUsd: 9, realRuns: 0, deps: { propose: scriptedImprover([]), runTask: fakeRunTask([]), say: () => {} } })
   assert.equal(state.status, 'finished')
   assert.ok(state.gen < 10)
-  assert.ok(state.spent.usd >= 4 && state.spent.usd < 8)
+  assert.notEqual(state.best, 'c0000')
+  assert.ok(state.candidates[state.best].results.omega && state.candidates.c0000.results.omega, 'both sides of the held-out check ran')
+  assert.equal(state.heldout.baseline.complete, true)
+  assert.ok(state.spent.usd >= 7 && state.spent.usd < 11, `spent ${state.spent.usd}`)
 })
 
 test('clade counts credit ancestors, and Thompson sampling favors productive lineages', () => {
