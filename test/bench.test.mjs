@@ -63,3 +63,16 @@ test('benchmark runs use only the builder pool, with the first builder on every 
   assert.deepEqual(evalRoster(roster, ['pro']).accounts, [{ id: 'pro', provider: 'claude' }], 'a named list wins, and per-account role limits are dropped')
   assert.throws(() => evalRoster(roster, ['nobody']), /None of the benchmark accounts/)
 })
+
+test('bench: a task id leaks only as a whole word, a hidden line anywhere', () => {
+  const { leakIn } = B
+  const terms = ['wrap', 'calc', 'assert merge([[1, 3]]) == x', 'hidden_test']
+  const ids = ['wrap', 'calc']
+  assert.equal(leakIn('Text that is wrapped by a wrapper, calculated twice.', terms, ids), undefined)
+  assert.equal(leakIn('Special-case the WRAP task.', terms, ids), 'wrap')
+  assert.equal(leakIn('run calc.py first', terms, ids), 'calc')
+  assert.equal(leakIn('wrap', terms, ids), 'wrap')
+  assert.equal(leakIn('  + ASSERT merge([[1, 3]]) == x;', terms, ids), 'assert merge([[1, 3]]) == x')
+  assert.equal(leakIn('read hidden_test_calc.py', ['hidden_test'], ids), 'hidden_test')
+  assert.equal(leakIn('a wrapper', ['wrap']), 'wrap', 'without ids every term counts anywhere')
+})

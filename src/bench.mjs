@@ -53,6 +53,20 @@ export function leakTerms(tasks) {
   return [...terms]
 }
 
+// The first leak term the text contains, or undefined, ignoring case. A term listed in words
+// (the task ids, which can be ordinary words such as wrap) counts only as a whole word, so prose
+// like "wrapped" is not a leak; every other term, such as a hidden check line, counts anywhere.
+export function leakIn(text, terms, words = []) {
+  const lower = String(text).toLowerCase()
+  const whole = new Set(words.map(w => String(w).toLowerCase()))
+  return terms.find(t => {
+    const term = String(t).toLowerCase()
+    if (!whole.has(term)) return lower.includes(term)
+    const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    return new RegExp(`(^|[^a-z0-9_])${escaped}($|[^a-z0-9_])`).test(lower)
+  })
+}
+
 function copyTree(from, to, skip = () => false) {
   if (!fs.existsSync(from)) return
   fs.cpSync(from, to, { recursive: true, filter: src => !skip(src) })

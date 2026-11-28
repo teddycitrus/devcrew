@@ -6,7 +6,7 @@ import { loadRoster } from './accounts.mjs'
 import { createCrew } from './crew.mjs'
 import { Trace, makeAgents, runProcess, resolveCli } from './harness.mjs'
 import { loadOverlay, TUNABLE, STEERABLE } from './overlay.mjs'
-import { loadTasks, leakTerms, runTask as benchRunTask, BENCH_DIR } from './bench.mjs'
+import { loadTasks, leakTerms, leakIn, runTask as benchRunTask, BENCH_DIR } from './bench.mjs'
 import { matches } from './glob.mjs'
 import { git, gitTry, isClean } from './git.mjs'
 import * as S from './schemas.mjs'
@@ -188,7 +188,7 @@ export function minibatchFor(parent, tasks, size) {
 
 // The change must stay inside the tier, leave protected files alone, carry no benchmark content, parse,
 // and (in the code tier) keep the test suite green.
-export async function validateCandidate(wt, { tier, terms, maxPatchLines, testCommand }) {
+export async function validateCandidate(wt, { tier, terms, words = [], maxPatchLines, testCommand }) {
   const allowed = TIERS[tier]
   const status = (await git(wt, 'status', '--porcelain', '--untracked-files=all')).split(/\r?\n/).filter(Boolean)
   const changed = []
@@ -212,8 +212,7 @@ export async function validateCandidate(wt, { tier, terms, maxPatchLines, testCo
   if (added.length + diff.split(/\r?\n/).filter(l => l.startsWith('-') && !l.startsWith('---')).length > maxPatchLines) {
     return { ok: false, reason: `the patch is larger than ${maxPatchLines} lines`, changed }
   }
-  const text = added.join('\n').toLowerCase()
-  const leak = [...terms, 'bench/', 'hidden_test'].find(t => text.includes(String(t).toLowerCase()))
+  const leak = leakIn(added.join('\n'), [...terms, 'bench/', 'hidden_test'], words)
   if (leak) return { ok: false, reason: `the patch names benchmark content (${String(leak).slice(0, 60)})`, changed }
   const problems = loadOverlay(path.join(wt, 'harness')).problems
   if (problems.length) return { ok: false, reason: `the overlay does not load: ${problems.join('; ')}`, changed }
@@ -489,7 +488,7 @@ export async function runCampaign(state, deps = {}) {
           }
           c.intent = answer
           writeJson(path.join(dir, 'candidates', id, 'intent.json'), answer)
-          const v = await validateCandidate(wt, { tier: cfg.tier, terms, maxPatchLines: cfg.maxPatchLines, testCommand: deps.testCommand ?? [...resolveCli('npm'), 'test'] })
+          const v = await validateCandidate(wt, { tier: cfg.tier, terms, words: tasks.map(t => t.id), maxPatchLines: cfg.maxPatchLines, testCommand: deps.testCommand ?? [...resolveCli('npm'), 'test'] })
           if (!v.ok) {
             c.status = 'invalid'
             c.reason = v.reason
