@@ -666,10 +666,9 @@ export async function promote(id, candidateId, { say = print } = {}) {
 // Removes a campaign's worktrees and branches; its history stays.
 export async function dropCampaign(id) {
   const state = loadCampaign(id)
-  for (const c of Object.values(state.candidates)) {
-    await gitTry(state.root, 'worktree', 'remove', '--force', path.join(dirOf(id), 'wt', c.id))
-    if (c.branch) await gitTry(state.root, 'branch', '-D', c.branch)
-  }
+  const wt = path.join(dirOf(id), 'wt')
+  for (const name of fs.existsSync(wt) ? fs.readdirSync(wt) : []) await gitTry(state.root, 'worktree', 'remove', '--force', path.join(wt, name))
+  for (const c of Object.values(state.candidates)) if (c.branch) await gitTry(state.root, 'branch', '-D', c.branch)
   await gitTry(state.root, 'worktree', 'prune')
   state.status = state.status === 'finished' ? 'finished' : 'dropped'
   writeJson(path.join(dirOf(id), 'state.json'), state)
