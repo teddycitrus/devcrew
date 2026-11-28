@@ -135,7 +135,9 @@ async function bench(args) {
   let pass = 0, score = 0, cost = 0
   for (const task of tasks) {
     say(`${task.id} (${task.split})...`)
-    const r = await runTask({ task, harnessRoot: root, budgetUsd: Number.isFinite(args.budgetUsd) ? args.budgetUsd : 3, accounts: args.accounts, dropRun: id => drop(id) })
+    // An explicit -BudgetUsd caps every task, even one with its own budgetUsd.
+    const capped = Number.isFinite(args.budgetUsd) ? { ...task, budgetUsd: args.budgetUsd } : task
+    const r = await runTask({ task: capped, harnessRoot: root, budgetUsd: 3, accounts: args.accounts, dropRun: id => drop(id) })
     say(`  ${r.infra ? `infra failure: ${r.error}` : r.success ? 'pass' : 'fail'}: ${r.checks.filter(c => c.ok).length}/${task.checks.length} hidden checks, $${r.costUsd.toFixed(2)}, ${r.tokens} Codex tokens, ${Math.round(r.ms / 1000)}s, run ${r.runId ?? '-'}`)
     pass += r.success ? 1 : 0
     score += r.fraction
