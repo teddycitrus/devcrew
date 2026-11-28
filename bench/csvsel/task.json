@@ -1,0 +1,13 @@
+{
+  "id": "csvsel",
+  "group": "tables",
+  "split": "search",
+  "budgetUsd": 5,
+  "brief": "Two Python modules, standard library only, without the csv module. csvparse.py has parse(text), which parses CSV text into a list of rows, each a list of strings. Fields are separated by commas and rows by \\n or \\r\\n. A field that starts with a double quote is quoted: it runs to the next lone double quote, and inside it commas, \\r, \\n and a doubled double quote (\"\", meaning one \") are literal. A line break at the very end of the text does not start another row, an empty line in the middle is a row with one empty field, and empty text returns []. parse raises ValueError for an unterminated quoted field, a double quote inside an unquoted field, or anything other than a comma, a line break or the end of the text right after a closing quote. csvsel.py is a CLI built on csvparse: python csvsel.py <file> <columns> [--where <name>=<value>]... reads the UTF-8 file, takes its first row as the header and prints the columns named in <columns> (a comma-separated list of header names, in that order, repeats allowed) for every data row that matches every --where condition (exact string equality; the value is everything after the first =). Output is CSV with \\n line endings, the selected header first and then the matching rows in file order; a field is quoted only when it contains a comma, a double quote, \\r or \\n, with any double quote doubled. Exit codes: 0 on success, even when no row matches; 2 with a message on stderr for bad usage (missing arguments, a --where without =) or a column name in <columns> or --where that is not in the header; 1 with a message on stderr when the file cannot be read, does not parse, is empty, or has a data row whose field count differs from the header's. On an error nothing is printed to stdout.",
+  "checks": [
+    { "name": "csvsel parse", "command": "python -m unittest hidden_test_csvsel.Parse" },
+    { "name": "csvsel parse errors", "command": "python -m unittest hidden_test_csvsel.ParseErrors" },
+    { "name": "csvsel select", "command": "python -m unittest hidden_test_csvsel.Select" },
+    { "name": "csvsel cli errors", "command": "python -m unittest hidden_test_csvsel.CliErrors" }
+  ]
+}

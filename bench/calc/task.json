@@ -1,0 +1,13 @@
+{
+  "id": "calc",
+  "group": "parsing",
+  "split": "search",
+  "budgetUsd": 5,
+  "brief": "A Python module calc.py with evaluate(expr) that evaluates an integer arithmetic expression and returns an int, without eval, exec or ast. Tokens are non-negative decimal integer literals, the operators + - * / % ^ and parentheses; spaces between tokens are ignored. The grammar is: expr = term (('+' | '-') term)*; term = unary (('*' | '/' | '%') unary)*; unary = ('-' | '+') unary | power; power = atom ('^' unary)?; atom = integer | '(' expr ')'. So + - * / % are left associative, ^ is right associative and binds tighter than a unary minus on its left (-2^2 is -4, 2^3^2 is 512), and the right operand of ^ may itself start with a sign (2^-1). / is integer division that truncates toward zero (-7/2 is -3, 7/-2 is -3) and % is the matching remainder, which takes the sign of the left operand (-7%2 is -1, 7%-2 is 1), so (a/b)*b + a%b == a always holds. Division or remainder by zero raises ZeroDivisionError. ^ with a negative exponent raises ValueError. Any malformed input (empty or only spaces, an unknown character, unbalanced parentheses, a missing operand, two numbers in a row) raises ValueError. It is also a CLI: python calc.py '<expr>' prints the result followed by a newline and exits 0; on ValueError or ZeroDivisionError it prints a line starting with 'error: ' to stderr, prints nothing to stdout and exits 1; with no argument or more than one it prints a usage line to stderr and exits 2. Standard library only.",
+  "checks": [
+    { "name": "calc precedence", "command": "python -m unittest hidden_test_calc.Precedence" },
+    { "name": "calc division", "command": "python -m unittest hidden_test_calc.Division" },
+    { "name": "calc errors", "command": "python -m unittest hidden_test_calc.Errors" },
+    { "name": "calc cli", "command": "python -m unittest hidden_test_calc.Cli" }
+  ]
+}

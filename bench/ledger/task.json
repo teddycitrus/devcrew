@@ -1,0 +1,13 @@
+{
+  "id": "ledger",
+  "group": "money",
+  "split": "search",
+  "budgetUsd": 5,
+  "brief": "A Node.js CLI ledger.js that keeps account balances in a JSON file at the path in the LEDGER_FILE environment variable, or ledger.json in the current directory when it is unset; a missing file means there are no accounts yet. An amount is written as one or more digits, optionally followed by a dot and one or two digits (5, 05, 5.5, 12.34), and must be greater than zero; anything else (0, 0.00, -1, 1.234, .5, 5., 1e3, an empty string) is invalid. Balances are kept as integer cents, so 0.1 plus 0.2 is exactly 0.30. An account name is 1 to 32 characters from a to z, 0 to 9 and underscore. Commands: open <name> creates an account with balance 0; deposit <name> <amount>; withdraw <name> <amount>; transfer <from> <to> <amount>, where from and to must differ; balance <name> prints the balance with exactly two decimals (12.30, 0.05, 1000.00) and a newline; list prints one line per account, name, a space and its balance in the same format, sorted by name, and nothing when there are no accounts. Commands that change state print nothing on success and exit 0. Every error prints one line to stderr, nothing to stdout, and exits with 2 for bad usage (no or unknown command, wrong number of arguments, an invalid name or amount, a transfer to the same account), 3 for an account that does not exist, 4 for opening an account that already exists, and 5 for a withdraw or transfer larger than the balance. Usage errors are checked first, then accounts, then funds. A command that fails leaves the file exactly as it was, and a failed command on a missing file does not create it. No dependencies.",
+  "checks": [
+    { "name": "ledger basics", "command": "node hidden_test_ledger.js basics" },
+    { "name": "ledger amounts", "command": "node hidden_test_ledger.js amounts" },
+    { "name": "ledger errors", "command": "node hidden_test_ledger.js errors" },
+    { "name": "ledger atomic", "command": "node hidden_test_ledger.js atomic" }
+  ]
+}

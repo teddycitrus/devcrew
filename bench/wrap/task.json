@@ -1,0 +1,13 @@
+{
+  "id": "wrap",
+  "group": "layout",
+  "split": "heldout",
+  "budgetUsd": 5,
+  "brief": "A Node.js CommonJS module wrap.js exporting wrap(text, width). Line breaks in the input are \n or \r\n. Paragraphs are separated by one or more blank lines (lines that are empty or contain only spaces and tabs); in the output they are joined with exactly one empty line between them, and blank lines before the first paragraph or after the last are dropped. Within a paragraph, words are maximal runs of characters other than spaces, tabs and line breaks. Lines are filled greedily: a line holds as many of the next words as fit within width characters, separated by single spaces. A word longer than width is cut into pieces of exactly width characters, the last piece possibly shorter; the first piece starts a new line (unless the current line is empty) and each later piece starts its own line, and the following word may join the last piece's line if it fits. Length is the JavaScript string length. Output lines are joined with \n and have no trailing spaces, the result has no trailing newline, and text with no words returns an empty string. width must be an integer of at least 1, otherwise wrap throws a RangeError; text that is not a string throws a TypeError. No dependencies.",
+  "checks": [
+    { "name": "wrap fill", "command": "node hidden_test_wrap.js fill" },
+    { "name": "wrap long words", "command": "node hidden_test_wrap.js long" },
+    { "name": "wrap paragraphs", "command": "node hidden_test_wrap.js paragraphs" },
+    { "name": "wrap errors", "command": "node hidden_test_wrap.js errors" }
+  ]
+}
