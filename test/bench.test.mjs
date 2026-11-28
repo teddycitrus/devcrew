@@ -3,14 +3,15 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { tmpDir } from './tmp.mjs'
 
-process.env.DEVCREW_HOME ??= fs.mkdtempSync(path.join(os.tmpdir(), 'devcrew-bench-home-'))
+process.env.DEVCREW_HOME ??= tmpDir('devcrew-bench-home')
 const B = await import('../src/bench.mjs')
 const { provenanceFromTrace } = B
 const { readText } = await import('../src/util.mjs')
 
 test('bench: provenance comes from the trace, and a missing or broken trace gives none', () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'devcrew-trace-'))
+  const dir = tmpDir('devcrew-trace')
   const file = path.join(dir, 'trace.jsonl')
   const lines = [
     { node: 'spec', agent: 'claude-max', attempt: 1, ok: true, ms: 10, costUsd: 0.2 },

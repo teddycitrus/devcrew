@@ -4,11 +4,12 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { execFileSync } from 'node:child_process'
+import { tmpDir } from './tmp.mjs'
 
 // End to end on real temporary git repositories. Only the model calls are faked; the graph,
 // worktrees, checks, scope, gate, merges, resume, budget, learning edge and ship run for real.
 
-const home = fs.mkdtempSync(path.join(os.tmpdir(), 'devcrew-home-'))
+const home = tmpDir('devcrew-home')
 process.env.DEVCREW_HOME = home
 // Usage limits are remembered across runs; each test starts with none.
 beforeEach(() => fs.rmSync(path.join(home, 'usage.json'), { force: true }))
@@ -204,7 +205,7 @@ function anyAgents(calls, { limited = [], denied = [], ...opts } = {}) {
   return { prompts: inner.prompts, codex: serve('codex'), claude: serve('claude'), devin: serve('devin'), command: serve('command') }
 }
 
-const freshProject = () => fs.mkdtempSync(path.join(os.tmpdir(), 'devcrew-proj-'))
+const freshProject = () => tmpDir('devcrew-proj')
 // A project whose config carries its own accounts and roles.
 const crewProject = (accounts, roles) => {
   const project = freshProject()

@@ -3,8 +3,9 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { tmpDir } from './tmp.mjs'
 
-const home = fs.mkdtempSync(path.join(os.tmpdir(), 'devcrew-acct-'))
+const home = tmpDir('devcrew-acct')
 process.env.DEVCREW_HOME = home
 beforeEach(() => {
   for (const f of ['usage.json', 'accounts.json']) fs.rmSync(path.join(home, f), { force: true })
@@ -112,7 +113,7 @@ test('reset times with a month and day, as weekly limits give them', () => {
 })
 
 test('detect finds Codex, every Claude config folder and Devin, reading plans but no tokens', () => {
-  const fake = fs.mkdtempSync(path.join(os.tmpdir(), 'devcrew-detect-'))
+  const fake = tmpDir('devcrew-detect')
   const appData = path.join(fake, 'AppData')
   const claims = Buffer.from(JSON.stringify({ 'https://api.openai.com/auth': { chatgpt_plan_type: 'plus' } })).toString('base64url')
   fs.mkdirSync(path.join(fake, '.codex'))
@@ -243,7 +244,7 @@ test('text answers are pulled out of prose and checked against the schema', () =
 })
 
 test('a command account runs any CLI, and an answer that misses the schema is sent back once', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'devcrew-cmd-'))
+  const dir = tmpDir('devcrew-cmd')
   const script = path.join(dir, 'agent.mjs')
   // A stand-in agent CLI: a wrong answer first, the right one once told what was wrong.
   fs.writeFileSync(script, [
@@ -359,7 +360,7 @@ test('crew: a roles list is the pool; avoid reorders only inside it, and others 
 })
 
 test('a text agent whose tool call is refused fails at once with the denial, for the crew to move on', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'devcrew-deny-'))
+  const dir = tmpDir('devcrew-deny')
   const script = path.join(dir, 'agent.mjs')
   fs.writeFileSync(script, 'console.error("Devin: rejected a tool call that requires confirmation (npm test)"); console.log("I could not run the tests."); process.exit(1)')
   const agents = makeAgents({ cfg: { globalInstructions: 'keep' }, trace: new Trace(dir) })

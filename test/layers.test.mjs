@@ -8,6 +8,7 @@ import { rollbackRateFor } from '../src/memory.mjs'
 import { gate } from '../src/gate.mjs'
 import { summarizeTrace, formatTraceSummary } from '../src/report.mjs'
 import * as P from '../src/prompts.mjs'
+import { tmpDir } from './tmp.mjs'
 
 const red = (output, extra = {}) => ({ command: 'python -m pytest tests/test_x.py', ok: false, code: 1, output, ...extra })
 const unit = (id, extra = {}) => ({ id, goal: `do ${id}`, lens: `${id} lens`, lane: 'contained', owns: [`src/${id}.py`], depends_on: [], checks: [{ name: id, command: `python tests/test_${id}.py` }], handoff: '', ...extra })
@@ -205,7 +206,7 @@ test('e: Codex subagent tokens are metered from its session files', async () => 
   const fs = await import('node:fs')
   const os = await import('node:os')
   const path = await import('node:path')
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-sessions-'))
+  const root = tmpDir('codex-sessions')
   const day = path.join(root, '2026', '11', '27')
   fs.mkdirSync(day, { recursive: true })
   const meta = (id, parent) => JSON.stringify({ type: 'session_meta', payload: { id, source: parent ? { subagent: { thread_spawn: { parent_thread_id: parent } } } : 'exec' } })
@@ -223,7 +224,7 @@ test('a PowerShell check that reads $LASTEXITCODE decides its own result, like s
   const { default: fs } = await import('node:fs')
   const { default: os } = await import('node:os')
   const { default: path } = await import('node:path')
-  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'devcrew-check-'))
+  const cwd = tmpDir('devcrew-check')
   const run = command => runCheck(cwd, { command }, { scratchDir: cwd, timeoutMs: 60000 })
   assert.equal((await run('node -e "process.exit(2)" 2>$null; if ($LASTEXITCODE -ne 2) { exit 1 }')).ok, true, 'exits 2 as the check expects')
   assert.equal((await run('node -e "process.exit(0)"; if ($LASTEXITCODE -ne 2) { exit 1 }')).ok, false)
@@ -257,7 +258,7 @@ test('nodes run on devcrew\'s own rules and the project\'s CLAUDE.md, not the gl
   const { default: fs } = await import('node:fs')
   const { default: os } = await import('node:os')
   const { default: path } = await import('node:path')
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'devcrew-rules-'))
+  const dir = tmpDir('devcrew-rules')
   fs.writeFileSync(path.join(dir, 'CLAUDE.md'), 'Indent with tabs.')
   const claude = nodeRules(dir)
   assert.match(claude, /Requirements come only from the brief/)

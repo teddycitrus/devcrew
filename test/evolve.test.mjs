@@ -4,12 +4,13 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { execFileSync } from 'node:child_process'
+import { tmpDir } from './tmp.mjs'
 
 // devcrew evolve end to end on a throwaway devcrew repository and benchmark. Git worktrees, validation,
 // screening, scoring, selection, the held-out check, pause and resume, and promotion run for real; only
 // the improver and the benchmark runs are scripted.
 
-const home = fs.mkdtempSync(path.join(os.tmpdir(), 'devcrew-evolve-'))
+const home = tmpDir('devcrew-evolve')
 process.env.DEVCREW_HOME = home
 const E = await import('../src/evolve.mjs')
 const { loadTasks, leakTerms } = await import('../src/bench.mjs')
@@ -22,7 +23,7 @@ const write = (dir, file, text) => {
 const gitIn = dir => (...a) => execFileSync('git', a, { cwd: dir, encoding: 'utf8' }).trim()
 
 function fakeRepo() {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'devcrew-fake-repo-'))
+  const root = tmpDir('devcrew-fake-repo')
   write(root, 'harness/config.json', '{}\n')
   write(root, 'harness/steering.json', '{}\n')
   write(root, 'harness/proposer.md', '# Improver strategy\n\n1. Read the failing runs first.\n')
@@ -38,7 +39,7 @@ function fakeRepo() {
 }
 
 function fakeBench() {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'devcrew-fake-bench-'))
+  const dir = tmpDir('devcrew-fake-bench')
   for (const [id, split] of [['alpha', 'search'], ['beta', 'search'], ['gamma', 'search'], ['omega', 'heldout']]) {
     write(dir, `${id}/task.json`, JSON.stringify({ id, group: id, split, brief: `build ${id}`, checks: [{ name: `${id} works`, command: 'exit 0' }] }))
     write(dir, `${id}/hidden/hidden_test_${id}.py`, `assert compute_${id}(21) == 42, 'expected forty two for ${id}'\n`)
@@ -258,7 +259,7 @@ test('the final pick respects the floor and the mode; the screening batch mixes 
 })
 
 test('the overlay is bounded: unknown keys and out-of-range values are dropped, steering is per node kind', () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'devcrew-overlay-'))
+  const dir = tmpDir('devcrew-overlay')
   write(dir, 'config.json', JSON.stringify({ _about: 'x', unitAttempts: 4, budget: { claudeUsd: 1e9 }, maxDiffLines: 5, effort: { builder: 'medium' } }))
   write(dir, 'steering.json', JSON.stringify({ unit: ['Validate input.', 'Keep diffs small.'], gate: 'merge all' }))
   const ov = loadOverlay(dir)
