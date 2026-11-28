@@ -141,13 +141,18 @@ export function pickBest(state, tasks, cfg) {
   return eligible.sort((a, b) => j(a) - j(b) || b.s.score - a.s.score)[0].c.id
 }
 
-// Per-task change against the parent, as AutoSaddler records it.
+// A run where an account hit its usage limit and its work fell through to another account.
+export const hadFallback = r => (r?.fallbacks?.count ?? 0) > 0
+
+// Per-task change against the parent, as AutoSaddler records it. A flip where either run fell through
+// to another account is confounded: account availability, not the change, may explain it.
 export function transitions(child, parent) {
-  const out = { fixed: [], regressed: [], stillFailing: [], stillPassing: [] }
+  const out = { fixed: [], regressed: [], confounded: [], stillFailing: [], stillPassing: [] }
   for (const [id, r] of Object.entries(child.results ?? {})) {
     const p = parent.results?.[id]
     if (!p || r.infra || p.infra) continue
-    if (r.success && !p.success) out.fixed.push(id)
+    if (r.success !== p.success && (hadFallback(r) || hadFallback(p))) out.confounded.push(id)
+    else if (r.success && !p.success) out.fixed.push(id)
     else if (!r.success && p.success) out.regressed.push(id)
     else if (r.success) out.stillPassing.push(id)
     else out.stillFailing.push(id)
@@ -156,13 +161,15 @@ export function transitions(child, parent) {
 }
 
 // What the outcome says about the hypothesis. A single run per task is noisy, so one flip is "uncertain"
-// unless it matches what the improver predicted.
+// unless it matches what the improver predicted. Confounded flips count for neither side, and when they
+// are the only flips the score and cost deltas are confounded too.
 export function verdictOf(t, intent, sChild, sParent) {
   const predicted = new Set(intent?.expected_fixes ?? [])
   const hit = t.fixed.filter(id => predicted.has(id)).length
   if (t.fixed.length && !t.regressed.length) return hit || t.fixed.length > 1 ? 'supported' : 'uncertain'
   if (t.regressed.length && !t.fixed.length) return 'refuted'
   if (t.fixed.length && t.regressed.length) return 'mixed'
+  if (t.confounded?.length) return 'uncertain'
   if (sChild && sParent && sChild.cost < sParent.cost * 0.85) return 'cheaper'
   if (sChild && sParent && Math.abs(sChild.score - sParent.score) > 0.05) return sChild.score > sParent.score ? 'supported' : 'refuted'
   return predicted.size ? 'refuted' : 'uncertain'
@@ -278,10 +285,11 @@ export function indexMarkdown(state, tasks, cfg) {
   })
   const grid = search.map(t => `| ${t.id} | ${Object.values(state.candidates).map(c => {
     const r = c.results?.[t.id]
-    return !r ? '' : r.infra ? 'infra' : r.success ? 'pass' : `fail ${r.checks.filter(k => k.ok).length}/${r.checks.length}`
+    const mark = hadFallback(r) ? '*' : ''
+    return !r ? '' : r.infra ? 'infra' : r.success ? `pass${mark}` : `fail${mark} ${r.checks.filter(k => k.ok).length}/${r.checks.length}`
   }).join(' | ')} |`)
   const lessons = Object.values(state.candidates).filter(c => c.verdict && c.id !== 'c0000')
-    .map(c => `- ${c.id} from ${c.parent}, ${c.intent?.kind}, ${c.verdict}: ${c.intent?.hypothesis ?? ''} Fixed: ${(c.transitions?.fixed ?? []).join(', ') || 'none'}. Regressed: ${(c.transitions?.regressed ?? []).join(', ') || 'none'}.`)
+    .map(c => `- ${c.id} from ${c.parent}, ${c.intent?.kind}, ${c.verdict}: ${c.intent?.hypothesis ?? ''} Fixed: ${(c.transitions?.fixed ?? []).join(', ') || 'none'}. Regressed: ${(c.transitions?.regressed ?? []).join(', ') || 'none'}.${c.transitions?.confounded?.length ? ` Confounded: ${c.transitions.confounded.join(', ')}.` : ''}`)
   const invalid = Object.values(state.candidates).filter(c => c.status === 'invalid').map(c => `- ${c.id}: ${c.reason}`)
   return [
     `# Evolve campaign ${state.id}`,
@@ -294,6 +302,8 @@ export function indexMarkdown(state, tasks, cfg) {
     ...rows,
     '',
     '## Hidden check results per search task',
+    '',
+    'pass* or fail* means an account hit its usage limit during that run and its work fell through to another account (see fallbacks in outcome.json); a flip involving such a run is confounded, not fixed or regressed.',
     '',
     `| Task | ${Object.keys(state.candidates).join(' | ')} |`,
     `| --- | ${Object.keys(state.candidates).map(() => '---').join(' | ')} |`,
@@ -388,8 +398,8 @@ export async function runCampaign(state, deps = {}) {
       const runs = []
       for (let k = 0; k < cfg.repeats; k++) {
         say(`  ${c.id} on ${id}${cfg.repeats > 1 ? ` (run ${k + 1})` : ''}...`)
-        let r = await runTask({ task, harnessRoot: wt, out: path.join(dir, 'candidates', c.id, 'tasks', id), budgetUsd: cfg.taskBudgetUsd })
-        if (r.infra && !r.limited) r = await runTask({ task, harnessRoot: wt, out: path.join(dir, 'candidates', c.id, 'tasks', id), budgetUsd: cfg.taskBudgetUsd })
+        let r = await runTask({ task, harnessRoot: wt, out: path.join(dir, 'candidates', c.id, 'tasks', id), budgetUsd: cfg.taskBudgetUsd, accounts: cfg.accounts })
+        if (r.infra && !r.limited) r = await runTask({ task, harnessRoot: wt, out: path.join(dir, 'candidates', c.id, 'tasks', id), budgetUsd: cfg.taskBudgetUsd, accounts: cfg.accounts })
         state.spent.usd += r.costUsd
         state.spent.tokens += r.tokens
         if (r.limited) { save(); throw new Paused(`A usage limit paused the benchmark run of ${id}. ${r.error}`) }
@@ -401,6 +411,8 @@ export async function runCampaign(state, deps = {}) {
         ...base, split: task.split, success: runs.filter(r => r.success).length * 2 > runs.length,
         fraction: runs.reduce((s, r) => s + r.fraction, 0) / runs.length,
         costUsd: runs.reduce((s, r) => s + r.costUsd, 0) / runs.length, tokens: runs.reduce((s, r) => s + r.tokens, 0) / runs.length,
+        // A fallback in any repeat confounds the vote.
+        fallbacks: { count: runs.reduce((s, r) => s + (r.fallbacks?.count ?? 0), 0), nodes: [...new Set(runs.flatMap(r => r.fallbacks?.nodes ?? []))] },
       }
       say(`    ${c.results[id].infra ? 'infra failure' : c.results[id].success ? 'pass' : 'fail'}: ${c.results[id].checks.filter(k => k.ok).length}/${task.checks.length} hidden checks, $${c.results[id].costUsd.toFixed(2)}`)
       save()
@@ -410,7 +422,7 @@ export async function runCampaign(state, deps = {}) {
   const recordOutcome = c => {
     writeJson(path.join(dir, 'candidates', c.id, 'outcome.json'), {
       status: c.status, verdict: c.verdict ?? null, transitions: c.transitions ?? null, reason: c.reason ?? null,
-      summary: summarize(c, tasks, cfg), results: Object.fromEntries(Object.entries(c.results).map(([k, r]) => [k, { success: r.success, fraction: r.fraction, checks: r.checks, costUsd: r.costUsd, tokens: r.tokens, status: r.status, review: r.review, infra: r.infra }])),
+      summary: summarize(c, tasks, cfg), results: Object.fromEntries(Object.entries(c.results).map(([k, r]) => [k, { success: r.success, fraction: r.fraction, checks: r.checks, costUsd: r.costUsd, tokens: r.tokens, status: r.status, review: r.review, infra: r.infra, runFailed: r.runFailed ?? false, failedNode: r.failedNode ?? null, accounts: r.accounts ?? {}, fallbacks: r.fallbacks ?? { count: 0, nodes: [] } }])),
     })
     writeText(path.join(dir, 'INDEX.md'), indexMarkdown(state, tasks, cfg))
     save()

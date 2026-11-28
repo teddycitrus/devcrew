@@ -186,13 +186,18 @@ function fakeAgents(calls, opts = {}) {
 }
 
 // The same scripted answers served by any provider and any account, for crews other than the default.
-// Each call is recorded as { provider, account, node }; accounts in `limited` hit their limit on every call.
-function anyAgents(calls, { limited = [], ...opts } = {}) {
+// Each call is recorded as { provider, account, node }; accounts in `limited` hit their limit on every call,
+// and accounts in `denied` refuse a tool call on every unit, as Devin's smart mode does headless.
+function anyAgents(calls, { limited = [], denied = [], ...opts } = {}) {
   const inner = fakeAgents([], opts)
   const codexLike = /^(spec|split|tests|tests-fix|tests-revise|review|replan|unit-review:)/
   const serve = provider => async a => {
     calls.push({ provider, account: a.account, node: a.node })
     if (limited.includes(a.account)) throw new AgentError(`${a.account} hit its usage limit at ${a.node}: You have hit your usage limit.`, a.cwd, { limited: true })
+    if (denied.includes(a.account) && a.node.startsWith('unit:')) {
+      const denials = ['Devin: rejected a tool call that requires confirmation (Bash: node test/double.test.js)']
+      throw new AgentError(`${a.account} failed at ${a.node} (exit 1): ${denials[0]}`, a.cwd, { kind: 'denied', denials })
+    }
     const r = codexLike.test(a.node) ? await inner.codexWork(a) : await inner.claude({ ...a, account: 'any' })
     return provider === 'codex' ? { ...r, tokens: 100 } : { answer: r.answer, sessionId: r.sessionId, costUsd: 0.01, turns: 2 }
   }
@@ -200,6 +205,13 @@ function anyAgents(calls, { limited = [], ...opts } = {}) {
 }
 
 const freshProject = () => fs.mkdtempSync(path.join(os.tmpdir(), 'devcrew-proj-'))
+// A project whose config carries its own accounts and roles.
+const crewProject = (accounts, roles) => {
+  const project = freshProject()
+  write(project, '.devcrew/config.json', JSON.stringify({ accounts, roles }))
+  for (const a of [['init', '-q'], ['add', '-A'], ['commit', '-q', '-m', 'config']]) execFileSync('git', a, { cwd: project })
+  return project
+}
 // A project whose config pauses on a Codex limit instead of falling back to Max.
 const pausingProject = () => {
   const project = freshProject()
@@ -536,4 +548,46 @@ test('ten accounts of four providers share one run: roles by strength and plan, 
   const report = fs.readFileSync(path.join(home, 'runs', state.runId, 'report.md'), 'utf8')
   assert.match(report, /\| Unit \| Lane \| Status \| Built by \|/)
   assert.match(report, /## Crew[\s\S]*\| Codex \(codex-2\) \| codex \| 1 \|[^\n]*hit its usage limit/)
+})
+
+test('a builder that refuses a tool call hands the unit to the next builder, and the run finishes', { timeout: 300000 }, async () => {
+  const accounts = [
+    { id: 'codex', provider: 'codex', plan: 'plus' },
+    { id: 'max', provider: 'claude', plan: 'max' },
+    { id: 'devin', provider: 'devin', plan: 'max', weight: 3 },
+  ]
+  const project = crewProject(accounts, { builder: ['devin', 'max'] })
+  const calls = []
+  const state = await newRun({ project, brief: 'Build a doubling CLI', agents: anyAgents(calls, { denied: ['devin'] }), interactive: false })
+  assert.equal(state.status, 'awaiting-approval')
+  assert.equal(state.units.double.status, 'merged')
+  assert.equal(state.units.cli.status, 'merged')
+  const by = node => calls.filter(c => c.node === node).map(c => c.account)
+  assert.deepEqual(by('unit:double'), ['devin', 'max'], 'the refusal moved the unit to the next builder')
+  assert.equal(by('unit:cli')[0], 'max', 'Devin goes last for units for the rest of the run')
+  assert.equal(state.unitStates.double.account, 'max')
+  const trace = fs.readFileSync(path.join(home, 'runs', state.runId, 'trace.jsonl'), 'utf8').trim().split(/\r?\n/).map(l => JSON.parse(l))
+  const fell = trace.find(e => e.node === 'devin-fallback')
+  assert.equal(fell.at, 'unit:double')
+  assert.equal(fell.to, 'max')
+  assert.match(fell.reason, /rejected a tool call that requires confirmation/)
+  const usageFile = path.join(home, 'usage.json')
+  const usage = fs.existsSync(usageFile) ? JSON.parse(fs.readFileSync(usageFile, 'utf8')) : {}
+  assert.equal(usage.devin, undefined, 'a refusal is not remembered as a limit')
+})
+
+test('tester and reviewer lists are whitelists: with Codex down, Max tests and reviews, never Devin', { timeout: 300000 }, async () => {
+  const accounts = [
+    { id: 'codex', provider: 'codex', plan: 'plus' },
+    { id: 'max', provider: 'claude', plan: 'max' },
+    { id: 'devin', provider: 'devin', plan: 'max' },
+  ]
+  const project = crewProject(accounts, { tester: ['codex', 'max'], reviewer: ['codex', 'max'], builder: ['max'] })
+  const calls = []
+  const state = await newRun({ project, brief: 'Build a doubling CLI', agents: anyAgents(calls, { limited: ['codex'] }), interactive: false })
+  assert.equal(state.status, 'awaiting-approval')
+  const judged = calls.filter(c => /^(tests|review|unit-review:)/.test(c.node))
+  assert.ok(judged.length, 'tests and reviews ran')
+  assert.ok(!judged.some(c => c.account === 'devin'), `no test or review on Devin: ${judged.map(c => `${c.node}@${c.account}`)}`)
+  assert.deepEqual(calls.filter(c => c.node === 'tests').map(c => c.account), ['codex', 'max'])
 })

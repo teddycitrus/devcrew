@@ -128,7 +128,10 @@ export function clearLimit(accountId) {
 }
 
 // When a usage limit resets, read from the provider's message: "resets 12:20pm", "try again at 3:05 PM",
-// "in 2 hours 10 minutes". Without one, an hour.
+// "in 2 hours 10 minutes", "resets Dec 3, 7pm", "try again on December 3 at 7pm". Without one, an hour.
+const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec']
+const hourOf = (h, ampm) => (ampm ? (Number(h) % 12) + (ampm.toLowerCase() === 'pm' ? 12 : 0) : Number(h))
+
 export function resetTime(message, now = new Date()) {
   const text = String(message ?? '')
   const rel = text.match(/\bin\s+((?:\d+\s*(?:days?|d|hours?|hrs?|h|minutes?|mins?|m)\b[\s,and]*)+)/i)
@@ -139,12 +142,18 @@ export function resetTime(message, now = new Date()) {
     }
     if (ms) return new Date(now.getTime() + ms)
   }
+  // A date with an optional time; a date more than a day past means next year.
+  const day = text.match(/\b(?:resets?|again)\s+(?:on\s+)?(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?\b(?:,?\s*(?:at\s+)?(?:(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b|(\d{1,2}):(\d{2})\b))?/i)
+  if (day && Number(day[2]) >= 1 && Number(day[2]) <= 31) {
+    const [h, m] = day[3] ? [hourOf(day[3], day[5]), day[4]] : day[6] ? [Number(day[6]), day[7]] : [0, 0]
+    const t = new Date(now.getFullYear(), MONTHS.indexOf(day[1].toLowerCase()), Number(day[2]), h, Number(m ?? 0), 0, 0)
+    if (now - t > 864e5) t.setFullYear(t.getFullYear() + 1)
+    return t
+  }
   const at = text.match(/\b(?:resets?|again)\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b/i)
   if (at) {
-    let h = Number(at[1]) % 12
-    if (at[3].toLowerCase() === 'pm') h += 12
     const t = new Date(now)
-    t.setHours(h, Number(at[2] ?? 0), 0, 0)
+    t.setHours(hourOf(at[1], at[3]), Number(at[2] ?? 0), 0, 0)
     if (t <= now) t.setDate(t.getDate() + 1)
     return t
   }
@@ -164,7 +173,7 @@ export function score(account, role, { usage = {}, now = new Date() } = {}) {
 }
 
 // Accounts for a role, best first. An explicit roles list leads; every other account that may take
-// the role follows by score, so a limit on one always has somewhere to go.
+// the role follows by score. The crew draws from rolePool and reaches the rest only when the pool is out.
 export function rank(roster, role, opts = {}) {
   const pinned = (roster.roles?.[role] ?? []).map(id => roster.accounts.find(a => a.id === id)).filter(Boolean)
   // The default crew keeps v2's exact fallbacks: only the accounts its roles list names.
@@ -175,12 +184,18 @@ export function rank(roster, role, opts = {}) {
   return [...pinned, ...rest]
 }
 
+// The accounts a role draws from: the ones its roles list names, in that order, or every ranked account.
+export function rolePool(roster, role, opts = {}) {
+  const named = new Set(roster.roles?.[role] ?? [])
+  const ranked = rank(roster, role, opts)
+  return named.size ? ranked.filter(a => named.has(a.id) && (!a.roles || a.roles.includes(role))) : ranked
+}
+
 // Builders work in parallel across accounts. A roles list for builder is the pool; without one, an
 // account joins when it scores at least half of the best builder. The rest only cover limits.
 export function builderPool(roster, opts = {}) {
+  if (roster.roles?.builder?.length) return rolePool(roster, 'builder', opts)
   const ranked = rank(roster, 'builder', opts)
-  const named = new Set(roster.roles?.builder ?? [])
-  if (named.size) return ranked.filter(a => named.has(a.id))
   const best = Math.max(0, ...ranked.map(a => score(a, 'builder', opts)))
   return ranked.filter(a => score(a, 'builder', opts) >= best / 2)
 }

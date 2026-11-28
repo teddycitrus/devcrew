@@ -1,0 +1,64 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+
+process.env.DEVCREW_HOME ??= fs.mkdtempSync(path.join(os.tmpdir(), 'devcrew-bench-home-'))
+const B = await import('../src/bench.mjs')
+const { provenanceFromTrace } = B
+const { readText } = await import('../src/util.mjs')
+
+test('bench: provenance comes from the trace, and a missing or broken trace gives none', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'devcrew-trace-'))
+  const file = path.join(dir, 'trace.jsonl')
+  const lines = [
+    { node: 'spec', agent: 'claude-max', attempt: 1, ok: true, ms: 10, costUsd: 0.2 },
+    { event: 'usage', node: 'spec', costUsd: 0.2, tokens: 0 },
+    { node: 'unit:core', agent: 'codex', attempt: 1, ok: false, ms: 5, tokens: 10 },
+    { node: 'codex-fallback', at: 'unit:core', account: 'codex', to: 'claude-max', reason: 'codex hit its usage limit' },
+    { node: 'unit:core', agent: 'claude-max', attempt: 1, ok: true, ms: 8, costUsd: 0.1 },
+    { node: 'codex-fallback', at: 'unit:core', account: 'codex', to: null, reason: 'again' },
+  ]
+  fs.writeFileSync(file, `${lines.map(l => JSON.stringify(l)).join('\n')}\n{"node": "review", "agent": "co\n`)
+  assert.deepEqual(provenanceFromTrace(readText(file)), {
+    accounts: { spec: 'claude-max', 'unit:core': 'claude-max' },
+    fallbacks: { count: 2, nodes: ['unit:core'] },
+  })
+  const empty = { accounts: {}, fallbacks: { count: 0, nodes: [] } }
+  assert.deepEqual(provenanceFromTrace(readText(path.join(dir, 'missing.jsonl'))), empty)
+  assert.deepEqual(provenanceFromTrace('not json\n[1,2]\nnull\n'), empty)
+  assert.deepEqual(provenanceFromTrace(undefined), empty)
+})
+
+test('bench: success needs every hidden check and a finished run; a failed run keeps half credit', () => {
+  const { scoreRun } = B
+  const green = [{ name: 'a', ok: true }, { name: 'b', ok: true }]
+  const half = [{ name: 'a', ok: true }, { name: 'b', ok: false }]
+  assert.deepEqual(scoreRun({ checks: green, total: 2, state: { status: 'awaiting-approval' } }), { fraction: 1, success: true })
+  assert.deepEqual(scoreRun({ checks: green, total: 2, state: { status: 'shipped' } }), { fraction: 1, success: true })
+  const trace = [
+    { node: '02-acceptance', event: 'error', error: 'acceptance flaked' },
+    { node: '05-review-1', event: 'error', error: 'codex failed at review (exit 1)' },
+  ].map(l => JSON.stringify(l)).join('\n')
+  const died = scoreRun({ checks: green, total: 2, state: { status: 'failed', error: 'codex failed at review (exit 1)' }, traceText: trace })
+  assert.deepEqual(died, { fraction: 0.5, success: false, runFailed: true, failedNode: '05-review-1' })
+  assert.equal(scoreRun({ checks: half, total: 2, state: { status: 'failed', error: 'plan invalid' }, traceText: trace }).failedNode, null, 'an error from outside a node names none')
+  assert.equal(scoreRun({ checks: half, total: 2, state: { status: 'running' } }).fraction, 0.25, 'a killed run never finished')
+  assert.equal(scoreRun({ checks: green, total: 2, state: { status: 'failed', paused: 'limit' } }).runFailed, undefined, 'a paused run is infra, not a harness failure')
+})
+
+test('benchmark runs use only the builder pool, with the first builder on every other role', async () => {
+  const { evalRoster } = await import('../src/bench.mjs')
+  const roster = {
+    accounts: [{ id: 'codex', provider: 'codex' }, { id: 'max', provider: 'claude', roles: null }, { id: 'pro', provider: 'claude', roles: ['outsider'] }, { id: 'devin', provider: 'devin' }],
+    roles: { builder: ['max', 'devin'], tester: ['codex', 'max'] },
+  }
+  const r = evalRoster(roster)
+  assert.deepEqual(r.accounts.map(a => a.id), ['max', 'devin'])
+  assert.deepEqual(r.roles.builder, ['max', 'devin'])
+  assert.deepEqual(r.roles.tester, ['max'])
+  assert.deepEqual(r.roles.reviewer, ['max'])
+  assert.deepEqual(evalRoster(roster, ['pro']).accounts, [{ id: 'pro', provider: 'claude' }], 'a named list wins, and per-account role limits are dropped')
+  assert.throws(() => evalRoster(roster, ['nobody']), /None of the benchmark accounts/)
+})

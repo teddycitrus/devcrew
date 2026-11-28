@@ -23,6 +23,8 @@ param(
 
     [switch]$Promote,
 
+    [string[]]$Accounts,
+
     [ValidateSet('codex', 'claude', 'claude2')]
     [string]$Session,
 
@@ -95,6 +97,7 @@ if ($Mode -in 'new', 'resume', 'trace', 'ship', 'drop', 'runs', 'accounts', 'evo
     if ($Tier) { $nodeArgs += @('--tier', $Tier) }
     if ($EvolveMode) { $nodeArgs += @('--mode', $EvolveMode) }
     if ($Promote) { $nodeArgs += '--promote' }
+    if ($Accounts) { $nodeArgs += @('--accounts', ($Accounts -join ',')) }
     & node @nodeArgs
     exit $LASTEXITCODE
 }

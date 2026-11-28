@@ -99,6 +99,18 @@ test('reset times are read from provider messages', () => {
   assert.equal(A.resetTime('quota exceeded', now).getTime() - now.getTime(), 36e5, 'an hour when nothing says')
 })
 
+test('reset times with a month and day, as weekly limits give them', () => {
+  const now = new Date(2026, 10, 27, 10, 0, 0)
+  const parts = d => [d.getFullYear(), d.getMonth(), d.getDate(), d.getHours(), d.getMinutes()]
+  assert.deepEqual(parts(A.resetTime("You've hit your weekly limit, resets Dec 3, 7pm (America/Toronto)", now)), [2026, 11, 3, 19, 0])
+  assert.deepEqual(parts(A.resetTime('Weekly limit reached. resets Dec 3 at 7:30 PM', now)), [2026, 11, 3, 19, 30])
+  assert.deepEqual(parts(A.resetTime('Usage limit reached. Try again on December 3 at 7pm.', now)), [2026, 11, 3, 19, 0])
+  assert.deepEqual(parts(A.resetTime('resets Nov 2, 9am', now)), [2027, 10, 2, 9, 0], 'a date already past means next year')
+  assert.deepEqual(parts(A.resetTime('resets Dec 3', now)), [2026, 11, 3, 0, 0], 'a date without a time starts that day')
+  assert.deepEqual(parts(A.resetTime('resets Jan 5, 12am', now)), [2027, 0, 5, 0, 0], 'the year rolls over')
+  assert.equal(A.resetTime('resets 12:20pm', now).getHours(), 12, 'time-only messages still work')
+})
+
 test('detect finds Codex, every Claude config folder and Devin, reading plans but no tokens', () => {
   const fake = fs.mkdtempSync(path.join(os.tmpdir(), 'devcrew-detect-'))
   const appData = path.join(fake, 'AppData')
@@ -135,13 +147,19 @@ test('devcrew 2 config keys map onto roles', () => {
   assert.deepEqual(u.timeoutMinutes, { architect: 5, tester: 5, reviewer: 5, builder: 6, learner: 6, outsider: 7, check: 3 })
 })
 
-// A raw agent set that answers every provider and records which account took each call.
-function recorder({ limited = [], delayMs = 0 } = {}) {
+// A raw agent set that answers every provider and records which account took each call. Accounts in
+// `failing` fail every call with that kind of AgentError; `crash` throws a plain Error.
+function recorder({ limited = [], failing = {}, crash = [], delayMs = 0 } = {}) {
   const calls = []
   const call = provider => async a => {
     calls.push({ provider, ...a })
     if (delayMs) await new Promise(r => setTimeout(r, delayMs))
     if (limited.includes(a.account)) throw new AgentError(`${a.account} hit its usage limit: resets 11:59pm`, a.stageDir, { limited: true })
+    if (crash.includes(a.account)) throw new Error('bug in devcrew')
+    if (failing[a.account]) {
+      const denials = failing[a.account] === 'denied' ? ['Devin: rejected a tool call that requires confirmation (Bash: npm test)'] : []
+      throw new AgentError(`${a.account} failed at ${a.node} (exit 1): ${denials[0] ?? 'no JSON object'}`, a.stageDir, { kind: failing[a.account], denials })
+    }
     return { answer: { ok: true }, costUsd: 0.01, tokens: provider === 'codex' ? 10 : 0, sessionId: `s-${a.account}` }
   }
   return { calls, raw: { codex: call('codex'), claude: call('claude'), devin: call('devin'), command: call('command') } }
@@ -244,4 +262,114 @@ test('a command account runs any CLI, and an answer that misses the schema is se
 
   fs.writeFileSync(script, 'console.error("Error: quota exceeded for this account"); process.exit(1)')
   await assert.rejects(agents.command({ node: 'spec', stageDir: dir, cwd: dir, prompt: 'p', schema: WORKER, account: 'local', command: [process.execPath, script] }), e => e.limited === true)
+})
+
+const events = () => {
+  const log = []
+  return { log, trace: { log: e => log.push(e), usage: () => {} } }
+}
+
+test('crew: an account that refuses a call hands it to the next one without being marked limited', async () => {
+  const r = roster([
+    { id: 'devin', provider: 'devin', plan: 'max', weight: 3 },
+    { id: 'max', provider: 'claude', plan: 'max' },
+    { id: 'codex', provider: 'codex', plan: 'pro' },
+  ])
+  const { calls, raw } = recorder({ failing: { devin: 'denied' } })
+  const { log, trace } = events()
+  const said = []
+  const crew = createCrew({ roster: r, raw, trace, say: m => said.push(m) })
+  const out = await crew.ask({ node: 'unit:a', stageDir: home, cwd: home, prompt: 'p', checks: [] })
+  assert.deepEqual(calls.map(c => c.account), ['devin', 'max'])
+  assert.equal(out.account, 'max')
+  const fell = log.find(e => e.node === 'devin-fallback')
+  assert.equal(fell.at, 'unit:a')
+  assert.equal(fell.to, 'max')
+  assert.equal(fell.kind, 'denied')
+  assert.match(fell.reason, /rejected a tool call/)
+  assert.match(said[0], /Devin.*failed its builder work at unit:a \(denied\), so .*takes it/)
+  assert.equal(A.loadUsage().devin, undefined, 'a refusal is not a usage limit')
+  assert.ok(!crew.isDown('devin'))
+  assert.equal(crew.tallies().find(t => t.id === 'devin').limited, null)
+
+  await crew.ask({ node: 'unit:b', stageDir: home, cwd: home, prompt: 'p', checks: [] })
+  assert.equal(calls.at(-1).account, 'max', 'the account goes last for that node kind for the rest of the run')
+  assert.equal(calls.filter(c => c.node === 'unit:b').length, 1)
+  await crew.ask({ node: 'spec', stageDir: home, cwd: home, prompt: 'p', checks: [], role: 'builder' })
+  assert.deepEqual(calls.filter(c => c.node === 'spec').map(c => c.account), ['devin', 'max'], 'other node kinds still try it first')
+})
+
+test('crew: a call that fails on every account stops after one pass, and devcrew errors do not fall through', async () => {
+  const r = roster(TEN.slice(0, 3))
+  const { calls, raw } = recorder({ failing: { codex: 'invalid', 'codex-2': 'exit', max: 'timeout' } })
+  const { log, trace } = events()
+  const crew = createCrew({ roster: r, raw, trace })
+  await assert.rejects(crew.ask({ node: 'spec', stageDir: home, cwd: home, prompt: 'p' }), e => !e.limited && /failed at spec/.test(e.message))
+  assert.deepEqual(calls.map(c => c.account).sort(), ['codex', 'codex-2', 'max'], 'each account once')
+  assert.equal(log.filter(e => e.node.endsWith('-fallback')).length, 3)
+  assert.equal(log.at(-1).to, null)
+  assert.deepEqual(A.loadUsage(), {})
+
+  const mixed = recorder({ limited: ['codex-2'], failing: { codex: 'denied', max: 'denied' } })
+  const crew2 = createCrew({ roster: r, raw: mixed.raw })
+  await assert.rejects(crew2.ask({ node: 'spec', stageDir: home, cwd: home, prompt: 'p' }), e => e.limited === true, 'a limit seen on the way pauses the run so a resume can retry it')
+
+  fs.rmSync(path.join(home, 'usage.json'), { force: true })
+  const bug = recorder({ crash: ['codex-2'] })
+  const crew3 = createCrew({ roster: r, raw: bug.raw })
+  await assert.rejects(crew3.ask({ node: 'spec', stageDir: home, cwd: home, prompt: 'p' }), /bug in devcrew/)
+  assert.equal(bug.calls.length, 1)
+
+  const paused = recorder({ failing: { 'codex-2': 'denied' } })
+  const crew4 = createCrew({ roster: r, raw: paused.raw, cfg: { fallback: 'pause' } })
+  await assert.rejects(crew4.ask({ node: 'spec', stageDir: home, cwd: home, prompt: 'p' }), /failed at spec/, 'fallback pause keeps the work on its account')
+  assert.equal(paused.calls.length, 1)
+})
+
+test('crew: a roles list is the pool; avoid reorders only inside it, and others cover only a pool that is out', async () => {
+  const r = roster([
+    { id: 'codex', provider: 'codex', plan: 'plus' },
+    { id: 'max', provider: 'claude', plan: 'max' },
+    { id: 'devin', provider: 'devin', plan: 'max' },
+  ])
+  r.roles = { tester: ['codex', 'max'], reviewer: ['codex', 'max'], builder: ['max'] }
+  assert.deepEqual(A.rolePool(r, 'tester').map(a => a.id), ['codex', 'max'])
+  assert.deepEqual(A.rolePool(r, 'architect').map(a => a.id), A.rank(r, 'architect').map(a => a.id), 'no list: every ranked account')
+  const ask = (crew, extra = {}) => crew.ask({ node: 'tests', stageDir: home, cwd: home, prompt: 'p', checks: [], avoid: ['max'], ...extra })
+
+  const one = recorder({ limited: ['codex'] })
+  const crew = createCrew({ roster: r, raw: one.raw })
+  assert.equal((await ask(crew)).account, 'max', 'codex down: the next named account, not Devin')
+  assert.deepEqual(one.calls.map(c => c.account), ['codex', 'max'])
+  assert.equal(crew.label('reviewer', { avoid: ['max'] }), r.accounts.find(a => a.id === 'max').label)
+
+  const both = recorder({ limited: ['codex', 'max'] })
+  assert.equal((await ask(createCrew({ roster: r, raw: both.raw }))).account, 'devin', 'every named account down: the others cover')
+
+  // Limits remembered from an earlier run count too: the others go first, the named accounts last.
+  A.recordLimit('codex', 'resets 11:59pm')
+  A.recordLimit('max', 'resets 11:59pm')
+  const cooled = recorder()
+  assert.equal((await ask(createCrew({ roster: r, raw: cooled.raw }))).account, 'devin')
+  fs.rmSync(path.join(home, 'usage.json'), { force: true })
+
+  const denied = recorder({ failing: { codex: 'denied', max: 'denied' } })
+  await assert.rejects(ask(createCrew({ roster: r, raw: denied.raw })), /failed at tests/, 'failures do not open the pool to others')
+  assert.ok(!denied.calls.some(c => c.account === 'devin'))
+})
+
+test('a text agent whose tool call is refused fails at once with the denial, for the crew to move on', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'devcrew-deny-'))
+  const script = path.join(dir, 'agent.mjs')
+  fs.writeFileSync(script, 'console.error("Devin: rejected a tool call that requires confirmation (npm test)"); console.log("I could not run the tests."); process.exit(1)')
+  const agents = makeAgents({ cfg: { globalInstructions: 'keep' }, trace: new Trace(dir) })
+  await assert.rejects(
+    agents.command({ node: 'unit:x', stageDir: dir, cwd: dir, prompt: 'p', schema: WORKER, access: 'write', account: 'local', command: [process.execPath, script, '{prompt_file}'] }),
+    e => e.kind === 'denied' && !e.limited && /rejected a tool call/.test(e.message) && e.denials.length === 1,
+  )
+  const trace = fs.readFileSync(path.join(dir, 'trace.jsonl'), 'utf8').trim().split('\n')
+  assert.equal(trace.length, 1, 'no retry: the same mode refuses the same command again')
+
+  fs.writeFileSync(script, 'console.log("no json"); process.exit(0)')
+  await assert.rejects(agents.command({ node: 'spec', stageDir: dir, cwd: dir, prompt: 'p', schema: WORKER, account: 'local', command: [process.execPath, script] }), e => e.kind === 'exit' || e.kind === 'invalid')
 })

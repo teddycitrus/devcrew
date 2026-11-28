@@ -102,10 +102,14 @@ export function validate(schema, value, at = 'answer') {
   return problems
 }
 
-// The last complete JSON object in a CLI's text output, ignoring prose and code fences around it.
+// The last complete top-level JSON object in a CLI's text output, ignoring prose and code fences around
+// it. Every brace that opens a parseable object is a candidate; one that sits inside another parseable
+// object (a property value, an array element) is not the answer.
 export function extractJson(text) {
   const s = String(text ?? '').slice(-400000)
-  for (let start = s.lastIndexOf('{'); start !== -1; start = s.lastIndexOf('{', start - 1)) {
+  const spans = []
+  let tries = 0
+  for (let start = s.lastIndexOf('{'); start !== -1 && tries < 4000; start = s.lastIndexOf('{', start - 1), tries++) {
     let depth = 0, inString = false, escaped = false
     for (let i = start; i < s.length; i++) {
       const c = s[i]
@@ -115,14 +119,14 @@ export function extractJson(text) {
       else if (c === '}' && --depth === 0) {
         try {
           const v = JSON.parse(s.slice(start, i + 1))
-          // An object nested inside a larger one is not the answer; keep looking further left.
-          if (v && typeof v === 'object' && !Array.isArray(v) && !/[{,]\s*"[^"]*"\s*:\s*$/.test(s.slice(0, start))) return v
+          if (v && typeof v === 'object' && !Array.isArray(v)) spans.push({ start, end: i, v })
         } catch { /* not JSON from here */ }
         break
       }
     }
   }
-  return null
+  const top = spans.filter(a => !spans.some(b => b !== a && b.start < a.start && b.end >= a.end))
+  return top.sort((a, b) => b.end - a.end)[0]?.v ?? null
 }
 
 export const IMPROVE = obj({

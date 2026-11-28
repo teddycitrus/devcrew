@@ -1,10 +1,11 @@
-import { PROVIDERS, rank, builderPool, score, loadUsage, recordLimit, clearLimit } from './accounts.mjs'
+import { PROVIDERS, rank, rolePool, builderPool, score, loadUsage, recordLimit, clearLimit } from './accounts.mjs'
 import { allowRules, denyRules } from './checks.mjs'
 
 // The crew turns a role request into a call on one account. It picks the best account for the role
 // that still has usage, spreads builders across accounts, keeps a unit on the account that started
 // it, keeps the reviewer off the builder's account, and moves work to the next account when one hits
-// its usage limit. Run code asks for roles; only this file knows which provider answers.
+// its usage limit or fails the call for a reason of its own. Run code asks for roles; only this file
+// knows which provider answers.
 
 // Each node's role and what it may touch: none (no tools), web, read, or write.
 export const NODE_ROLES = {
@@ -14,7 +15,8 @@ export const NODE_ROLES = {
   unit: ['builder', 'write'], acceptance: ['outsider', 'web'], scenarios: ['outsider', 'none'],
   walkthrough: ['outsider', 'none'], learn: ['learner', 'none'], improve: ['improver', 'write'],
 }
-export const roleOf = node => NODE_ROLES[String(node).split(':')[0]] ?? ['architect', 'read']
+export const roleOf = node => NODE_ROLES[kindOf(node)] ?? ['architect', 'read']
+const kindOf = node => String(node).split(':')[0]
 
 export function createCrew({ roster, raw, cfg = {}, trace, say = () => {}, now = () => new Date() }) {
   const usage = loadUsage()
@@ -23,6 +25,8 @@ export function createCrew({ roster, raw, cfg = {}, trace, say = () => {}, now =
   const down = new Map()
   const cooling = new Map()
   const inflight = new Map()
+  // Accounts that failed a node kind in this run, for reasons other than a limit, go last for that kind.
+  const failedAt = new Map()
   const tally = new Map(roster.accounts.map(a => [a.id, { calls: 0, costUsd: 0, tokens: 0, limited: null }]))
   for (const a of roster.accounts) {
     const until = usage[a.id]?.limitedUntil
@@ -33,29 +37,41 @@ export function createCrew({ roster, raw, cfg = {}, trace, say = () => {}, now =
     || (acct.provider === 'codex' && cfg.codexFallback === 'pause')
     || (role === 'outsider' && cfg.proFallback === 'pause'))
 
+  // Independence: a reviewer or test writer on a different provider than the work it judges.
+  const independent = (list, req) => {
+    const avoid = new Set(req.avoid ?? [])
+    if (!avoid.size) return list
+    const avoidProviders = new Set([...avoid].map(id => roster.accounts.find(a => a.id === id)?.provider).filter(Boolean))
+    const other = list.filter(a => !avoidProviders.has(a.provider))
+    const sameProvider = list.filter(a => avoidProviders.has(a.provider) && !avoid.has(a.id))
+    return [...other, ...sameProvider, ...list.filter(a => avoid.has(a.id))]
+  }
+
+  // Builders spread: free accounts first, by score per unit they are already building.
+  const spread = (list, role) => {
+    const load = a => (inflight.get(a.id) ?? 0)
+    const byLoad = (a, b) => score(b, role, opts()) / (1 + load(b)) - score(a, role, opts()) / (1 + load(a))
+    return [...list.filter(a => load(a) < a.concurrency).sort(byLoad), ...list.filter(a => load(a) >= a.concurrency).sort(byLoad)]
+  }
+
   const candidates = (role, req) => {
     const up = a => !down.has(a.id)
-    let list = role === 'builder' ? builderPool(roster, opts()).filter(up) : rank(roster, role, opts()).filter(up)
-    // Builders outside the pool cover only for a pool that is entirely out of usage.
-    if (role === 'builder' && !list.length) list = rank(roster, role, opts()).filter(up)
-    // Independence: a reviewer or test writer on a different provider than the work it judges.
-    const avoid = new Set(req.avoid ?? [])
-    const avoidProviders = new Set((req.avoid ?? []).map(id => roster.accounts.find(a => a.id === id)?.provider).filter(Boolean))
-    if (avoid.size) {
-      const other = list.filter(a => !avoidProviders.has(a.provider))
-      const sameProvider = list.filter(a => avoidProviders.has(a.provider) && !avoid.has(a.id))
-      list = [...other, ...sameProvider, ...list.filter(a => avoid.has(a.id))]
-    }
-    if (role === 'builder') {
-      const pinned = list.find(a => a.id === req.pin)
-      const load = a => (inflight.get(a.id) ?? 0)
-      const free = list.filter(a => load(a) < a.concurrency)
-      const pool = (free.length ? free : list).slice().sort((a, b) => score(b, role, opts()) / (1 + load(b)) - score(a, role, opts()) / (1 + load(a)))
-      list = pinned ? [pinned, ...pool.filter(a => a !== pinned)] : pool
-    }
     // An account set to pause on its limit keeps its place: nothing else may take its work.
-    const demoted = a => cooling.has(a.id) && allowFallback(a, role)
-    return [...list.filter(a => !demoted(a)), ...list.filter(demoted)]
+    const limited = a => cooling.has(a.id) && allowFallback(a, role)
+    const failed = a => Boolean(failedAt.get(kindOf(req.node))?.has(a.id)) && allowFallback(a, role)
+    // A roles list (or the builder pool) is the whole pool. Accounts outside it cover only a pool whose
+    // every account is down or limited, and avoid and spread reorder only within each part. A pool
+    // without a roles list (builders by score) also opens once its accounts failed this node kind.
+    const named = Boolean(roster.roles?.[role]?.length)
+    const pool = (role === 'builder' ? builderPool(roster, opts()) : rolePool(roster, role, opts())).filter(up)
+    const out = a => limited(a) || (!named && failed(a))
+    const outside = pool.some(a => !out(a)) ? [] : rank(roster, role, opts()).filter(a => up(a) && !pool.includes(a))
+    const order = part => (role === 'builder' ? spread(independent(part, req), role) : independent(part, req))
+    let list = [...order(pool), ...order(outside)]
+    const pinned = role === 'builder' && list.find(a => a.id === req.pin)
+    if (pinned) list = [pinned, ...list.filter(a => a !== pinned)]
+    const ok = a => !limited(a) && !failed(a)
+    return [...list.filter(ok), ...list.filter(a => limited(a) && !failed(a)), ...list.filter(failed)]
   }
 
   // Provider-specific arguments for one request.
@@ -79,6 +95,7 @@ export function createCrew({ roster, raw, cfg = {}, trace, say = () => {}, now =
   async function ask(req) {
     const [role, access] = req.role ? [req.role, req.access ?? roleOf(req.node)[1]] : roleOf(req.node)
     const tried = []
+    let limitErr = null
     for (;;) {
       const list = candidates(role, req).filter(a => !tried.includes(a.id))
       const acct = list[0]
@@ -96,6 +113,7 @@ export function createCrew({ roster, raw, cfg = {}, trace, say = () => {}, now =
       try {
         const r = await raw[acct.provider](translate(acct, role, access, req))
         if (cooling.delete(acct.id)) clearLimit(acct.id)
+        failedAt.get(kindOf(req.node))?.delete(acct.id)
         t.costUsd += r.costUsd ?? 0
         t.tokens += r.tokens ?? 0
         trace?.usage({ node: req.node, costUsd: r.costUsd ?? 0, tokens: r.tokens ?? 0 })
@@ -104,7 +122,21 @@ export function createCrew({ roster, raw, cfg = {}, trace, say = () => {}, now =
         t.costUsd += err.costUsd ?? 0
         t.tokens += err.tokens ?? 0
         trace?.usage({ node: req.node, costUsd: err.costUsd ?? 0, tokens: err.tokens ?? 0 })
-        if (!err.limited) throw err
+        // A failure of the account's own (a refused tool call, no usable answer, a crash or timeout) moves
+        // the node to the next candidate. Each account is tried once per call, so a task that fails
+        // everywhere stops after one pass. Errors without a kind come from devcrew itself and stop here.
+        if (!err.limited) {
+          if (!err.kind) throw err
+          if (!failedAt.has(kindOf(req.node))) failedAt.set(kindOf(req.node), new Set())
+          failedAt.get(kindOf(req.node)).add(acct.id)
+          const next = allowFallback(acct, role) ? candidates(role, req).filter(a => !tried.includes(a.id))[0] : null
+          trace?.log({ node: `${acct.id}-fallback`, at: req.node, account: acct.id, to: next?.id ?? null, kind: err.kind, reason: err.message })
+          // With no account left, a limit hit earlier in this call pauses the run, since a resume can retry it.
+          if (!next) throw limitErr ?? err
+          say(`${acct.label} failed its ${role} work at ${req.node} (${err.kind}), so ${next.label} takes it.`)
+          continue
+        }
+        limitErr = err
         down.set(acct.id, err.message)
         t.limited = err.message
         recordLimit(acct.id, err.message, now())

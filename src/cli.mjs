@@ -22,14 +22,14 @@ devcrew accounts [--folder <dir>]      Show the accounts a run would use and who
 devcrew accounts detect [--write]      Find the coding-agent logins on this machine; --write
                                        adds them to your accounts file.
 devcrew evolve [--generations <n>] [--budget-usd <n>] [--tier overlay|code] [--mode lite|balanced|heavy]
-               [--minibatch <n>] [--repeats <n>] [--tasks <dir>] [--promote]
+               [--minibatch <n>] [--repeats <n>] [--tasks <dir>] [--accounts <id,id>] [--promote]
                                        Improve devcrew's own harness against the benchmark.
 devcrew evolve resume <campaign>       Continue a paused or interrupted campaign.
 devcrew evolve status [<campaign>]     List campaigns, or show one campaign's report.
 devcrew evolve promote <campaign> [<candidate>]
                                        Apply the best (or a named) candidate to devcrew.
 devcrew evolve drop <campaign>         Remove a campaign's branches and worktrees.
-devcrew bench [--split search|heldout] [--task <id>] [--tasks <dir>]
+devcrew bench [--split search|heldout] [--task <id>] [--tasks <dir>] [--accounts <id,id>]
                                        Score the current harness on the benchmark.`
 
 function parse(argv) {
@@ -42,6 +42,7 @@ function parse(argv) {
     else if (a === '--force') out.force = true
     else if (a === '--write') out.write = true
     else if (a === '--promote') out.promote = true
+    else if (a === '--accounts') out.accounts = String(argv[++i]).split(',').map(x => x.trim()).filter(Boolean)
     else if (a === '--generations') out.generations = Number(argv[++i])
     else if (a === '--tier') out.tier = argv[++i]
     else if (a === '--mode') out.mode = argv[++i]
@@ -121,7 +122,7 @@ async function evolve([sub, id, candidate], args) {
   function needId() { throw new Error('Name the campaign. See devcrew evolve status.') }
   return startCampaign({
     generations: args.generations, budgetUsd: args.budgetUsd, codexTokens: args.budgetTokens, tier: args.tier, mode: args.mode,
-    minibatch: args.minibatch, repeats: args.repeats, tasks: args.tasks, promote: args.promote, seed: args.seed,
+    minibatch: args.minibatch, repeats: args.repeats, tasks: args.tasks, promote: args.promote, seed: args.seed, accounts: args.accounts,
   })
 }
 
@@ -134,7 +135,7 @@ async function bench(args) {
   let pass = 0, score = 0, cost = 0
   for (const task of tasks) {
     say(`${task.id} (${task.split})...`)
-    const r = await runTask({ task, harnessRoot: root, budgetUsd: Number.isFinite(args.budgetUsd) ? args.budgetUsd : 3, dropRun: id => drop(id) })
+    const r = await runTask({ task, harnessRoot: root, budgetUsd: Number.isFinite(args.budgetUsd) ? args.budgetUsd : 3, accounts: args.accounts, dropRun: id => drop(id) })
     say(`  ${r.infra ? `infra failure: ${r.error}` : r.success ? 'pass' : 'fail'}: ${r.checks.filter(c => c.ok).length}/${task.checks.length} hidden checks, $${r.costUsd.toFixed(2)}, ${r.tokens} Codex tokens, ${Math.round(r.ms / 1000)}s, run ${r.runId ?? '-'}`)
     pass += r.success ? 1 : 0
     score += r.fraction

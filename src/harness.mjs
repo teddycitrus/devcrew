@@ -93,15 +93,21 @@ export function nodeRules(cwd, { withProject = true } = {}) {
 
 export const USAGE_LIMIT = /usage limit|rate[ _-]?limit|limit reached|hit your ([\w-]+ ){0,3}limit|out of (extra )?usage/i
 
+// `kind` says why a call failed without a limit: denied (a tool call was refused), invalid (no usable
+// answer), timeout or exit. The crew moves any of these to the next account for the node.
 export class AgentError extends Error {
-  constructor(message, stage, { tokens = 0, costUsd = 0, limited = false } = {}) {
+  constructor(message, stage, { tokens = 0, costUsd = 0, limited = false, kind = null, denials = [] } = {}) {
     super(`${message} See ${stage}`)
     this.stage = stage
     this.tokens = tokens
     this.costUsd = costUsd
     this.limited = limited
+    this.kind = limited ? null : kind ?? 'exit'
+    this.denials = denials
   }
 }
+
+const failKind = ({ timedOut, denials = [], answered = false }) => (timedOut ? 'timeout' : denials.length ? 'denied' : answered ? 'invalid' : 'exit')
 
 // One trace per run: every node start, finish, attempt, verdict and cost lands here. Totals are
 // rebuilt from the file, so a resumed run keeps counting where it stopped.
@@ -184,7 +190,7 @@ export function makeAgents({ cfg, trace }) {
       }
       const why = parsed.error || tail(r.stderr, 300)
       if (USAGE_LIMIT.test(why)) throw new AgentError(`${account} hit its usage limit at ${node}: ${why}`, stageDir, { tokens: used, limited: true })
-      if (attempt === 2) throw new AgentError(`${account} failed at ${node} (exit ${r.code}${r.timedOut ? ', timed out' : ''}): ${why}`, stageDir, { tokens: used })
+      if (attempt === 2) throw new AgentError(`${account} failed at ${node} (exit ${r.code}${r.timedOut ? ', timed out' : ''}): ${why}`, stageDir, { tokens: used, kind: failKind({ timedOut: r.timedOut, answered: ok }) })
     }
   }
 
@@ -234,7 +240,7 @@ export function makeAgents({ cfg, trace }) {
       const why = tail(`${result?.result ?? ''} ${r.stderr}`.trim(), 300)
       if (USAGE_LIMIT.test(why)) throw new AgentError(`${who} hit its usage limit at ${node}: ${why}`, stageDir, { costUsd: spent, limited: true })
       if (attempt === 2) {
-        throw new AgentError(`${who} failed at ${node} (exit ${r.code}${r.timedOut ? ', timed out' : ''}): ${why}.`, stageDir, { costUsd: spent })
+        throw new AgentError(`${who} failed at ${node} (exit ${r.code}${r.timedOut ? ', timed out' : ''}): ${why}.`, stageDir, { costUsd: spent, denials, kind: failKind({ timedOut: r.timedOut, denials, answered: r.code === 0 && result != null }) })
       }
     }
   }
@@ -267,8 +273,10 @@ export function makeAgents({ cfg, trace }) {
       if (USAGE_LIMIT.test(why) || /out of credits|insufficient credits|quota (exceeded|reached)/i.test(why)) {
         throw new AgentError(`${account} hit its usage limit at ${node}: ${why}`, stageDir, { limited: true })
       }
-      if (attempt === 2) {
-        throw new AgentError(`${account} failed at ${node} (exit ${r.code}${r.timedOut ? ', timed out' : ''}): ${problems.length ? problems.slice(0, 3).join('; ') : why}`, stageDir)
+      // A refused tool call is refused again on retry, so it goes straight back to the crew.
+      if (attempt === 2 || (denials.length && answer == null)) {
+        const detail = denials.length && answer == null ? denials.slice(0, 3).join('; ') : problems.length ? problems.slice(0, 3).join('; ') : why
+        throw new AgentError(`${account} failed at ${node} (exit ${r.code}${r.timedOut ? ', timed out' : ''}): ${detail}`, stageDir, { denials, kind: failKind({ timedOut: r.timedOut, denials: answer == null ? denials : [], answered: answer != null }) })
       }
       request = `${prompt}${answerRule}\n\nYour previous answer could not be used: ${problems.length ? problems.slice(0, 8).join('; ') : 'it held no JSON object'}. Do the task, then answer with only the JSON object.`
     }

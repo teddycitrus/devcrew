@@ -7,6 +7,7 @@ import { runCheck } from './checks.mjs'
 import { usageFromTrace } from './budget.mjs'
 import { git, gitTry } from './git.mjs'
 import { ensureDir, readJson, readText, runsRoot, writeJson } from './util.mjs'
+import { loadRoster, ROLES } from './accounts.mjs'
 
 // The benchmark devcrew evolve scores candidates on. A task is a folder holding task.json (id, group,
 // split, brief, checks), an optional seed/ copied into a fresh repository before the run, and hidden/,
@@ -57,14 +58,70 @@ function copyTree(from, to, skip = () => false) {
   fs.cpSync(from, to, { recursive: true, filter: src => !skip(src) })
 }
 
+// Which account answered each node, and where work fell through to another account after a usage
+// limit. Agent attempts log { node, agent, ok }; the crew logs { node: '<account>-fallback', at }.
+// A missing or malformed trace gives empty provenance.
+export function provenanceFromTrace(text) {
+  const accounts = {}
+  const nodes = []
+  let count = 0
+  for (const line of String(text ?? '').split(/\r?\n/)) {
+    let ev
+    try { ev = JSON.parse(line) } catch { continue }
+    if (!ev || typeof ev !== 'object' || typeof ev.node !== 'string') continue
+    if (ev.node.endsWith('-fallback') && 'at' in ev) {
+      count++
+      const at = String(ev.at ?? '')
+      if (at && !nodes.includes(at)) nodes.push(at)
+    } else if (ev.ok === true && typeof ev.agent === 'string') accounts[ev.node] = ev.agent
+  }
+  return { accounts, fallbacks: { count, nodes } }
+}
+
+// Run states that reached the report (src/run.mjs); failed, running (killed) and dropped did not.
+export const FINISHED = ['awaiting-approval', 'shipped']
+
+// The node whose error ended a failed run: the last node error in the trace carrying the run's error.
+export function failedNodeFromTrace(text, error) {
+  let node = null
+  for (const line of String(text ?? '').split(/\r?\n/)) {
+    let ev
+    try { ev = JSON.parse(line) } catch { continue }
+    if (ev?.event === 'error' && typeof ev.node === 'string' && (!error || ev.error === error)) node = ev.node
+  }
+  return node
+}
+
+// Success needs every hidden check green and a run that reached its report. A run that died keeps
+// partial credit for its checks, halved, so it never ties a finished run.
+export function scoreRun({ checks, total, state, traceText = '' }) {
+  const runFailed = !state.paused && !FINISHED.includes(state.status)
+  const passed = checks.filter(c => c.ok).length
+  const out = { fraction: (total ? passed / total : 0) * (runFailed ? 0.5 : 1), success: passed === total && !runFailed }
+  if (runFailed) Object.assign(out, { runFailed: true, failedNode: failedNodeFromTrace(traceText, state.error) })
+  return out
+}
+
+// Benchmark runs are many and alike, so they use only the accounts named (default: your builder pool) for
+// every role, instead of spending review and test accounts on each run. Builders get the whole list; every
+// other role gets its first account, so tests and reviews do not detour through an overflow builder.
+export function evalRoster(roster, ids) {
+  const want = ids?.length ? ids : roster.roles?.builder?.length ? roster.roles.builder : roster.accounts.map(a => a.id)
+  const accounts = want.map(id => roster.accounts.find(a => a.id === id)).filter(Boolean).map(({ roles, label, ...a }) => a)
+  if (!accounts.length) throw new Error(`None of the benchmark accounts (${want.join(', ')}) is an enabled account.`)
+  const ids2 = accounts.map(a => a.id)
+  return { accounts, roles: Object.fromEntries(ROLES.map(r => [r, r === 'builder' ? ids2 : ids2.slice(0, 1)])) }
+}
+
 // One devcrew run of a task with the harness checked out at harnessRoot, scored by the hidden checks.
 // `out` receives the raw run (trace, report, every node's request and answer) for later proposers.
-export async function runTask({ task, harnessRoot, out, budgetUsd = 3, timeoutMs = 45 * 60000, dropRun }) {
+export async function runTask({ task, harnessRoot, out, budgetUsd = 3, timeoutMs = 45 * 60000, dropRun, accounts, roster }) {
   const started = Date.now()
   const project = fs.mkdtempSync(path.join(os.tmpdir(), `devcrew-bench-${task.id}-`))
-  const result = { taskId: task.id, success: false, fraction: 0, checks: [], costUsd: 0, tokens: 0, ms: 0, runId: null, status: null, review: null, infra: false }
+  const result = { taskId: task.id, success: false, fraction: 0, checks: [], costUsd: 0, tokens: 0, ms: 0, runId: null, status: null, review: null, infra: false, accounts: {}, fallbacks: { count: 0, nodes: [] } }
   try {
     copyTree(path.join(task.dir, 'seed'), project)
+    if (roster !== false) writeJson(path.join(ensureDir(path.join(project, '.devcrew')), 'config.json'), evalRoster(roster ?? loadRoster({}), accounts))
     await git(project, 'init', '-q')
     await git(project, 'add', '-A')
     await git(project, 'commit', '-q', '--allow-empty', '-m', 'initial commit')
@@ -87,7 +144,9 @@ export async function runTask({ task, harnessRoot, out, budgetUsd = 3, timeoutMs
     }
     result.status = state.status
     result.review = state.review ?? null
-    const usage = usageFromTrace(readText(path.join(runDir, 'trace.jsonl')))
+    const traceText = readText(path.join(runDir, 'trace.jsonl'))
+    const usage = usageFromTrace(traceText)
+    Object.assign(result, provenanceFromTrace(traceText))
     result.costUsd = usage.costUsd
     result.tokens = usage.codexTokens
     if (state.paused) {
@@ -107,9 +166,7 @@ export async function runTask({ task, harnessRoot, out, budgetUsd = 3, timeoutMs
       const c = await runCheck(project, check, { scratchDir, timeoutMs: 5 * 60000 })
       result.checks.push({ name: check.name, ok: c.ok })
     }
-    const passed = result.checks.filter(c => c.ok).length
-    result.fraction = task.checks.length ? passed / task.checks.length : 0
-    result.success = passed === task.checks.length
+    Object.assign(result, scoreRun({ checks: result.checks, total: task.checks.length, state, traceText }))
     if (dropRun) await dropRun(result.runId).catch(() => {})
     return result
   } catch (err) {

@@ -47,8 +47,9 @@ function fakeBench() {
 }
 
 // The harness behaves by what its overlay says: input validation fixes beta and the held-out task, a
-// "BREAK" in the spec guidance breaks alpha, and medium builder effort halves the cost.
-function fakeRunTask(calls, { limitOnce } = {}) {
+// "BREAK" in the spec guidance breaks alpha, and medium builder effort halves the cost. fallbackOn(candidate,
+// task) marks runs where an account hit its limit and another took over.
+function fakeRunTask(calls, { limitOnce, fallbackOn = () => false } = {}) {
   let limited = !limitOnce
   return async ({ task, harnessRoot, out }) => {
     calls.push(`${path.basename(harnessRoot)}:${task.id}`)
@@ -62,7 +63,9 @@ function fakeRunTask(calls, { limitOnce } = {}) {
     const pass = task.id === 'alpha' ? !/BREAK/.test(steering.spec ?? '') : task.id === 'gamma' ? false : validates
     fs.mkdirSync(path.join(out, 'run'), { recursive: true })
     fs.writeFileSync(path.join(out, 'run', 'report.md'), `# ${task.id}\n${pass ? 'merged' : 'held: bad input not rejected'}\n`)
+    const fell = fallbackOn(path.basename(harnessRoot), task.id)
     return {
+      accounts: { spec: 'claude-max', 'unit:core': fell ? 'claude-max' : 'codex' }, fallbacks: fell ? { count: 1, nodes: ['unit:core'] } : { count: 0, nodes: [] },
       taskId: task.id, success: pass, fraction: pass ? 1 : 0, checks: [{ name: `${task.id} works`, ok: pass }],
       costUsd: config.effort?.builder === 'medium' ? 0.5 : 1, tokens: 0, ms: 5, runId: null, status: 'awaiting-approval', review: 'pass', infra: false,
     }
@@ -176,6 +179,26 @@ test('evolve: a usage limit pauses the campaign and resume finishes it without r
   assert.equal(done.candidates.c0001.status, 'evaluated')
 })
 
+test('evolve: a flip where a run fell through to another account is confounded, not a fix', { timeout: 120000 }, async () => {
+  const runTask = fakeRunTask([], { fallbackOn: (cand, task) => cand === 'c0001' && task === 'beta' })
+  const state = await E.startCampaign({ root: fakeRepo(), tasks: fakeBench(), generations: 1, budgetUsd: 100, realRuns: 0, deps: { propose: scriptedImprover([]), runTask, say: () => {} } })
+  const c = state.candidates.c0001
+  assert.equal(c.status, 'evaluated', 'the screening rule is unchanged')
+  assert.deepEqual(c.transitions.fixed, [])
+  assert.deepEqual(c.transitions.confounded, ['beta'])
+  assert.equal(c.verdict, 'uncertain', 'a confounded flip does not support the hypothesis')
+  const ev = path.join(home, 'evolve', state.id)
+  const outcome = JSON.parse(fs.readFileSync(path.join(ev, 'candidates', 'c0001', 'outcome.json'), 'utf8'))
+  assert.deepEqual(outcome.results.beta.fallbacks, { count: 1, nodes: ['unit:core'] })
+  assert.equal(outcome.results.beta.accounts['unit:core'], 'claude-max')
+  assert.deepEqual(outcome.transitions.confounded, ['beta'])
+  const index = fs.readFileSync(path.join(ev, 'INDEX.md'), 'utf8')
+  assert.match(index, /pass\* or fail\* means/)
+  assert.match(index, /\| beta \| fail 0\/1 \| pass\* \|/)
+  assert.match(index, /Confounded: beta\./)
+  await E.dropCampaign(state.id)
+})
+
 test('evolve: the budget stops new work', { timeout: 120000 }, async () => {
   const state = await E.startCampaign({ root: fakeRepo(), tasks: fakeBench(), generations: 10, budgetUsd: 4, realRuns: 0, deps: { propose: scriptedImprover([]), runTask: fakeRunTask([]), say: () => {} } })
   assert.equal(state.status, 'finished')
@@ -225,6 +248,10 @@ test('the final pick respects the floor and the mode; the screening batch mixes 
   assert.equal(E.verdictOf({ fixed: ['b'], regressed: [] }, { expected_fixes: ['b'] }), 'supported')
   assert.equal(E.verdictOf({ fixed: ['b'], regressed: [] }, { expected_fixes: [] }), 'uncertain', 'one unpredicted flip may be noise')
   assert.equal(E.verdictOf({ fixed: [], regressed: ['a'] }, {}), 'refuted')
+  const fell = { count: 1, nodes: ['review'] }
+  const t = E.transitions({ results: { a: r(false, 1), b: r(true, 1) } }, { results: { a: { ...r(true, 1), fallbacks: fell }, b: r(false, 1) } })
+  assert.deepEqual([t.fixed, t.regressed, t.confounded], [['b'], [], ['a']], 'a fallback on the parent side confounds the flip too')
+  assert.equal(E.verdictOf({ fixed: [], regressed: [], confounded: ['a'] }, { expected_fixes: ['a'] }, { score: 1, cost: 0.1 }, { score: 0, cost: 1 }), 'uncertain')
 })
 
 test('the overlay is bounded: unknown keys and out-of-range values are dropped, steering is per node kind', () => {
