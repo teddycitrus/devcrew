@@ -772,6 +772,46 @@ export function reportMarkdown(state, tasks, cfg) {
   ].join('\n')
 }
 
+// Files no benchmark run reads: the tests, the README, the improver's own strategy and this file.
+const RUN_BLIND = ['test', 'README.md', 'harness/proposer.md', 'src/evolve.mjs']
+
+// True when nothing a benchmark run can see differs between two commits: every changed line is in a
+// file no run reads, or is a blank or // comment line in a module. Anything else, the benchmark included,
+// means the runs could differ.
+export async function sameForRuns(root, from, to) {
+  if (from === to) return true
+  const r = await gitTry(root, 'diff', '-U0', '--no-color', from, to, '--', '.', ...RUN_BLIND.map(p => `:(exclude)${p}`))
+  if (r.code !== 0) return false
+  let file = ''
+  for (const line of r.stdout.split(/\r?\n/)) {
+    if (line.startsWith('diff --git')) { file = line.split(' b/').pop(); continue }
+    if (/^(\+\+\+|---) /.test(line)) continue
+    if (/^Binary files/.test(line)) return false
+    if (!/^[+-]/.test(line)) continue
+    const text = line.slice(1).trim()
+    if (/\.m?js$/.test(file) && (text === '' || text.startsWith('//'))) continue
+    return false
+  }
+  return true
+}
+
+// A candidate an earlier campaign scored on every task, whose commit runs the same as `base`: its results
+// can be the new campaign's starting scores, so the campaign spends its budget on new candidates. One run
+// per task either way, and the same noise; the raw runs come along as evidence.
+export async function reusableBaseline(root, base, tasksDir, tasks, { exclude } = {}) {
+  let ids = []
+  try { ids = fs.readdirSync(campaignsRoot()).filter(id => id.startsWith('evo-') && id !== exclude).sort().reverse() } catch { return null }
+  const all = tasks.map(t => t.id)
+  for (const id of ids) {
+    const past = readJson(path.join(dirOf(id), 'state.json'), null)
+    if (!past || past.status !== 'finished' || path.resolve(past.tasksDir ?? '') !== path.resolve(tasksDir)) continue
+    const ready = Object.values(past.candidates ?? {}).filter(c => c.commit && c.status === 'evaluated'
+      && all.every(t => c.results?.[t] && !c.results[t].infra && !hadFallback(c.results[t])))
+    for (const c of ready) if (await sameForRuns(root, c.commit, base)) return { campaign: id, candidate: c.id, results: c.results }
+  }
+  return null
+}
+
 export async function startCampaign(options = {}) {
   const opts = { ...DEFAULTS, ...Object.fromEntries(Object.entries(options).filter(([, v]) => v !== undefined)) }
   opts.root = path.resolve(opts.root ?? REPO_ROOT)
@@ -783,8 +823,16 @@ export async function startCampaign(options = {}) {
   const base = await git(opts.root, 'rev-parse', 'HEAD')
   if (!(await isClean(opts.root))) print('Note: the devcrew repository has uncommitted changes; the campaign starts from its last commit.')
   const state = newState(opts, base, tasksDir)
+  const reuse = opts.freshBaseline ? null : await reusableBaseline(opts.root, base, tasksDir, tasks, { exclude: state.id })
+  if (reuse) {
+    const root = state.candidates.c0000
+    root.results = JSON.parse(JSON.stringify(reuse.results))
+    root.reusedFrom = `${reuse.campaign}/${reuse.candidate}`
+    copyDir(path.join(dirOf(reuse.campaign), 'candidates', reuse.candidate, 'tasks'), path.join(dirOf(state.id), 'candidates', 'c0000', 'tasks'))
+  }
   writeJson(path.join(ensureDir(dirOf(state.id)), 'state.json'), state)
   print(`Evolve ${state.id}: ${opts.generations} generation(s), ${opts.tier} tier, budget $${opts.budgetUsd} and ${opts.codexTokens} Codex tokens.`)
+  if (reuse) print(`The starting harness runs the same as ${reuse.campaign}/${reuse.candidate}, which was scored on every task, so its scores are reused.`)
   print(`History: ${dirOf(state.id)}`)
   return runCampaign(state, options.deps)
 }

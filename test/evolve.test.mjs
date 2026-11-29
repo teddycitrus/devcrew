@@ -456,3 +456,40 @@ test('evolve: a new campaign sees what earlier finished campaigns tried, with th
   assert.ok(seen[0].earlier.includes(path.join(first.id, 'c0001', 'intent.json')), 'its intent is copied for the improver')
   assert.ok(seen[0].earlier.some(f => f.endsWith('patch.diff')))
 })
+
+test('evolve: a new campaign reuses an earlier candidate\'s scores only when nothing a run sees has changed', { timeout: 240000 }, async () => {
+  const bench = fakeBench()
+  const root = fakeRepo()
+  const g = gitIn(root)
+  write(root, 'src/run.mjs', '// runs\nexport const run = () => 1\n')
+  g('add', '-A'); g('commit', '-q', '-m', 'add run')
+  const first = await E.startCampaign({ root, tasks: bench, generations: 1, budgetUsd: 100, realRuns: 0, deps: { propose: scriptedImprover([]), runTask: fakeRunTask([]), say: () => {} } })
+  const base = first.candidates.c0000.commit
+  assert.ok(await E.sameForRuns(root, base, base))
+
+  // Docs, tests and comments change nothing a run sees.
+  write(root, 'README.md', '# Fake\n')
+  write(root, 'test/a.test.mjs', 'export {}\n')
+  write(root, 'src/run.mjs', '// runs, now with a longer comment\n\nexport const run = () => 1\n')
+  g('add', '-A'); g('commit', '-q', '-m', 'docs')
+  assert.equal(await E.sameForRuns(root, base, g('rev-parse', 'HEAD')), true)
+  const calls = []
+  const second = await E.startCampaign({ root, tasks: bench, generations: 0, budgetUsd: 100, realRuns: 0, deps: { propose: scriptedImprover([]), runTask: fakeRunTask(calls), say: () => {} } })
+  assert.match(second.candidates.c0000.reusedFrom ?? '', new RegExp(`^${first.id}/c\\d{4}$`))
+  assert.deepEqual(calls.filter(c => c.includes('c0000')), [], 'the starting harness was not run again')
+  assert.ok(fs.existsSync(path.join(home, 'evolve', second.id, 'candidates', 'c0000', 'tasks')), 'its raw runs came along')
+  const fresh = await E.startCampaign({ root, tasks: bench, generations: 0, budgetUsd: 100, realRuns: 0, freshBaseline: true, deps: { propose: scriptedImprover([]), runTask: fakeRunTask(calls), say: () => {} } })
+  assert.equal(fresh.candidates.c0000.reusedFrom, undefined)
+
+  // A code line, a rule file or the benchmark itself is something a run sees.
+  for (const [file, text] of [['src/run.mjs', '// runs\nexport const run = () => 2\n'], ['node-rules.md', '# Node rules\n\nBe brief.\n'], ['bench/secret/hidden/answers.txt', 'forty three\n']]) {
+    const before = g('rev-parse', 'HEAD')
+    write(root, file, text)
+    g('add', '-A'); g('commit', '-q', '-m', `change ${file}`)
+    assert.equal(await E.sameForRuns(root, before, g('rev-parse', 'HEAD')), false, file)
+  }
+  const later = []
+  const third = await E.startCampaign({ root, tasks: bench, generations: 0, budgetUsd: 100, realRuns: 0, deps: { propose: scriptedImprover([]), runTask: fakeRunTask(later), say: () => {} } })
+  assert.equal(third.candidates.c0000.reusedFrom, undefined)
+  assert.ok(later.some(c => c.includes('c0000')), 'it was scored again')
+})
