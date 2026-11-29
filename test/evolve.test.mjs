@@ -12,6 +12,8 @@ import { tmpDir } from './tmp.mjs'
 
 const home = tmpDir('devcrew-evolve')
 process.env.DEVCREW_HOME = home
+// Never read this machine's Codex sessions or model list.
+process.env.CODEX_HOME = tmpDir('devcrew-codex-home')
 const E = await import('../src/evolve.mjs')
 const { loadTasks, leakTerms } = await import('../src/bench.mjs')
 const { loadOverlay, steeringFor } = await import('../src/overlay.mjs')

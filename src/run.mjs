@@ -818,7 +818,7 @@ async function execute({ state, agents: injected, interactive, ask }) {
       return `| ${u.id} | ${u.lane} | ${s.status} | ${by} | ${s.attempts ?? 0} | ${s.diffLines ?? 0} | ${s.turns ?? 0} | ${money(s.costUsd)} | ${cell(s.reason)} |`
     })
     const crewTable = crew.tallies().filter(t => t.calls).map(t =>
-      `| ${t.label} | ${t.provider} | ${t.calls} | ${money(t.costUsd)} | ${t.tokens} | ${cell(t.limited ? 'hit its usage limit' : '')} |`)
+      `| ${t.label} | ${t.provider} | ${cell((t.models ?? []).join(', '))} | ${t.calls} | ${money(t.costUsd)} | ${t.tokens} | ${cell(t.limited ? 'hit its usage limit' : '')} |`)
     const diffstat = await git(project, 'diff', '--stat', base, state.branch)
     const report = [
       `# ${specOut.title}`,
@@ -833,7 +833,7 @@ async function execute({ state, agents: injected, interactive, ask }) {
       '## Crew',
       '',
       ...(crewTable.length
-        ? ['| Account | Provider | Calls | Cost | Tokens | Note |', '| --- | --- | --- | --- | --- | --- |', ...crewTable]
+        ? ['| Account | Provider | Models | Calls | Cost | Tokens | Note |', '| --- | --- | --- | --- | --- | --- | --- |', ...crewTable]
         : ['(no agent calls in this session)']),
       '',
       '## Verified summary',

@@ -6,6 +6,7 @@ import path from 'node:path'
 import { tmpDir } from './tmp.mjs'
 
 process.env.DEVCREW_HOME ??= tmpDir('devcrew-bench-home')
+process.env.CODEX_HOME ??= tmpDir('devcrew-codex-home')
 const B = await import('../src/bench.mjs')
 const { provenanceFromTrace } = B
 const { readText } = await import('../src/util.mjs')

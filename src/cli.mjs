@@ -4,7 +4,8 @@ import readline from 'node:readline/promises'
 import { newRun, resume, ship, drop, runs, traceSummary } from './run.mjs'
 import { execFileSync } from 'node:child_process'
 import { loadConfig } from './config.mjs'
-import { loadRoster, describeRoster, detectAccounts, mergeDetected, accountsFile, MAX_ACCOUNTS } from './accounts.mjs'
+import { loadRoster, describeRoster, refreshCodexWindows, loadUsage, detectAccounts, mergeDetected, accountsFile, MAX_ACCOUNTS } from './accounts.mjs'
+import { measuredStrengths } from './measure.mjs'
 import { isWindows, readJson, say, writeJson } from './util.mjs'
 import { startCampaign, resumeCampaign, campaigns, loadCampaign, promote, dropCampaign, reportMarkdown, DEFAULTS as EVOLVE, REPO_ROOT } from './evolve.mjs'
 import { loadTasks, runTask } from './bench.mjs'
@@ -81,7 +82,9 @@ function onPath(name) {
 async function accounts(sub, args) {
   if (!sub || sub === 'list') {
     const project = path.resolve(args.folder ?? process.cwd())
-    say(describeRoster(loadRoster(loadConfig(project))))
+    const cfg = loadConfig(project)
+    const roster = loadRoster(cfg)
+    say(describeRoster(roster, { usage: refreshCodexWindows(roster, loadUsage()), measured: cfg.measuredStrengths === false ? {} : measuredStrengths() }))
     return
   }
   if (sub !== 'detect') throw new Error('Use devcrew accounts, or devcrew accounts detect [--write].')
@@ -102,7 +105,7 @@ Run devcrew accounts detect --write to save these to ${file}.`); return }
   say(`
 Saved ${merged.accounts.length} account(s) to ${file}.
 `)
-  say(describeRoster(loadRoster({})))
+  say(describeRoster(loadRoster({}), { measured: measuredStrengths() }))
 }
 
 async function evolve([sub, id, candidate], args) {

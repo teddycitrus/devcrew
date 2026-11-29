@@ -3,7 +3,9 @@ import path from 'node:path'
 import { spawn, execFileSync } from 'node:child_process'
 import { ensureDir, isWindows, readText, tail, writeText } from './util.mjs'
 import { usageFromTrace } from './budget.mjs'
-import { subagentTokens } from './codexUsage.mjs'
+import { subagentTokens, sessionWindows } from './codexUsage.mjs'
+import { claudeWindows } from './limits.mjs'
+import { MODEL_UNAVAILABLE } from './models.mjs'
 import { extractJson, validate } from './schemas.mjs'
 
 const resolved = new Map()
@@ -96,7 +98,7 @@ export const USAGE_LIMIT = /usage limit|rate[ _-]?limit|limit reached|hit your (
 // `kind` says why a call failed without a limit: denied (a tool call was refused), invalid (no usable
 // answer), timeout or exit. The crew moves any of these to the next account for the node.
 export class AgentError extends Error {
-  constructor(message, stage, { tokens = 0, costUsd = 0, limited = false, kind = null, denials = [] } = {}) {
+  constructor(message, stage, { tokens = 0, costUsd = 0, limited = false, kind = null, denials = [], windows = null, modelUnavailable = false } = {}) {
     super(`${message} See ${stage}`)
     this.stage = stage
     this.tokens = tokens
@@ -104,6 +106,9 @@ export class AgentError extends Error {
     this.limited = limited
     this.kind = limited ? null : kind ?? 'exit'
     this.denials = denials
+    // Usage windows the provider reported during the call, and whether it turned the model down.
+    this.windows = windows
+    this.modelUnavailable = modelUnavailable
   }
 }
 
@@ -178,26 +183,30 @@ export function makeAgents({ cfg, trace }) {
       const parsed = parseCodexEvents(r.stdout)
       const { commands } = parsed
       // Subagents Codex spawns are billed too, but only their parent shows up in --json.
-      const spawned = subagentTokens(parsed.threadId, { since: started, ...(home ? { root: path.join(home, 'sessions') } : {}) })
+      const sessions = { since: started, ...(home ? { root: path.join(home, 'sessions') } : {}) }
+      const spawned = subagentTokens(parsed.threadId, sessions)
+      const windows = sessionWindows(parsed.threadId, sessions)
       const tokens = parsed.tokens + spawned
       used += tokens
       const ok = r.code === 0 && fs.existsSync(answerFile)
-      trace.log({ node, agent: account, attempt, ok, ms: Date.now() - started, tokens, subagentTokens: spawned, effort, timedOut: r.timedOut })
+      trace.log({ node, agent: account, attempt, ok, ms: Date.now() - started, tokens, subagentTokens: spawned, effort, model: model ?? cfg.codex?.model ?? null, timedOut: r.timedOut, ...(windows ? { windows } : {}) })
       if (ok) {
         try {
-          return { answer: JSON.parse(readText(answerFile)), commands, tokens: used }
+          return { answer: JSON.parse(readText(answerFile)), commands, tokens: used, windows }
         } catch { /* malformed answer: retry */ }
       }
       const why = parsed.error || tail(r.stderr, 300)
-      if (USAGE_LIMIT.test(why)) throw new AgentError(`${account} hit its usage limit at ${node}: ${why}`, stageDir, { tokens: used, limited: true })
-      if (attempt === 2) throw new AgentError(`${account} failed at ${node} (exit ${r.code}${r.timedOut ? ', timed out' : ''}): ${why}`, stageDir, { tokens: used, kind: failKind({ timedOut: r.timedOut, answered: ok }) })
+      if (USAGE_LIMIT.test(why)) throw new AgentError(`${account} hit its usage limit at ${node}: ${why}`, stageDir, { tokens: used, limited: true, windows })
+      if (model && MODEL_UNAVAILABLE.test(why)) throw new AgentError(`${account} cannot use model ${model} at ${node}: ${why}`, stageDir, { tokens: used, kind: 'model', modelUnavailable: true, windows })
+      if (attempt === 2) throw new AgentError(`${account} failed at ${node} (exit ${r.code}${r.timedOut ? ', timed out' : ''}): ${why}`, stageDir, { tokens: used, kind: failKind({ timedOut: r.timedOut, answered: ok }), windows })
     }
   }
 
   async function claude({ node, stageDir, account, cwd, prompt, schema, tools, allowedTools, disallowedTools, permissionMode, addDirs = [], resume, effort, configDir, model, timeoutMs }) {
     prompt += shellNote(allowedTools)
     writeText(path.join(stageDir, 'request.txt'), prompt)
-    const args = ['-p', '--output-format', 'json', '--strict-mcp-config']
+    // stream-json ends with the same result object as json, and also reports the usage windows.
+    const args = ['-p', '--output-format', 'stream-json', '--verbose', '--strict-mcp-config']
     if (effort) args.push('--effort', effort)
     if (schema) args.push('--json-schema', JSON.stringify(schema))
     if (tools !== undefined) args.push('--tools', tools)
@@ -225,22 +234,31 @@ export function makeAgents({ cfg, trace }) {
       writeText(path.join(stageDir, 'stderr.log'), r.stderr)
       let result = null
       for (const line of r.stdout.trim().split(/\r?\n/).reverse()) {
-        try { result = JSON.parse(line); break } catch { /* keep looking */ }
+        try {
+          const ev = JSON.parse(line)
+          if (ev && (ev.type === 'result' || ev.type === undefined)) { result = ev; break }
+        } catch { /* keep looking */ }
       }
+      const windows = claudeWindows(r.stdout)
       const answer = result && !result.is_error ? (schema ? result.structured_output : result.result) : null
       const cost = result?.total_cost_usd ?? 0
       const denials = (result?.permission_denials ?? []).map(d => `${d.tool_name}: ${JSON.stringify(d.tool_input ?? {}).slice(0, 200)}`)
-      trace.log({ node, agent: account, attempt, ok: answer != null, ms: Date.now() - started, costUsd: cost, turns: result?.num_turns, denials, timedOut: r.timedOut })
+      const ranOn = Object.keys(result?.modelUsage ?? {})[0] ?? model ?? null
+      trace.log({ node, agent: account, attempt, ok: answer != null, ms: Date.now() - started, costUsd: cost, turns: result?.num_turns, denials, model: ranOn, timedOut: r.timedOut, ...(windows ? { windows } : {}) })
       if (answer != null) {
         writeText(path.join(stageDir, 'handoff.txt'), typeof answer === 'string' ? answer : JSON.stringify(answer, null, 2))
-        return { answer, sessionId: result.session_id, costUsd: spent + cost, turns: result.num_turns ?? 0, denials }
+        return { answer, sessionId: result.session_id, costUsd: spent + cost, turns: result.num_turns ?? 0, denials, windows, model: ranOn }
       }
       spent += cost
       const who = account
-      const why = tail(`${result?.result ?? ''} ${r.stderr}`.trim(), 300)
-      if (USAGE_LIMIT.test(why)) throw new AgentError(`${who} hit its usage limit at ${node}: ${why}`, stageDir, { costUsd: spent, limited: true })
+      const why = tail(`${result?.result ?? ''} ${result?.error ?? ''} ${r.stderr}`.trim(), 300)
+      if (USAGE_LIMIT.test(why)) throw new AgentError(`${who} hit its usage limit at ${node}: ${why}`, stageDir, { costUsd: spent, limited: true, windows })
+      // The login does not offer this model: the crew retries the account on its default model.
+      if (model && (result?.api_error_status === 404 || MODEL_UNAVAILABLE.test(why))) {
+        throw new AgentError(`${who} cannot use model ${model} at ${node}: ${why}`, stageDir, { costUsd: spent, kind: 'model', modelUnavailable: true, windows })
+      }
       if (attempt === 2) {
-        throw new AgentError(`${who} failed at ${node} (exit ${r.code}${r.timedOut ? ', timed out' : ''}): ${why}.`, stageDir, { costUsd: spent, denials, kind: failKind({ timedOut: r.timedOut, denials, answered: r.code === 0 && result != null }) })
+        throw new AgentError(`${who} failed at ${node} (exit ${r.code}${r.timedOut ? ', timed out' : ''}): ${why}.`, stageDir, { costUsd: spent, denials, windows, kind: failKind({ timedOut: r.timedOut, denials, answered: r.code === 0 && result != null }) })
       }
     }
   }

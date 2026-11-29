@@ -30,7 +30,7 @@ dc new "a Python CLI double.py that prints twice an integer argument, exits 2 wi
 - **Corrections go to their source.** A failure returns only its unit, with an envelope saying what failed and why. Findings about the tests go to the test writer, because no worker may edit tests.
 - **Learning.** Fixes become constraints in `.devcrew/constraints.md`, read by the spec and the splitter on later runs.
 - **One approval.** Nothing reaches your branch until you run `ship`, which squashes the run into one commit.
-- **One crew from many accounts.** Every step asks for a role, and the crew hands it to the best account for that role that still has usage. Builders run in parallel across accounts, tests and reviews come from a different provider than the builders where possible, and an account that hits its limit hands its work to the next one.
+- **One crew from many accounts.** Every step asks for a role, and the crew hands it to the best account for that role that still has usage. Each account runs the model its plan does best at that role (the most capable model for planning and review on a top plan, the main model for building, the everyday model for notes), reads how much of its usage windows it has used from the provider and steps down or steps aside before it runs out, and is ranked partly on how it has actually done each role in your runs. Builders run in parallel across accounts, tests and reviews come from a different provider than the builders where possible, and an account that hits its limit hands its work to the next one.
 - **A harness that improves itself.** `dc evolve` has an improver agent change devcrew's prompts, rules and settings (and, in the code tier, its pipeline code), scores each change on benchmark briefs with hidden checks, and keeps only what holds up on held-out briefs. The improver's own strategy is one of the files it may change.
 
 | Role | Default account | Does |
@@ -80,8 +80,11 @@ Every model call in that graph goes through the crew, which turns a role into on
 flowchart LR
     NODE["Pipeline node<br/><sub>asks for a role</sub>"] -->|"role, access, prompt, schema"| CREW["Crew<br/><sub>src/crew.mjs</sub>"]
     ROSTER[("accounts.json<br/>or project config")] -->|"accounts, roles"| RANK["Ranking<br/><sub>provider, plan, weight</sub>"]
-    USAGE[("usage.json<br/>limit resets")] -.->|"recent limits"| RANK
+    USAGE[("usage.json<br/>windows, resets, refused models")] -.->|"headroom, recent limits"| RANK
+    RUNS[("Traces of your runs")] -.->|"measured strengths"| RANK
     RANK -->|"best first"| CREW
+    USAGE -.->|"step down near a limit"| MODEL["Model choice<br/><sub>plan, role, headroom</sub>"]
+    MODEL -->|"model per call"| CREW
     CREW -->|"read-only or workspace-write"| CX["Codex adapter<br/><sub>native schema</sub>"]
     CREW -->|"tools, allow and deny rules"| CL["Claude adapter<br/><sub>native schema, resume</sub>"]
     CREW -->|"auto or smart mode"| DV["Devin adapter<br/><sub>JSON from text, validated</sub>"]
@@ -90,7 +93,7 @@ flowchart LR
     CL -.->|"limit or failure"| CREW
     DV -.->|"limit or failure"| CREW
     CMD -.->|"limit or failure"| CREW
-    CREW -.->|"reset time"| USAGE
+    CREW -.->|"reset time, windows, refused models"| USAGE
 ```
 
 `dc evolve` runs the whole pipeline as the unit of evaluation, inside an outer loop that changes the harness:
@@ -502,17 +505,21 @@ Accounts (C:\Users\you\AppData\Local\DevCrew\accounts.json):
   pro    claude   plan pro, only outsider, config C:\Users\you\.claude-2
   devin  devin    plan max
 
-Roles, best first:
-  architect  codex, max, devin
-  tester     codex, max, devin
-  reviewer   codex, max, devin
-  builder    max, devin  (up to 4 units at once)
-  outsider   pro, max, codex, devin
-  learner    max, codex, devin
-  improver   max, codex, devin
+Roles, best first (model in brackets):
+  architect  codex [gpt-6.2-astra], max [fable], devin
+  tester     codex [gpt-6.2-astra], max [opus], devin
+  reviewer   codex [gpt-6.2-astra], max [fable], devin
+  builder    max [opus], devin  (up to 4 units at once)
+  outsider   pro [sonnet], max [sonnet], codex [gpt-6-luna], devin
+  learner    max [sonnet], codex [gpt-6-luna], devin
+  improver   max [fable], codex [gpt-6.2-astra], devin
+
+Measured in your recent runs (1.00x is the average for the role):
+  codex  architect  1.04x  (15 of 16 good)
+  max    builder    0.99x  (26 of 34 good)
 ```
 
-An account still inside a limit window shows `limited until about <time>` on its line, and ranks lower. A role line lists up to four accounts, then `+N`.
+An account still inside a limit window shows `limited until about <time>` on its line, and ranks lower. Once a provider has reported usage, the line shows it (`used 5h 2%, week 70%`), and a model the login refused shows as `cannot use <model>`. A role line lists up to four accounts, then `+N`.
 
 `roles` is optional, and may name any of `architect`, `tester`, `reviewer`, `builder`, `outsider`, `learner` and `improver`. Without it every role is ranked by score alone, which is the usual setup for many accounts.
 
@@ -528,6 +535,7 @@ An account still inside a limit window shows `limited until about <time>` on its
 | `home` | Codex only: the `CODEX_HOME` of this login. Leave it out for `~/.codex`. `~` expands |
 | `roles` | Restricts the account to these roles, also as a fallback. Use it for an account that must never see source |
 | `weight` | Multiplies the account's scores (default 1). Raise it to favor an account, lower it to save one |
+| `models` | A model per role (`{ "builder": "opus" }`), or per weight (`{ "heavy": "opus", "light": "haiku" }`), over the plan's choice; `false` lets the CLI pick. See [Models](#models) |
 | `concurrency` | Units this account builds before the crew prefers a less busy builder (default 2, at least 1). Counts at most 2 toward `maxParallel: "auto"` |
 | `enabled` | `false` keeps the entry but leaves it out; at most ten may be enabled |
 | `command`, `args` | Command accounts only; see [Other CLIs](#other-clis) |
@@ -549,12 +557,54 @@ The plan sets a tier from 0 to 1 (case and punctuation in the plan name are igno
 
 1. Heavy roles (architect, tester, reviewer, builder, improver) score `strength x (0.5 + 0.5 x tier) x weight`, so a bigger plan does the expensive work.
 2. Light roles (outsider, learner) score `strength x (1.2 - 0.6 x tier) x weight`, so a smaller plan writes the documents and premium usage is saved.
-3. Each limit hit in the last 24 hours lowers an account's scores by 15 percent, up to three hits.
-4. Accounts named in `roles` for a role are its pool, in that order, and independence may reorder only within it; the other accounts `dc accounts` lists after them take the role only when every named one is down or limited.
-5. Builders form a pool: the accounts named in `roles.builder`, or, without that list, every account scoring at least half the best builder. Each unit goes to the pool account with the most score per unit it is already building, so parallel units spread across accounts. Accounts outside the pool build only when the whole pool is out of usage.
-6. `maxParallel: "auto"` runs up to two units per pool account, between 2 and 8 at once.
+3. The score is multiplied by the account's [measured strength](#measured-strengths) for the role (0.7 to 1.3, 1 without data) and by its headroom: 1 while every usage window is at most 75 percent used, falling to 0.35 at 100 percent (see [Usage windows](#usage-windows)). An account at 97 percent or more of any window goes to the back of the line, like one at its limit.
+4. Each limit hit in the last 24 hours lowers an account's scores by 15 percent, up to three hits.
+5. Accounts named in `roles` for a role are its pool, in that order, and independence may reorder only within it; the other accounts `dc accounts` lists after them take the role only when every named one is down or limited.
+6. Builders form a pool: the accounts named in `roles.builder`, or, without that list, every account scoring at least half the best builder. Each unit goes to the pool account with the most score per unit it is already building, so parallel units spread across accounts. Accounts outside the pool build only when the whole pool is out of usage.
+7. `maxParallel: "auto"` runs up to two units per pool account, between 2 and 8 at once.
 
 With ten mixed accounts and no `roles`, that puts the strongest Codex login on the spec and the cut, the strongest Claude login at the head of the builder pool, Codex on tests and review (a different provider than the builders), and the smallest Claude plan on acceptance criteria and the walkthrough.
+
+### Models
+
+Every call runs on a model the crew picks for that account and role, unless the account sets `model` (always that model) or `models` (per role, or `heavy` and `light`). The ladder per provider has four models: the most capable one, the main one for bulk work, the strong everyday one, and the light one.
+
+| Provider | Most capable | Main | Everyday | Light |
+| --- | --- | --- | --- | --- |
+| Claude | `fable` | `opus` | `sonnet` | `sonnet` |
+| Codex | The model its list calls "most capable", or the `model` in that login's `config.toml` | The everyday model, or the `config.toml` model | The model its list calls "go-to" | The model its list calls "fast and affordable" |
+
+Claude names are Claude Code's aliases for the newest model of each family. Codex models come from `models_cache.json` in the login's `CODEX_HOME`, which the Codex CLI keeps for the models that login may use; hidden, legacy and retiring models are left out. Devin and command accounts run their CLI's default unless you set `model`.
+
+| Plan tier | Architect, reviewer, improver | Builder, tester | Outsider, learner |
+| --- | --- | --- | --- |
+| 0.85 and up (Claude max, max20, enterprise, api; Codex pro, enterprise, api; Devin max) | Most capable | Main | Light |
+| 0.5 to 0.85 (pro, plus, team, business, unknown) | Main | Main | Light |
+| Below 0.5 (free) | Everyday | Everyday | Light |
+
+An account with any usage window at 80 percent or more steps down one rung (most capable to main, main to everyday), and heavy roles never go below the everyday model. A model a login refuses (Claude answers `model_not_found`, Codex says the model is not supported or available) is saved in `usage.json`, the same account retries at once on its next model, and later runs skip it. With nothing left, the CLI's default runs. The report's Crew table lists the models each account ran, and `dc accounts` shows each pick in brackets. Benchmark runs choose by plan alone, so `dc evolve` compares harnesses and not how full your usage windows were.
+
+### Usage windows
+
+Both main providers report how much of each usage window an account has used, so the crew knows before a limit hits:
+
+- Claude Code reports it with every call (devcrew runs it with `--output-format stream-json`, whose `rate_limit_event` lines give the 5-hour and weekly windows).
+- Codex writes it into its session files. devcrew reads the session of each call, and when it loads the roster it reads the newest session of each Codex login, so your interactive Codex use counts too.
+
+The numbers go to `usage.json` and lower an account's score past 75 percent, step its model down at 80 percent, and send it to the back of the line at 97 percent; when a call crosses that line during a run the crew says so and moves the next work elsewhere. A window that has reset no longer counts. A limit hit still works as before: the account is out for the run and its reset time is saved. Devin and command accounts report no windows, so only their limit hits count.
+
+### Measured strengths
+
+The provider strengths above are a starting point. devcrew also reads the traces of your 60 most recent real runs (benchmark runs are left out) and counts, for each account and role:
+
+| Role | A good outcome | A bad outcome |
+| --- | --- | --- |
+| builder | The gate merged a unit attempt | The gate returned it |
+| architect | The validator accepted the plan | It sent the plan back |
+| tester | The tests passed the "fails for the right reason" precheck | They failed it |
+| every role | For reviewer, outsider, learner and improver, an answered call | A call that failed for the account's own reason (crash, refused tool call, no usable answer, timeout) and moved to another account |
+
+Usage limits and refused models never count. Each account's rate starts as eight outcomes at the role's average, so a few runs move it little, and its multiplier is that rate over the role's average, between 0.7 and 1.3. It compares accounts with each other: an account alone in a role stays at 1. `dc accounts` lists every multiplier backed by at least three outcomes. `measuredStrengths: false` in a project's config turns it off.
 
 ### Several logins of one provider
 
@@ -781,6 +831,7 @@ Put overrides in `<project>/.devcrew/config.json`. Every key is optional; nested
 | `maxDiffLines` | `600` | A wide-lane diff larger than this is an unclean trajectory |
 | `budget.claudeUsd` | `25` | Cap on estimated Claude spend; `null` means no cap |
 | `budget.codexTokens` | `4000000` | Cap on Codex tokens; `null` means no cap |
+| `measuredStrengths` | `true` | Rank accounts partly on how they did each role in your recent runs; `false` uses the provider strengths alone. See [Measured strengths](#measured-strengths) |
 | `fallback` | `"next"` | On a usage limit or a failed call, the next account ranked for the role takes over; `"pause"` keeps work on its account, so a limit pauses the run until you resume and a failed call is not handed on |
 | `globalInstructions` | `"skip"` | Nodes run on node-rules.md and the project's CLAUDE.md, not your global CLAUDE.md; `"keep"` drops node-rules.md and lets each CLI load its usual instruction files |
 | `effort` | medium for `spec`, `split`, `replan`, `tests`, `unitReview`, `outsider`, `learn`; high for `review`, `builder` and `improve` | Reasoning effort per node key (see [Nodes](#nodes)): `low`, `medium`, `high` or `xhigh`. Passed to Codex and Claude whichever account runs the node; Devin and command accounts ignore it |
@@ -836,7 +887,7 @@ The data root is `%LOCALAPPDATA%\DevCrew` on Windows, `~/.devcrew` elsewhere, or
 | `<data root>\runs\<run>\` | One run: `state.json`, `trace.jsonl`, `plan.json`, `report.md`, `brief.txt`, `checks\` (the generated check scripts), one folder per node with its prompt, answer and logs, and the worktrees in `wt\` (`_integration`, one per unit, `_review-<round>` while a review runs) |
 | `<data root>\projects\<hash>\history.jsonl` | Ship and drop events per project, used for rollback rates. The hash is from the project's path |
 | `<data root>\accounts.json` | Your accounts and role order |
-| `<data root>\usage.json` | When each account last hit its usage limit, when that limit resets, and its hits in the last 7 days |
+| `<data root>\usage.json` | Per account: when it last hit its usage limit, when that limit resets, its hits in the last 7 days, the usage windows its provider last reported (`windows`, `windowsAt`), and models its login refused (`unavailableModels`) |
 | `<data root>\evolve\<campaign>\` | One campaign: `state.json`, `INDEX.md`, `report.md`, `trace.jsonl` (the improver's calls), `wt\`, and per candidate in `candidates\<candidate>\` its `intent.json`, `outcome.json`, `patch.diff`, `improver\` call and, under `tasks\<task>\`, the task's `result.json`, logs and raw devcrew run in `run\` |
 | `%LOCALAPPDATA%\DevCrew\research\` | Working folder of the `claude2` window in the manual sessions |
 | `<project>\.devcrew\constraints.md` | Learned constraints; they ship with your code |
@@ -846,7 +897,7 @@ The data root is `%LOCALAPPDATA%\DevCrew` on Windows, `~/.devcrew` elsewhere, or
 | `bench/` (this repository) | The benchmark: briefs, seeds and hidden checks |
 | `node-rules.md` (this repository) | The rules every node gets in place of your personal instruction files |
 
-Node folders in a run are named by step: `01-spec`, `02-acceptance`, `03-split-<n>`, `04-tests`, `04-scenarios`, `04-tests-fix-<n>`, `unit-<unit>-<attempt>` and `unit-<unit>-<attempt>-review`, `replan-<unit>`, `05-review-<round>`, `05-tests-revise-<round>`, `05-tests-dispute-<round>`, `06-walkthrough`, `06-learn`. Each holds `request.txt` and the provider's raw output: `events.jsonl`, `answer.json` and `schema.json` for Codex; `result.json` and `rules.md` for Claude; `prompt.txt` and `stdout.log` for Devin and command accounts; `handoff.txt` (the answer) for all but Codex; `stderr.log` for all. Finished steps a resume reuses (everything except unit attempts, reviews and test revisions) also have `output.json`.
+Node folders in a run are named by step: `01-spec`, `02-acceptance`, `03-split-<n>`, `04-tests`, `04-scenarios`, `04-tests-fix-<n>`, `unit-<unit>-<attempt>` and `unit-<unit>-<attempt>-review`, `replan-<unit>`, `05-review-<round>`, `05-tests-revise-<round>`, `05-tests-dispute-<round>`, `06-walkthrough`, `06-learn`. Each holds `request.txt` and the provider's raw output: `events.jsonl`, `answer.json` and `schema.json` for Codex; `result.json` (Claude's stream-json output, which ends with the result) and `rules.md` for Claude; `prompt.txt` and `stdout.log` for Devin and command accounts; `handoff.txt` (the answer) for all but Codex; `stderr.log` for all. Finished steps a resume reuses (everything except unit attempts, reviews and test revisions) also have `output.json`.
 
 ## Troubleshooting
 
@@ -854,6 +905,8 @@ Node folders in a run are named by step: `01-spec`, `02-acceptance`, `03-split-<
 | --- | --- |
 | `Paused: ... usage limit` | Every account for a role is out of usage, or `fallback` is `pause`. Run `dc resume <run>` after a limit resets, or add an account |
 | `X hit its usage limit, so Y takes its ... work` | Expected. The run continues on Y; the report's Crew table shows it |
+| `X is nearly out of usage (... percent of a window used), so other accounts go first` | Expected. X still takes work nothing else can; `dc accounts` shows its windows |
+| `X cannot use <model>, so it retries on <model>` | Expected the first time. The refused model is saved in `usage.json`; delete it from `unavailableModels` there once your plan includes it |
 | `Warning: A and B share a login` | Sign B in to its own account in its config folder, or drop one entry |
 | `no account can take ... work` | Every account is restricted away from that role. Widen `roles` on one account |
 | An account is ranked wrong | Set its `plan`, or its `weight`, and check with `dc accounts` |
@@ -886,7 +939,9 @@ Node folders in a run are named by step: `01-spec`, `02-acceptance`, `03-split-<
 - Codex still reads your `~/.codex/AGENTS.md` and Devin its `~/.config/devin/AGENTS.md`; devcrew's rules lead each prompt and take precedence.
 - A Devin builder runs in Devin's `smart` mode: edits are approved and commands pass Devin's own safety check, not devcrew's allow and deny rules. A command account likewise runs under its CLI's permissions. The scope check and the gate still judge every diff.
 - Devin and command accounts report no cost or tokens, so the budget does not count them.
-- Role strengths and plan tiers are starting points, not measurements. Adjust with `weight`, `roles` and `plan`.
+- Provider strengths and plan tiers are starting points. Measured strengths adjust them from your runs, but only from three signals (gate merges, plan validation, test prechecks) plus call failures, within 0.7 to 1.3, and only once an account has a few runs in a role. `weight`, `roles` and `plan` still override.
+- The model ladder names Claude's aliases and reads Codex's model list, but which model is best for a role is a judgment, not a measurement. Pin your own with `model` or `models`.
+- Usage windows come from Claude and Codex only. Devin and command accounts still count only limit hits.
 - Ten-account runs are covered by the end-to-end tests with faked agents; real runs have used Codex, two Claude logins and Devin together.
 - Evolve is expensive: every candidate costs several full devcrew runs. Ten benchmark tasks are a small sample, one run per task is noisy (use `--repeats`), and a gain on ten small briefs may not carry to large codebases. The held-out check guards against the worst of it, not all of it.
 - Hidden checks are kept from the improver and from every run's agents by being absent from what they are given (the candidate checkout leaves `bench/` out, checks are copied in only after a run, and patches are scanned for benchmark text). That is not a sandbox: an agent that went looking on disk could find the repository's `bench/` folder. In the code tier, candidate code itself runs the benchmark.
@@ -899,7 +954,7 @@ Node folders in a run are named by step: `01-spec`, `02-acceptance`, `03-split-<
 npm test
 ```
 
-`npm test` runs `node --test` over `test/*.test.mjs`; temp folders the tests make are removed when each file finishes (set `DEVCREW_KEEP_TMP=1` to keep them). The end-to-end tests in `test/pipeline.test.mjs` build a small CLI in temporary repositories with real git, worktrees, checks, gate, merges, learning, rollback detection and ship. They also crash and resume a run, cap one by budget and reopen it with more, pause one on a usage limit, replan a unit that keeps failing, keep a unit merged when its integration correction fails, send findings about the checks back to the test writer, route a correction the worker refuses to the test writer, keep integration fixes away from hard-lane files, drop a stale integration fix on resume, hand Codex's and Pro's nodes to Max when they hit their limits, and run one brief on ten accounts of four providers (roles by strength and plan, a limit that falls through, reviews kept off the builders' provider). Only the model calls are faked. `test/accounts.test.mjs` covers ranking, detection on a fake home folder, roster validation, reset-time parsing, the crew's fallback, spreading and pinning, schema checks on text answers, and a command account run against a real stand-in CLI. `test/evolve.test.mjs` runs whole campaigns on a throwaway devcrew repository with real git worktrees: a helpful change survives and is promoted, a change to the gate and a change naming a task are discarded, a regression stops at screening, the improver never sees `bench/`, a usage limit pauses and resumes without rescoring, and the budget stops new generations while leaving room for the full held-out check. It also covers clade counts, Thompson selection, the floor, the modes, overlay bounds and the shipped benchmark. `test/bench.test.mjs` covers provenance from the trace, run scoring, the benchmark roster and leak matching; `test/graph.test.mjs` the plan validator, scheduler, gate and envelope; `test/layers.test.mjs` the wrong-reason classifier, trajectory, rollback rates, budget, compaction, cut checks, allow and deny rules, offline environment and node rules; `test/schemas.test.mjs` JSON extraction from text answers.
+`npm test` runs `node --test` over `test/*.test.mjs`; temp folders the tests make are removed when each file finishes (set `DEVCREW_KEEP_TMP=1` to keep them). The end-to-end tests in `test/pipeline.test.mjs` build a small CLI in temporary repositories with real git, worktrees, checks, gate, merges, learning, rollback detection and ship. They also crash and resume a run, cap one by budget and reopen it with more, pause one on a usage limit, replan a unit that keeps failing, keep a unit merged when its integration correction fails, send findings about the checks back to the test writer, route a correction the worker refuses to the test writer, keep integration fixes away from hard-lane files, drop a stale integration fix on resume, hand Codex's and Pro's nodes to Max when they hit their limits, and run one brief on ten accounts of four providers (roles by strength and plan, a limit that falls through, reviews kept off the builders' provider). Only the model calls are faked. `test/accounts.test.mjs` covers ranking, detection on a fake home folder, roster validation, reset-time parsing, the crew's fallback, spreading and pinning, schema checks on text answers, and a command account run against a real stand-in CLI. `test/evolve.test.mjs` runs whole campaigns on a throwaway devcrew repository with real git worktrees: a helpful change survives and is promoted, a change to the gate and a change naming a task are discarded, a regression stops at screening, the improver never sees `bench/`, a usage limit pauses and resumes without rescoring, and the budget stops new generations while leaving room for the full held-out check. It also covers clade counts, Thompson selection, the floor, the modes, overlay bounds and the shipped benchmark. `test/bench.test.mjs` covers provenance from the trace, run scoring, the benchmark roster and leak matching; `test/graph.test.mjs` the plan validator, scheduler, gate and envelope; `test/layers.test.mjs` the wrong-reason classifier, trajectory, rollback rates, budget, compaction, cut checks, allow and deny rules, offline environment and node rules; `test/schemas.test.mjs` JSON extraction from text answers; `test/models.test.mjs` the model ladder per plan and role, step-down near a limit and refused models, usage windows from Claude stream lines and Codex session files, headroom in the ranking, measured strengths from run traces, and benchmark runs that keep models steady. No test reads this machine's Codex home.
 
 | File | Role |
 | --- | --- |
@@ -918,7 +973,10 @@ npm test
 | `src/checks.mjs` | Check runner, scope check, wrong-reason classifier, allow and deny rules |
 | `src/trajectory.mjs` | Attempt history: diff size, scope violations, repeated failures |
 | `src/memory.mjs` | Constraints and rollback history |
-| `src/budget.mjs`, `src/codexUsage.mjs` | Spend caps and Codex subagent metering |
+| `src/models.mjs` | The model ladder per provider and the pick per plan, role and headroom |
+| `src/limits.mjs` | Usage windows from Claude's stream output and Codex's rate limits |
+| `src/measure.mjs` | Measured strengths per account and role from the traces of your runs |
+| `src/budget.mjs`, `src/codexUsage.mjs` | Spend caps, Codex subagent metering and Codex usage windows from its session files |
 | `src/report.mjs` | `dc trace` summary |
 | `src/git.mjs`, `src/glob.mjs`, `src/config.mjs`, `src/util.mjs` | Git helpers and the cache excludes, ownership globs, defaults and devcrew 2 key mapping, data root and utilities |
 | `node-rules.md` | Rules every node gets (part of the overlay evolve may change) |

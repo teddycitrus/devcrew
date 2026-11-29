@@ -1,5 +1,9 @@
-import { PROVIDERS, rank, rolePool, builderPool, score, loadUsage, recordLimit, clearLimit } from './accounts.mjs'
+import { PROVIDERS, NODE_ROLES, rank, rolePool, builderPool, score, loadUsage, refreshCodexWindows, recordLimit, clearLimit, recordWindows, markModelUnavailable, tierOf, NEARLY_OUT } from './accounts.mjs'
+import { modelFor, usedShare } from './models.mjs'
+import { measuredStrengths } from './measure.mjs'
 import { allowRules, denyRules } from './checks.mjs'
+
+export { NODE_ROLES }
 
 // The crew turns a role request into a call on one account. It picks the best account for the role
 // that still has usage, spreads builders across accounts, keeps a unit on the account that started
@@ -7,19 +11,11 @@ import { allowRules, denyRules } from './checks.mjs'
 // its usage limit or fails the call for a reason of its own. Run code asks for roles; only this file
 // knows which provider answers.
 
-// Each node's role and what it may touch: none (no tools), web, read, or write.
-export const NODE_ROLES = {
-  spec: ['architect', 'read'], split: ['architect', 'read'], replan: ['architect', 'read'],
-  tests: ['tester', 'write'], 'tests-fix': ['tester', 'write'], 'tests-revise': ['tester', 'write'],
-  'unit-review': ['reviewer', 'read'], review: ['reviewer', 'write'],
-  unit: ['builder', 'write'], acceptance: ['outsider', 'web'], scenarios: ['outsider', 'none'],
-  walkthrough: ['outsider', 'none'], learn: ['learner', 'none'], improve: ['improver', 'write'],
-}
 export const roleOf = node => NODE_ROLES[kindOf(node)] ?? ['architect', 'read']
 const kindOf = node => String(node).split(':')[0]
 
 export function createCrew({ roster, raw, cfg = {}, trace, say = () => {}, now = () => new Date() }) {
-  const usage = loadUsage()
+  const usage = refreshCodexWindows(roster, loadUsage())
   // Limits hit in this run exclude the account. Limits remembered from earlier runs only send it to the
   // back of the line: the reset time is often a guess, and a resume should still try it if nothing else can.
   const down = new Map()
@@ -27,12 +23,35 @@ export function createCrew({ roster, raw, cfg = {}, trace, say = () => {}, now =
   const inflight = new Map()
   // Accounts that failed a node kind in this run, for reasons other than a limit, go last for that kind.
   const failedAt = new Map()
-  const tally = new Map(roster.accounts.map(a => [a.id, { calls: 0, costUsd: 0, tokens: 0, limited: null }]))
+  const tally = new Map(roster.accounts.map(a => [a.id, { calls: 0, costUsd: 0, tokens: 0, limited: null, models: new Set() }]))
+  // Benchmark runs keep models and ranking steady, so evolve compares harnesses, not usage levels.
+  const steady = process.env.DEVCREW_EVAL === '1'
+  // How each account has done each role in your recent runs; cfg.measuredStrengths: false turns it off.
+  const measured = steady || cfg.measuredStrengths === false ? {} : measuredStrengths()
+  const modelUsage = () => (steady
+    ? Object.fromEntries(Object.entries(usage).map(([id, u]) => [id, { unavailableModels: u.unavailableModels }]))
+    : usage)
+  const nearlyOut = id => {
+    const used = usedShare(usage[id], now())
+    return used != null && used >= NEARLY_OUT ? `nearly out of usage (${Math.round(used * 100)} percent of a window used)` : null
+  }
   for (const a of roster.accounts) {
     const until = usage[a.id]?.limitedUntil
     if (until && new Date(until) > now()) cooling.set(a.id, `limited in an earlier run until about ${new Date(until).toLocaleString()}`)
+    else if (nearlyOut(a.id)) cooling.set(a.id, nearlyOut(a.id))
   }
-  const opts = () => ({ usage, now: now() })
+  const opts = () => ({ usage: steady ? modelUsage() : usage, now: now(), measured })
+  // Keep the in-memory view and usage.json in step with what the providers report.
+  const noteWindows = (acct, windows) => {
+    if (!windows) return
+    usage[acct.id] = { ...(usage[acct.id] ?? {}), windows }
+    recordWindows(acct.id, windows, now())
+    const why = nearlyOut(acct.id)
+    if (why && !cooling.has(acct.id)) {
+      cooling.set(acct.id, why)
+      say(`${acct.label} is ${why}, so other accounts go first.`)
+    }
+  }
   const allowFallback = (acct, role) => !(cfg.fallback === 'pause'
     || (acct.provider === 'codex' && cfg.codexFallback === 'pause')
     || (role === 'outsider' && cfg.proFallback === 'pause'))
@@ -76,7 +95,9 @@ export function createCrew({ roster, raw, cfg = {}, trace, say = () => {}, now =
 
   // Provider-specific arguments for one request.
   const translate = (acct, role, access, req) => {
-    const base = { node: req.node, stageDir: req.stageDir, cwd: req.cwd, prompt: req.prompt, schema: req.schema, effort: req.effort, account: acct.id, model: acct.model ?? undefined, timeoutMs: req.timeoutMs ?? (cfg.timeoutMinutes?.[role] ?? 25) * 60000 }
+    // The devcrew 2 key codex.model still pins every Codex account that sets no model of its own.
+    const model = (acct.provider === 'codex' && !acct.model && cfg.codex?.model) || modelFor(acct, role, { tierOf, usage: modelUsage(), now: now() })
+    const base = { node: req.node, stageDir: req.stageDir, cwd: req.cwd, prompt: req.prompt, schema: req.schema, effort: req.effort, account: acct.id, model: model ?? undefined, timeoutMs: req.timeoutMs ?? (cfg.timeoutMinutes?.[role] ?? 25) * 60000 }
     const resumable = req.resume && req.pin === acct.id && PROVIDERS[acct.provider].resume
     if (req.resume && !resumable) base.prompt = req.freshPrompt ?? req.prompt
     if (acct.provider === 'codex') return { ...base, home: acct.home, sandbox: access === 'write' ? 'workspace-write' : 'read-only' }
@@ -110,10 +131,13 @@ export function createCrew({ roster, raw, cfg = {}, trace, say = () => {}, now =
       inflight.set(acct.id, (inflight.get(acct.id) ?? 0) + 1)
       const t = tally.get(acct.id)
       t.calls++
+      const args = translate(acct, role, access, req)
       try {
-        const r = await raw[acct.provider](translate(acct, role, access, req))
+        const r = await raw[acct.provider](args)
         if (cooling.delete(acct.id)) clearLimit(acct.id)
         failedAt.get(kindOf(req.node))?.delete(acct.id)
+        noteWindows(acct, r.windows)
+        if (r.model ?? args.model) t.models.add(r.model ?? args.model)
         t.costUsd += r.costUsd ?? 0
         t.tokens += r.tokens ?? 0
         trace?.usage({ node: req.node, costUsd: r.costUsd ?? 0, tokens: r.tokens ?? 0 })
@@ -122,6 +146,16 @@ export function createCrew({ roster, raw, cfg = {}, trace, say = () => {}, now =
         t.costUsd += err.costUsd ?? 0
         t.tokens += err.tokens ?? 0
         trace?.usage({ node: req.node, costUsd: err.costUsd ?? 0, tokens: err.tokens ?? 0 })
+        noteWindows(acct, err.windows)
+        // The login turned the model down: remember it and try the same account on its next model.
+        if (err.modelUnavailable && args.model) {
+          markModelUnavailable(acct.id, args.model)
+          usage[acct.id] = { ...(usage[acct.id] ?? {}), unavailableModels: [...new Set([...(usage[acct.id]?.unavailableModels ?? []), args.model])] }
+          trace?.log({ node: `${acct.id}-model`, at: req.node, account: acct.id, model: args.model, reason: err.message })
+          say(`${acct.label} cannot use ${args.model}, so it retries on ${modelFor(acct, role, { tierOf, usage: modelUsage(), now: now() }) ?? 'its default model'}.`)
+          tried.pop()
+          continue
+        }
         // A failure of the account's own (a refused tool call, no usable answer, a crash or timeout) moves
         // the node to the next candidate. Each account is tried once per call, so a task that fails
         // everywhere stops after one pass. Errors without a kind come from devcrew itself and stop here.
@@ -156,7 +190,8 @@ export function createCrew({ roster, raw, cfg = {}, trace, say = () => {}, now =
     label: (role, req = {}) => candidates(role, req)[0]?.label ?? 'No account',
     isDown: id => down.has(id),
     downList: () => [...down.entries(), ...cooling.entries()],
-    tallies: () => roster.accounts.map(a => ({ id: a.id, label: a.label, provider: a.provider, ...tally.get(a.id) })),
+    tallies: () => roster.accounts.map(a => ({ id: a.id, label: a.label, provider: a.provider, ...tally.get(a.id), models: [...tally.get(a.id).models] })),
+    measured,
     roster,
   }
 }

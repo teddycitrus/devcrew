@@ -2,6 +2,9 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { dataRoot, readJson, writeJson } from './util.mjs'
+import { modelFor, usedShare } from './models.mjs'
+import { describeWindows } from './limits.mjs'
+import { latestWindows } from './codexUsage.mjs'
 
 // Accounts are the coding-agent logins devcrew may use, up to MAX_ACCOUNTS. Each node of a run asks
 // for a role; the roster ranks the accounts for that role by what the provider is good at, the plan
@@ -22,6 +25,15 @@ export const ROLE_WORK = {
   improver: 'changes the devcrew harness itself in devcrew evolve, from the traces of earlier candidates',
 }
 const LIGHT = new Set(['outsider', 'learner'])
+
+// Each node's role and what it may touch: none (no tools), web, read, or write.
+export const NODE_ROLES = {
+  spec: ['architect', 'read'], split: ['architect', 'read'], replan: ['architect', 'read'],
+  tests: ['tester', 'write'], 'tests-fix': ['tester', 'write'], 'tests-revise': ['tester', 'write'],
+  'unit-review': ['reviewer', 'read'], review: ['reviewer', 'write'],
+  unit: ['builder', 'write'], acceptance: ['outsider', 'web'], scenarios: ['outsider', 'none'],
+  walkthrough: ['outsider', 'none'], learn: ['learner', 'none'], improve: ['improver', 'write'],
+}
 
 // What each provider is good at, 0 to 10, and what its CLI supports. Scores are a starting
 // point; an account's `weight` scales them and `roles` restricts them.
@@ -117,9 +129,42 @@ export function recordLimit(accountId, message, now = new Date()) {
   const usage = loadUsage()
   const prev = usage[accountId] ?? {}
   const hits = [...(prev.hits ?? []), now.toISOString()].filter(t => now - new Date(t) < 7 * 864e5).slice(-20)
-  usage[accountId] = { limitedUntil: resetTime(message, now).toISOString(), hits, last: String(message).slice(0, 300) }
+  // Keep what else is known about the account (usage windows, refused models).
+  usage[accountId] = { ...prev, limitedUntil: resetTime(message, now).toISOString(), hits, last: String(message).slice(0, 300) }
   writeJson(usageFile(), usage)
   return usage[accountId]
+}
+
+// The usage windows a provider reported during a call, so later picks know how close an account is.
+export function recordWindows(accountId, windows, now = new Date()) {
+  if (!windows || !Object.keys(windows).length) return
+  const usage = loadUsage()
+  usage[accountId] = { ...(usage[accountId] ?? {}), windows, windowsAt: now.toISOString() }
+  writeJson(usageFile(), usage)
+}
+
+// Codex writes its usage windows into every session file, so the newest one says where each Codex
+// login stands, even after interactive use. Updates usage.json when the file is newer than what it has.
+export function refreshCodexWindows(roster, usage = loadUsage()) {
+  for (const a of roster.accounts.filter(x => x.provider === 'codex')) {
+    const root = path.join(a.home ?? (process.env.CODEX_HOME || path.join(os.homedir(), '.codex')), 'sessions')
+    const found = latestWindows({ root })
+    const known = usage[a.id]?.windowsAt
+    if (!found || (known && new Date(known) >= new Date(found.at))) continue
+    usage[a.id] = { ...(usage[a.id] ?? {}), windows: found.windows, windowsAt: found.at }
+    recordWindows(a.id, found.windows, new Date(found.at))
+  }
+  return usage
+}
+
+// A model this login turned down; it is skipped from then on.
+export function markModelUnavailable(accountId, model) {
+  if (!model) return
+  const usage = loadUsage()
+  const entry = usage[accountId] ?? {}
+  entry.unavailableModels = [...new Set([...(entry.unavailableModels ?? []), model])]
+  usage[accountId] = entry
+  writeJson(usageFile(), usage)
 }
 
 export function clearLimit(accountId) {
@@ -160,16 +205,27 @@ export function resetTime(message, now = new Date()) {
   return new Date(now.getTime() + 36e5)
 }
 
-// How well an account fits a role right now: provider strength times plan, scaled by weight,
-// lowered by recent limit hits. Zero when the account is restricted to other roles.
-export function score(account, role, { usage = {}, now = new Date() } = {}) {
+// Past this share of any usage window an account goes to the back of the line, as if limited.
+export const NEARLY_OUT = 0.97
+
+// Headroom: full score up to 75 percent of the fullest live window, then down to 0.35 at 100 percent.
+export function headroom(entry, now = new Date()) {
+  const used = usedShare(entry, now)
+  return used == null || used <= 0.75 ? 1 : Math.max(0.35, 1 - (used - 0.75) * 2.6)
+}
+
+// How well an account fits a role right now: provider strength times plan, scaled by weight and by
+// how it has done in your runs, lowered by recent limit hits and by how much usage it has left.
+// Zero when the account is restricted to other roles.
+export function score(account, role, { usage = {}, now = new Date(), measured = {} } = {}) {
   if (account.roles && !account.roles.includes(role)) return 0
   const base = PROVIDERS[account.provider].scores[role] ?? 0
   const tier = tierOf(account)
   // A smaller plan lowers an account for heavy work without erasing what its provider is good at.
   const fit = LIGHT.has(role) ? 1.2 - tier * 0.6 : 0.5 + tier * 0.5
   const recent = (usage[account.id]?.hits ?? []).filter(t => now - new Date(t) < 864e5).length
-  return base * fit * account.weight * 0.85 ** Math.min(recent, 3)
+  const shown = measured[account.id]?.[role]?.mult ?? 1
+  return base * fit * account.weight * shown * headroom(usage[account.id], now) * 0.85 ** Math.min(recent, 3)
 }
 
 // Accounts for a role, best first. An explicit roles list leads; every other account that may take
@@ -206,21 +262,36 @@ export function autoParallel(roster, opts = {}) {
 }
 
 // What `devcrew accounts` prints: each account, then who takes each role, best first.
-export function describeRoster(roster, { usage = loadUsage(), now = new Date() } = {}) {
+export function describeRoster(roster, { usage = loadUsage(), now = new Date(), measured = {} } = {}) {
+  const opts = { usage, now, measured }
   const lines = [`Accounts (${roster.source === 'default' ? 'default crew; run devcrew accounts detect --write to set your own' : roster.source}):`]
   const width = Math.max(...roster.accounts.map(a => a.id.length))
   for (const a of roster.accounts) {
     const until = usage[a.id]?.limitedUntil
     const limit = until && new Date(until) > now ? `, limited until about ${new Date(until).toLocaleString()}` : ''
     const where = a.configDir ? `, config ${a.configDir}` : a.home ? `, home ${a.home}` : ''
-    lines.push(`  ${a.id.padEnd(width)}  ${a.provider.padEnd(7)}  plan ${a.plan ?? 'unknown'}${a.model ? `, model ${a.model}` : ''}${a.roles ? `, only ${a.roles.join('/')}` : ''}${where}${limit}`)
+    const windows = describeWindows(usage[a.id]?.windows, now)
+    const refused = usage[a.id]?.unavailableModels?.length ? `, cannot use ${usage[a.id].unavailableModels.join('/')}` : ''
+    lines.push(`  ${a.id.padEnd(width)}  ${a.provider.padEnd(7)}  plan ${a.plan ?? 'unknown'}${a.model ? `, model ${a.model}` : ''}${a.roles ? `, only ${a.roles.join('/')}` : ''}${where}${windows ? `, used ${windows}` : ''}${refused}${limit}`)
   }
-  lines.push('', 'Roles, best first:')
+  lines.push('', 'Roles, best first (model in brackets):')
+  const named = (a, role) => {
+    const m = modelFor(a, role, { tierOf, usage, now })
+    return m ? `${a.id} [${m}]` : a.id
+  }
   for (const role of ROLES) {
-    const list = role === 'builder' ? builderPool(roster, { usage, now }) : rank(roster, role, { usage, now })
-    const shown = list.slice(0, 4).map(a => a.id).join(', ') + (list.length > 4 ? `, +${list.length - 4}` : '')
-    lines.push(`  ${role.padEnd(9)}  ${shown || '(no account)'}${role === 'builder' ? `  (up to ${autoParallel(roster, { usage, now })} units at once)` : ''}`)
+    const list = role === 'builder' ? builderPool(roster, opts) : rank(roster, role, opts)
+    const shown = list.slice(0, 4).map(a => named(a, role)).join(', ') + (list.length > 4 ? `, +${list.length - 4}` : '')
+    lines.push(`  ${role.padEnd(9)}  ${shown || '(no account)'}${role === 'builder' ? `  (up to ${autoParallel(roster, opts)} units at once)` : ''}`)
   }
+  const rows = []
+  for (const a of roster.accounts) {
+    for (const role of ROLES) {
+      const m = measured[a.id]?.[role]
+      if (m && m.n >= 3) rows.push(`  ${a.id.padEnd(width)}  ${role.padEnd(9)}  ${m.mult.toFixed(2)}x  (${m.ok} of ${m.n} good)`)
+    }
+  }
+  if (rows.length) lines.push('', 'Measured in your recent runs (1.00x is the average for the role):', ...rows)
   return lines.join('\n')
 }
 

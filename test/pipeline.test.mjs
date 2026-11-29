@@ -11,6 +11,8 @@ import { tmpDir } from './tmp.mjs'
 
 const home = tmpDir('devcrew-home')
 process.env.DEVCREW_HOME = home
+// Never read this machine's Codex sessions or model list.
+process.env.CODEX_HOME = tmpDir('devcrew-codex-home')
 // Usage limits are remembered across runs; each test starts with none.
 beforeEach(() => fs.rmSync(path.join(home, 'usage.json'), { force: true }))
 const { newRun, resume, ship, runs, traceSummary } = await import('../src/run.mjs')
@@ -548,7 +550,9 @@ test('ten accounts of four providers share one run: roles by strength and plan, 
   assert.match(trace, /"node":"codex-2-fallback"/)
   const report = fs.readFileSync(path.join(home, 'runs', state.runId, 'report.md'), 'utf8')
   assert.match(report, /\| Unit \| Lane \| Status \| Built by \|/)
-  assert.match(report, /## Crew[\s\S]*\| Codex \(codex-2\) \| codex \| 1 \|[^\n]*hit its usage limit/)
+  assert.match(report, /## Crew[\s\S]*\| Codex \(codex-2\) \| codex \| [^|]*\| 1 \|[^\n]*hit its usage limit/)
+  assert.match(report, /\| Claude \(max-2\) \| claude \| fable, opus \|/, 'a top Claude plan runs its most capable model on judgment work and its main model on building')
+  assert.match(report, /\| Claude \(free\) \| claude \| sonnet \|/, 'light work runs on the everyday model')
 })
 
 test('a builder that refuses a tool call hands the unit to the next builder, and the run finishes', { timeout: 300000 }, async () => {
