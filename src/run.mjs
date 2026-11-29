@@ -102,14 +102,14 @@ function loadState(runId) {
   return state
 }
 
-export async function newRun({ project, brief, agents, interactive = process.stdin.isTTY, ask, budget }) {
+export async function newRun({ project, brief, agents, interactive = process.stdin.isTTY, ask, budget, use }) {
   const root = path.resolve(project)
   const base = await prepareProject(root)
   const runId = newRunId()
   const runDir = ensureDir(runDirOf(runId))
   const state = {
     version: 2, runId, project: root, ...(process.env.DEVCREW_EVAL === '1' ? { eval: true } : {}), base, branch: `devcrew/${runId}`, status: 'running', brief,
-    started: new Date().toISOString(), budget: budget ?? null, nodes: {}, units: {}, unitStates: {},
+    started: new Date().toISOString(), budget: budget ?? null, ...(use?.length ? { use } : {}), nodes: {}, units: {}, unitStates: {},
     handoffs: {}, replanCount: {}, learn: { corrections: [], replans: [], findings: [] }, skipped: [],
     pid: process.pid,
   }
@@ -124,9 +124,13 @@ export async function newRun({ project, brief, agents, interactive = process.std
 // Continue a failed or interrupted run. Finished nodes come back from their saved outputs;
 // units keep their worktrees, sessions, returns and attempt history.
 // A larger budget reopens work the old budget skipped, even on a run that already finished.
-export async function resume(runId, { agents, interactive = process.stdin.isTTY, ask, force = false, budget } = {}) {
+export async function resume(runId, { agents, interactive = process.stdin.isTTY, ask, force = false, budget, use } = {}) {
   const state = loadState(runId)
   if (state.status === 'shipped' || state.status === 'dropped') throw new Error(`Run ${runId} is ${state.status}; there is nothing to resume.`)
+  if (use?.length) {
+    state.use = use
+    say(`${runId} now uses only ${use.join(', ')}.`)
+  }
   if (budget) {
     state.budget = { ...(state.budget ?? {}), ...budget }
     say(`Budget for ${runId} is now ${JSON.stringify(state.budget)}.`)
@@ -168,7 +172,9 @@ async function execute({ state, agents: injected, interactive, ask }) {
   const raw = injected ?? makeAgents({ cfg, trace })
   // Harness: every call goes through the crew, which picks the account for its role, meters it in one
   // place (so faked and real agents count the same way), and moves work on when an account hits its limit.
-  const roster = loadRoster(cfg)
+  // The accounts turned on in your accounts file, or only those named for this run (--use).
+  const roster = loadRoster(cfg, { use: state.use ?? null })
+  if (state.use) say(`This run uses only ${state.use.join(', ')}.`)
   const crew = createCrew({ roster, raw, cfg, trace, say, startWindows: state.windowsAtStart ?? null })
   // Where every account's usage windows stood when the run began, so its rise is measured from there.
   if (!state.windowsAtStart) state.windowsAtStart = crew.windowsAtStart()

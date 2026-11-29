@@ -21,6 +21,8 @@ param(
 
     [int]$Days,
 
+    [string[]]$Use,
+
     [switch]$Force,
 
     [switch]$Write,
@@ -57,6 +59,11 @@ Build from one brief (automatic):
                                  (ceiling on any usage window), -BudgetUsagePoints
                                  (window points one run may use per account).
   dc usage [-Days 7]             Spend per account and each account's usage windows.
+  dc accounts                    Every account, on or off, with its usage and resets.
+  dc accounts only max,devin     Use just these accounts from now on (off/on for one).
+  dc accounts order builder devin,max
+                                 Who goes first for a role (all for every role).
+  dc new -Use max,devin "..."    Use only these accounts for this one run.
   dc budget                      The budget a run would use, and where it is set.
   dc budget set usagePercent 90  Set a budget for every project (-Folder for one).
   dc budget clear usagePercent   Remove it again.
@@ -117,6 +124,7 @@ if ($Mode -in 'new', 'resume', 'trace', 'ship', 'drop', 'runs', 'accounts', 'evo
     if ($PSBoundParameters.ContainsKey('BudgetUsagePercent')) { $nodeArgs += @('--budget-usage-percent', [string]$BudgetUsagePercent) }
     if ($PSBoundParameters.ContainsKey('BudgetUsagePoints')) { $nodeArgs += @('--budget-usage-points', [string]$BudgetUsagePoints) }
     if ($Days) { $nodeArgs += @('--days', [string]$Days) }
+    if ($Use) { $nodeArgs += @('--use', ($Use -join ',')) }
     if ($Force) { $nodeArgs += '--force' }
     if ($Write) { $nodeArgs += '--write' }
     if ($Generations) { $nodeArgs += @('--generations', [string]$Generations) }

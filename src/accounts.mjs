@@ -3,7 +3,6 @@ import os from 'node:os'
 import path from 'node:path'
 import { dataRoot, readJson, writeJson } from './util.mjs'
 import { modelFor, usedShare } from './models.mjs'
-import { describeWindows } from './limits.mjs'
 import { latestWindows } from './codexUsage.mjs'
 
 // Accounts are the coding-agent logins devcrew may use, up to MAX_ACCOUNTS. Each node of a run asks
@@ -99,28 +98,84 @@ export function legacyRoster(cfg = {}) {
 
 export const accountsFile = () => path.join(dataRoot(), 'accounts.json')
 
-// The roster comes from the project's config, then your accounts file, then the default crew.
-export function loadRoster(cfg = {}) {
+// The default crew as an accounts file, so turning accounts on and off works before you write one.
+export function defaultSpec(cfg = {}) {
+  const legacy = legacyRoster(cfg)
+  return {
+    accounts: legacy.accounts.map(a => ({ id: a.id, provider: a.provider, plan: a.plan ?? undefined, label: a.label, ...(a.configDir ? { configDir: a.configDir } : {}), ...(a.model ? { model: a.model } : {}) })),
+    roles: legacy.roles,
+  }
+}
+
+// Turn accounts on or off, keep only some on, or set who goes first for a role. Each returns a new
+// accounts-file object; ids must name accounts in it, and at least one account stays on.
+const known = (spec, ids) => {
+  const unknown = ids.filter(id => !spec.accounts.some(a => a.id === id))
+  if (unknown.length) throw new Error(`No account named ${unknown.join(', ')}. Accounts: ${spec.accounts.map(a => a.id).join(', ')}.`)
+}
+const atLeastOne = spec => {
+  const on = spec.accounts.filter(a => a.enabled !== false)
+  if (!on.length) throw new Error('That would turn every account off. Keep at least one on.')
+  if (on.length > MAX_ACCOUNTS) throw new Error(`devcrew uses at most ${MAX_ACCOUNTS} accounts at once; that would turn on ${on.length}.`)
+  return spec
+}
+export function setEnabled(spec, ids, on) {
+  known(spec, ids)
+  return atLeastOne({ ...spec, accounts: spec.accounts.map(a => (ids.includes(a.id) ? { ...a, enabled: on } : a)) })
+}
+export function keepOnly(spec, ids) {
+  known(spec, ids)
+  return atLeastOne({ ...spec, accounts: spec.accounts.map(a => ({ ...a, enabled: ids.includes(a.id) })) })
+}
+// order(spec, 'builder', ['devin', 'max']) puts devin first for building. 'all' sets every role, skipping
+// accounts limited to other roles; ids ['auto'] removes the list so the crew ranks by strength.
+export function setOrder(spec, role, ids) {
+  if (role !== 'all' && !ROLES.includes(role)) throw new Error(`Unknown role ${role}. Roles: ${ROLES.join(', ')}, or all.`)
+  const auto = ids.length === 1 && ids[0] === 'auto'
+  if (!auto) known(spec, ids)
+  const roles = { ...(spec.roles ?? {}) }
+  for (const r of role === 'all' ? ROLES : [role]) {
+    if (auto) { delete roles[r]; continue }
+    const fit = ids.filter(id => { const a = spec.accounts.find(x => x.id === id); return !a.roles || a.roles.includes(r) })
+    if (fit.length) roles[r] = fit
+    else if (role !== 'all') throw new Error(`None of ${ids.join(', ')} may take ${r} work (see each account's "roles").`)
+  }
+  return { ...spec, roles }
+}
+
+// The roster comes from the project's config, then your accounts file, then the default crew. `use`
+// narrows it to those account ids for one run (devcrew new --use), whatever the file has turned on.
+export function loadRoster(cfg = {}, { use = null } = {}) {
   const fromProject = Array.isArray(cfg.accounts) ? { accounts: cfg.accounts, roles: cfg.roles } : null
   const file = fromProject ? null : readJson(accountsFile(), null)
-  const spec = fromProject ?? file
+  const spec = fromProject ?? file ?? (use ? { ...defaultSpec(cfg), roles: { ...defaultSpec(cfg).roles, ...(cfg.roles ?? {}) } } : null)
   if (!spec) {
     const legacy = legacyRoster(cfg)
     if (cfg.roles) legacy.roles = { ...legacy.roles, ...cfg.roles }
     return legacy
   }
-  const accounts = (spec.accounts ?? []).map(normalize).filter(a => a.enabled)
-  if (!accounts.length) throw new Error('The accounts list is empty. Run devcrew accounts detect, or add accounts to accounts.json.')
+  const every = (spec.accounts ?? []).map(normalize)
+  if (use?.length) {
+    const unknown = use.filter(id => !every.some(a => a.id === id))
+    if (unknown.length) throw new Error(`No account named ${unknown.join(', ')}. Accounts: ${every.map(a => a.id).join(', ')}.`)
+  }
+  const accounts = every.filter(a => (use?.length ? use.includes(a.id) : a.enabled))
+  if (!accounts.length) throw new Error('No account is turned on. Turn one on with devcrew accounts on <id>, or run devcrew accounts detect.')
   if (accounts.length > MAX_ACCOUNTS) throw new Error(`devcrew uses at most ${MAX_ACCOUNTS} accounts; ${accounts.length} are enabled. Disable some with "enabled": false.`)
   const ids = accounts.map(a => a.id)
   const dup = ids.find((x, i) => ids.indexOf(x) !== i)
   if (dup) throw new Error(`Two accounts share the id ${dup}.`)
-  const roles = { ...(spec.roles ?? {}), ...(fromProject ? {} : cfg.roles ?? {}) }
-  for (const [role, list] of Object.entries(roles)) {
+  const named = { ...(spec.roles ?? {}), ...(fromProject ? {} : cfg.roles ?? {}) }
+  // A role list skips accounts that are turned off; one left empty falls back to ranking by strength.
+  const roles = {}
+  for (const [role, list] of Object.entries(named)) {
     if (!ROLES.includes(role)) throw new Error(`Unknown role ${role} in roles. Roles: ${ROLES.join(', ')}.`)
-    for (const id of list) if (!ids.includes(id)) throw new Error(`Role ${role} names ${id}, which is not an enabled account.`)
+    for (const id of list) if (!every.some(a => a.id === id)) throw new Error(`Role ${role} names ${id}, which is not an account.`)
+    const on = list.filter(id => ids.includes(id))
+    if (on.length) roles[role] = on
   }
-  return { source: fromProject ? 'project config' : accountsFile(), accounts, roles }
+  const off = every.filter(a => !accounts.includes(a)).map(a => a.id)
+  return { source: fromProject ? 'project config' : file ? accountsFile() : 'default', accounts, roles, off }
 }
 
 // Usage memory across runs: when each account last hit its limit and when that limit resets.
@@ -267,14 +322,18 @@ export function autoParallel(roster, opts = {}) {
 export function describeRoster(roster, { usage = loadUsage(), now = new Date(), measured = {} } = {}) {
   const opts = { usage, now, measured }
   const lines = [`Accounts (${roster.source === 'default' ? 'default crew; run devcrew accounts detect --write to set your own' : roster.source}):`]
-  const width = Math.max(...roster.accounts.map(a => a.id.length))
+  const width = Math.max(...roster.accounts.map(a => a.id.length), ...(roster.off ?? []).map(id => id.length))
   for (const a of roster.accounts) {
     const until = usage[a.id]?.limitedUntil
     const limit = until && new Date(until) > now ? `, limited until about ${new Date(until).toLocaleString()}` : ''
     const where = a.configDir ? `, config ${a.configDir}` : a.home ? `, home ${a.home}` : ''
-    const windows = describeWindows(usage[a.id]?.windows, now)
     const refused = usage[a.id]?.unavailableModels?.length ? `, cannot use ${usage[a.id].unavailableModels.join('/')}` : ''
-    lines.push(`  ${a.id.padEnd(width)}  ${a.provider.padEnd(7)}  plan ${a.plan ?? 'unknown'}${a.model ? `, model ${a.model}` : ''}${a.roles ? `, only ${a.roles.join('/')}` : ''}${a.maxUsagePercent ? `, budget ${a.maxUsagePercent}% of a window` : ''}${where}${windows ? `, used ${windows}` : ''}${refused}${limit}`)
+    lines.push(`  on   ${a.id.padEnd(width)}  ${a.provider.padEnd(7)}  plan ${a.plan ?? 'unknown'}${a.model ? `, model ${a.model}` : ''}${a.roles ? `, only ${a.roles.join('/')}` : ''}${a.maxUsagePercent ? `, budget ${a.maxUsagePercent}% of a window` : ''}${where}${refused}${limit}`)
+    lines.push(`       ${' '.repeat(width)}  ${usageLine(usage[a.id], now)}`)
+  }
+  for (const id of roster.off ?? []) {
+    const until = usage[id]?.limitedUntil
+    lines.push(`  off  ${id.padEnd(width)}  ${usageLine(usage[id], now)}${until && new Date(until) > now ? `, limited until about ${new Date(until).toLocaleString()}` : ''}`)
   }
   lines.push('', 'Roles, best first (model in brackets):')
   const named = (a, role) => {
@@ -295,6 +354,21 @@ export function describeRoster(roster, { usage = loadUsage(), now = new Date(), 
   }
   if (rows.length) lines.push('', 'Measured in your recent runs (1.00x is the average for the role):', ...rows)
   return lines.join('\n')
+}
+
+// One account's usage windows with when each resets: "5h 85% (resets 6:00 p.m.), week 92% (resets Sun 5:00 p.m.)".
+export function usageLine(entry, now = new Date()) {
+  const short = { five_hour: '5h', seven_day: 'week', weekly: 'week', seven_day_opus: 'week opus', seven_day_sonnet: 'week sonnet' }
+  const live = Object.entries(entry?.windows ?? {}).filter(([name, w]) => !/overage/.test(name) && typeof w?.used === 'number' && (!w.resetsAt || new Date(w.resetsAt) > now))
+  if (!live.length) return 'usage: none reported yet'
+  const when = t => {
+    const d = new Date(t)
+    const sameDay = d.toDateString() === now.toDateString()
+    return sameDay ? d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : d.toLocaleString([], { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
+  }
+  const parts = live.map(([name, w]) => `${short[name] ?? name.replace(/_/g, ' ')} ${Math.round(w.used * 100)}%${w.resetsAt ? ` (resets ${when(w.resetsAt)})` : ''}`)
+  const at = entry.windowsAt ? `, as of ${when(entry.windowsAt)}` : ''
+  return `usage: ${parts.join(', ')}${at}`
 }
 
 // Detected logins merged into an accounts file: fields you set by hand (roles, weight, model, plan) win.

@@ -644,3 +644,12 @@ test('tester and reviewer lists are whitelists: with Codex down, Max tests and r
   assert.ok(!judged.some(c => c.account === 'devin'), `no test or review on Devin: ${judged.map(c => `${c.node}@${c.account}`)}`)
   assert.deepEqual(calls.filter(c => c.node === 'tests').map(c => c.account), ['codex', 'max'])
 })
+
+test('a run started with --use max calls only Max, and saves the choice for resume', { timeout: 300000 }, async () => {
+  const calls = []
+  const state = await newRun({ project: freshProject(), brief: 'Build a doubling CLI', agents: fakeAgents(calls), interactive: false, use: ['max'] })
+  assert.equal(state.status, 'awaiting-approval')
+  assert.deepEqual(state.use, ['max'])
+  assert.ok(calls.length && calls.every(c => c.startsWith('max:')), `only Max was called: ${calls.filter(c => !c.startsWith('max:')).join(', ')}`)
+  assert.match(fs.readFileSync(path.join(home, 'runs', state.runId, 'state.json'), 'utf8'), /"use": \[\s*"max"\s*\]/)
+})

@@ -286,10 +286,14 @@ A run like this takes about 5 minutes. It ends with `Ship devcrew/<run> into mas
 | `dc resume <run> -Force` | Anywhere | Resumes even though the run's recorded process looks alive |
 | `dc ship <run>` | Anywhere; the run must be finished and the project on its base branch with no uncommitted changes | Squashes the run's merged work into one commit on your branch |
 | `dc drop <run>` | Anywhere | Deletes the run's branches and worktrees; the trace and report stay |
-| `dc accounts` (or `dc accounts list`) | Anywhere, or the project folder to include its config | Lists the accounts a run would use and who takes each role, best first |
+| `dc accounts` (or `dc accounts list`) | Anywhere, or the project folder to include its config | Lists every account, on or off, with each usage window and when it resets, then who takes each role, best first |
 | `dc accounts -Folder <dir>` | Anywhere | The same for the project in `<dir>` |
 | `dc accounts detect` | Anywhere | Finds signed-in Codex, Claude and Devin CLIs and reads each plan, never a token |
 | `dc accounts detect -Write` | Anywhere | Adds what it found to your accounts file, keeping fields you set by hand |
+| `dc accounts off codex` | Anywhere | Turns accounts off (comma-separated ids); runs skip them until `dc accounts on codex` |
+| `dc accounts only max,devin` | Anywhere | Turns on just these accounts and the rest off |
+| `dc accounts order builder devin,max` | Anywhere | Sets who goes first for a role; `all` sets every role, `auto` goes back to ranking by plan and strengths |
+| `dc new -Use max,devin "<brief>"` | The project folder | Uses only these accounts for this run, even ones turned off; `dc resume <run> -Use ...` changes it |
 | `dc usage` | Anywhere | Spend per account over the last 7 days (runs, calls, Claude cost and tokens, Codex tokens, estimated total), real runs and benchmark runs apart, and each account's usage windows now |
 | `dc usage -Days 30` | Anywhere | The same over 30 days |
 | `dc budget` | The project folder | The budget a run there would use, and whether each key comes from the defaults, your settings or the project |
@@ -550,10 +554,37 @@ An account still inside a limit window shows `limited until about <time>` on its
 | `weight` | Multiplies the account's scores (default 1). Raise it to favor an account, lower it to save one |
 | `models` | A model per role (`{ "builder": "opus" }`), or per weight (`{ "heavy": "opus", "light": "haiku" }`), over the plan's choice; `false` lets the CLI pick. See [Models](#models) |
 | `concurrency` | Units this account builds before the crew prefers a less busy builder (default 2, at least 1). Counts at most 2 toward `maxParallel: "auto"` |
-| `enabled` | `false` keeps the entry but leaves it out; at most ten may be enabled |
+| `enabled` | `false` keeps the entry but leaves it out; at most ten may be enabled. `dc accounts on`, `off` and `only` set it |
 | `command`, `args` | Command accounts only; see [Other CLIs](#other-clis) |
 
-A roster that fails these rules (an unknown provider or role, a duplicate id, a role naming an account that is not enabled, more than ten enabled) stops the run with a message naming the problem.
+A role list skips accounts that are turned off, and a list left with none falls back to ranking by strength. A roster that fails these rules (an unknown provider or role, a duplicate id, a role naming an account the file does not have, more than ten enabled, none enabled) stops the run with a message naming the problem.
+
+### Choosing accounts for now
+
+`dc accounts` shows every account with its usage and resets, so you can see which plan is running low:
+
+```text
+Accounts (C:\Users\you\AppData\Local\DevCrew\accounts.json):
+  on   codex  codex    plan plus
+              usage: week 84% (resets Wed, Dec 2, 10:00 p.m.), as of Sat, Nov 28, 8:26 p.m.
+  on   max    claude   plan max
+              usage: 5h 85% (resets 1:00 p.m.), week 92% (resets 12:00 p.m.), as of 10:18 a.m.
+  on   devin  devin    plan max
+              usage: none reported yet
+```
+
+Then turn accounts off until they reset, or keep only the ones you want:
+
+```powershell
+dc accounts off codex              # runs skip Codex until you turn it back on
+dc accounts only max,devin         # the same, naming who stays on
+dc accounts on codex               # back on after its window resets
+dc accounts order builder devin,max   # Devin builds first, Max second
+dc accounts order all auto         # back to ranking every role by plan and strengths
+dc new -Use max "Add a --json flag" # one run on Max alone, the file unchanged
+```
+
+Each command writes your accounts file (the default crew is written out first if you have none) and prints the new list. The settings keep the rest of each entry, so turning an account back on restores it as it was. At least one account stays on. A project whose `.devcrew/config.json` lists its own `accounts` ignores the file; the commands say so when run there. `-Use` is saved with the run, so a resume uses the same accounts unless you pass `-Use` again. Benchmark runs (`dc bench`, `dc evolve`) choose their accounts with `--accounts` instead.
 
 ### How roles are assigned
 
@@ -728,7 +759,7 @@ Never changed by a candidate, whatever the tier: the evolve loop, the benchmark 
 
 ### One generation
 
-A campaign first scores its starting harness on every search task. When an earlier finished campaign already scored a candidate on every task, with no run falling through to another account, and nothing a run can see differs between that candidate's commit and the new start, its scores and raw runs are reused instead. "Nothing a run can see" means every changed line is in the tests, the README, `harness/proposer.md` or `src/evolve.mjs`, or is a blank or `//` comment line in a module; any other change, `node-rules.md` and the benchmark included, scores the start again. After a promotion and a docs or test commit, the next campaign spends its whole budget on new candidates.
+A campaign first scores its starting harness on every search task. When an earlier finished campaign already scored a candidate on every task, with no run falling through to another account and every account its runs used still in the benchmark roster, and nothing a run can see differs between that candidate's commit and the new start, its scores and raw runs are reused instead. "Nothing a run can see" means every changed line is in the tests, the README, `harness/proposer.md` or `src/evolve.mjs`, or is a blank or `//` comment line in a module; any other change, `node-rules.md` and the benchmark included, scores the start again. After a promotion and a docs or test commit, the next campaign spends its whole budget on new candidates.
 
 1. **Pick a parent.** Each candidate's clade (itself and every candidate built from it) has a count of hidden-check successes and failures on the search tasks. A Thompson draw from each clade's Beta distribution picks the parent, with a temperature that rises each generation, so early generations explore and later ones build on lineages that keep producing better harnesses. This is the Huxley-Godel Machine's productivity estimate, not the parent's own score.
 2. **Lay out the evidence.** A git worktree of the parent is checked out without `bench/`. Its `.evolve/` folder holds `INDEX.md` (every candidate's hypothesis, verdict, the tasks it fixed and broke, score and cost, where the cost went (mean dollars per task for plan, tests, build, unit review, review and docs, with review rounds, build attempts and gate returns), and a pass or fail grid per task, where `pass*` or `fail*` marks a run in which an account hit its limit and another account took its work), the full record of the parent's lineage, the frontier and the four latest candidates (intent, outcome, patch and the raw devcrew run of every benchmark task: trace, report, state and each node's request and answer), and in `real-runs/` the reports of your five most recent real runs (benchmark runs are left out). Raw runs, not summaries: Meta-Harness found summaries lose the detail that explains a failure.

@@ -5,7 +5,7 @@ import { newRun, resume, ship, drop, runs, traceSummary } from './run.mjs'
 import { execFileSync } from 'node:child_process'
 import { loadConfig, userConfigFile } from './config.mjs'
 import { spendReport } from './spend.mjs'
-import { loadRoster, describeRoster, refreshCodexWindows, loadUsage, detectAccounts, mergeDetected, accountsFile, MAX_ACCOUNTS } from './accounts.mjs'
+import { loadRoster, describeRoster, refreshCodexWindows, loadUsage, detectAccounts, mergeDetected, accountsFile, MAX_ACCOUNTS, defaultSpec, setEnabled, keepOnly, setOrder } from './accounts.mjs'
 import { measuredStrengths } from './measure.mjs'
 import { isWindows, readJson, say, writeJson } from './util.mjs'
 import { startCampaign, resumeCampaign, campaigns, loadCampaign, promote, dropCampaign, reportMarkdown, DEFAULTS as EVOLVE, REPO_ROOT } from './evolve.mjs'
@@ -28,6 +28,12 @@ devcrew runs                           List recent runs.
 devcrew accounts [--folder <dir>]      Show the accounts a run would use and who takes each role.
 devcrew accounts detect [--write]      Find the coding-agent logins on this machine; --write
                                        adds them to your accounts file.
+devcrew accounts off <id,id>           Turn accounts off (on turns them back on); runs skip them.
+devcrew accounts only <id,id>          Turn on just these accounts, and the rest off.
+devcrew accounts order <role|all> <id,id>
+                                       Who goes first for a role, or for every role; auto goes back
+                                       to ranking by plan and strengths.
+devcrew new --use <id,id> [brief]      Use only these accounts for this run, kept on resume.
 devcrew usage [--days <n>]             Spend per account over the last days (default 7), real runs
                                        and benchmark runs apart, and each account's usage windows.
 devcrew budget [--folder <dir>]        Show the budget a run would use and where each value is set.
@@ -59,6 +65,7 @@ function parse(argv) {
     else if (a === '--budget-usage-percent') out.budgetUsagePercent = Number(argv[++i])
     else if (a === '--budget-usage-points') out.budgetUsagePoints = Number(argv[++i])
     else if (a === '--days') out.days = Number(argv[++i])
+    else if (a === '--use') out.use = String(argv[++i] ?? '').split(/[\s,]+/).filter(Boolean)
     else if (a === '--force') out.force = true
     else if (a === '--write') out.write = true
     else if (a === '--promote') out.promote = true
@@ -155,7 +162,28 @@ function onPath(name) {
   } catch { return false }
 }
 
-async function accounts(sub, args) {
+async function accounts(sub, args, rest = []) {
+  if (['on', 'off', 'only', 'order'].includes(sub)) {
+    // PowerShell hands an unquoted max,devin over as "max devin", so commas and spaces both separate ids.
+    const ids = list => list.flatMap(x => String(x).split(/[\s,]+/)).filter(Boolean)
+    const file = accountsFile()
+    const spec = readJson(file, null) ?? defaultSpec(loadConfig(process.cwd()))
+    let next
+    if (sub === 'order') {
+      const [role, ...who] = rest
+      if (!role || !who.length) throw new Error('Use devcrew accounts order <role|all> <id,id,...>, or devcrew accounts order <role|all> auto.')
+      next = setOrder(spec, role, ids(who))
+    } else {
+      if (!rest.length) throw new Error(`Name the accounts: devcrew accounts ${sub} <id,id,...>.`)
+      next = sub === 'only' ? keepOnly(spec, ids(rest)) : setEnabled(spec, ids(rest), sub === 'on')
+    }
+    writeJson(file, next)
+    say(`Saved ${file}.`)
+    const project = path.resolve(args.folder ?? process.cwd())
+    if (Array.isArray(loadConfig(project).accounts)) say(`Note: ${project} lists its own accounts in .devcrew/config.json, so runs there ignore this file.`)
+    say('')
+    sub = 'list'
+  }
   if (!sub || sub === 'list') {
     const project = path.resolve(args.folder ?? process.cwd())
     const cfg = loadConfig(project)
@@ -163,7 +191,7 @@ async function accounts(sub, args) {
     say(describeRoster(roster, { usage: refreshCodexWindows(roster, loadUsage()), measured: cfg.measuredStrengths === false ? {} : measuredStrengths() }))
     return
   }
-  if (sub !== 'detect') throw new Error('Use devcrew accounts, or devcrew accounts detect [--write].')
+  if (sub !== 'detect') throw new Error('Use devcrew accounts, devcrew accounts on|off|only <id,id>, devcrew accounts order <role|all> <id,id>, or devcrew accounts detect [--write].')
   const found = detectAccounts({ which: onPath })
   if (!found.length) { say('No logged-in Codex, Claude or Devin CLI found.'); return }
   say('Found:')
@@ -246,9 +274,9 @@ async function main() {
     let brief = rest.join(' ').trim()
     if (!brief) brief = (await ask('What should we build? ')).trim()
     if (!brief) throw new Error('Enter a brief to start.')
-    await newRun({ project, brief, ask, budget: budgetOf(args) })
+    await newRun({ project, brief, ask, budget: budgetOf(args), use: args.use })
   } else if (command === 'resume') {
-    await resume(needRun(), { ask, force: Boolean(args.force), budget: budgetOf(args) })
+    await resume(needRun(), { ask, force: Boolean(args.force), budget: budgetOf(args), use: args.use })
   } else if (command === 'trace') {
     say(traceSummary(needRun()))
   } else if (command === 'ship') {
@@ -262,7 +290,7 @@ async function main() {
   } else if (command === 'bench') {
     await bench(args)
   } else if (command === 'accounts') {
-    await accounts(rest[0], args)
+    await accounts(rest[0], args, rest.slice(1))
   } else if (command === 'usage') {
     const roster = loadRoster(loadConfig(process.cwd()))
     say(spendReport({ days: Number.isFinite(args.days) && args.days > 0 ? args.days : 7, usage: refreshCodexWindows(roster, loadUsage()), roster, codexUsdPerMTok: loadConfig(process.cwd()).codexUsdPerMTok }))

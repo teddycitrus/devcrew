@@ -269,7 +269,7 @@ test('accounts: the roster shows usage, the model per role and measured strength
   const usage = { max: { windows: { five_hour: { used: 0.02, resetsAt: soon }, seven_day: { used: 0.7, resetsAt: soon } }, unavailableModels: ['haiku'] } }
   const measured = { max: { builder: { ok: 26, n: 34, mult: 0.99 } }, pro: { outsider: { ok: 1, n: 1, mult: 1 } } }
   const out = A.describeRoster(r, { usage, measured })
-  assert.match(out, /max {2}claude {3}plan max, used 5h 2%, week 70%, cannot use haiku/)
+  assert.match(out, /on {3}max  claude   plan max, cannot use haiku\n {12}usage: 5h 2% \(resets [^)]+\), week 70% \(resets [^)]+\)\n/)
   assert.match(out, /architect {2}max \[fable\], pro \[opus\]/)
   assert.match(out, /outsider {3}pro \[sonnet\], max \[sonnet\]/)
   assert.match(out, /max {2}builder {4}0\.99x {2}\(26 of 34 good\)/)

@@ -472,7 +472,11 @@ test('evolve: a new campaign sees what earlier finished campaigns tried, with th
   assert.ok(seen[0].earlier.some(f => f.endsWith('patch.diff')))
 })
 
-test('evolve: a new campaign reuses an earlier candidate\'s scores only when nothing a run sees has changed', { timeout: 240000 }, async () => {
+test('evolve: a new campaign reuses an earlier candidate\'s scores only when nothing a run sees has changed', { timeout: 240000 }, async t => {
+  // The fake runs put nodes on claude-max and codex, so the benchmark roster has both.
+  const writeAccounts = () => fs.writeFileSync(path.join(home, 'accounts.json'), JSON.stringify({ accounts: [{ id: 'claude-max', provider: 'claude', plan: 'max' }, { id: 'codex', provider: 'codex', plan: 'pro' }], roles: { builder: ['claude-max', 'codex'] } }))
+  writeAccounts()
+  t.after(() => fs.rmSync(path.join(home, 'accounts.json'), { force: true }))
   const bench = fakeBench()
   const root = fakeRepo()
   const g = gitIn(root)
@@ -495,6 +499,11 @@ test('evolve: a new campaign reuses an earlier candidate\'s scores only when not
   assert.ok(fs.existsSync(path.join(home, 'evolve', second.id, 'candidates', 'c0000', 'tasks')), 'its raw runs came along')
   const fresh = await E.startCampaign({ root, tasks: bench, generations: 0, budgetUsd: 100, realRuns: 0, freshBaseline: true, deps: { propose: scriptedImprover([]), runTask: fakeRunTask(calls), say: () => {} } })
   assert.equal(fresh.candidates.c0000.reusedFrom, undefined)
+  // With codex turned off, runs that put a node on codex no longer stand for this campaign's runs.
+  fs.writeFileSync(path.join(home, 'accounts.json'), JSON.stringify({ accounts: [{ id: 'claude-max', provider: 'claude', plan: 'max' }, { id: 'codex', provider: 'codex', plan: 'pro', enabled: false }], roles: { builder: ['claude-max', 'codex'] } }))
+  const narrowed = await E.startCampaign({ root, tasks: bench, generations: 0, budgetUsd: 100, realRuns: 0, deps: { propose: scriptedImprover([]), runTask: fakeRunTask([]), say: () => {} } })
+  assert.equal(narrowed.candidates.c0000.reusedFrom, undefined)
+  writeAccounts()
 
   // A code line, a rule file or the benchmark itself is something a run sees.
   for (const [file, text] of [['src/run.mjs', '// runs\nexport const run = () => 2\n'], ['node-rules.md', '# Node rules\n\nBe brief.\n'], ['bench/secret/hidden/answers.txt', 'forty three\n']]) {

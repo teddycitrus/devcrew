@@ -6,7 +6,7 @@ import { loadRoster } from './accounts.mjs'
 import { createCrew } from './crew.mjs'
 import { Trace, makeAgents, runProcess, resolveCli } from './harness.mjs'
 import { loadOverlay, TUNABLE, STEERABLE } from './overlay.mjs'
-import { loadTasks, leakTerms, leakIn, runTask as benchRunTask, BENCH_DIR, STAGES } from './bench.mjs'
+import { loadTasks, leakTerms, leakIn, runTask as benchRunTask, evalRoster, BENCH_DIR, STAGES } from './bench.mjs'
 import { matches } from './glob.mjs'
 import { git, gitTry, isClean } from './git.mjs'
 import * as S from './schemas.mjs'
@@ -805,8 +805,9 @@ export async function sameForRuns(root, from, to) {
 
 // A candidate an earlier campaign scored on every task, whose commit runs the same as `base`: its results
 // can be the new campaign's starting scores, so the campaign spends its budget on new candidates. One run
-// per task either way, and the same noise; the raw runs come along as evidence.
-export async function reusableBaseline(root, base, tasksDir, tasks, { exclude } = {}) {
+// per task either way, and the same noise; the raw runs come along as evidence. `accounts` are the ids the
+// new campaign's runs may use: a result that ran a node on any other account is not reused.
+export async function reusableBaseline(root, base, tasksDir, tasks, { exclude, accounts = null } = {}) {
   let ids = []
   try { ids = fs.readdirSync(campaignsRoot()).filter(id => id.startsWith('evo-') && id !== exclude).sort().reverse() } catch { return null }
   const all = tasks.map(t => t.id)
@@ -814,7 +815,8 @@ export async function reusableBaseline(root, base, tasksDir, tasks, { exclude } 
     const past = readJson(path.join(dirOf(id), 'state.json'), null)
     if (!past || past.status !== 'finished' || path.resolve(past.tasksDir ?? '') !== path.resolve(tasksDir)) continue
     const ready = Object.values(past.candidates ?? {}).filter(c => c.commit && c.status === 'evaluated'
-      && all.every(t => c.results?.[t] && !c.results[t].infra && !hadFallback(c.results[t])))
+      && all.every(t => c.results?.[t] && !c.results[t].infra && !hadFallback(c.results[t])
+        && (!accounts || Object.values(c.results[t].accounts ?? {}).every(id => accounts.includes(id)))))
     for (const c of ready) if (await sameForRuns(root, c.commit, base)) return { campaign: id, candidate: c.id, results: c.results }
   }
   return null
@@ -831,7 +833,9 @@ export async function startCampaign(options = {}) {
   const base = await git(opts.root, 'rev-parse', 'HEAD')
   if (!(await isClean(opts.root))) print('Note: the devcrew repository has uncommitted changes; the campaign starts from its last commit.')
   const state = newState(opts, base, tasksDir)
-  const reuse = opts.freshBaseline ? null : await reusableBaseline(opts.root, base, tasksDir, tasks, { exclude: state.id })
+  let usable = null
+  try { usable = evalRoster(loadRoster({}), opts.accounts).accounts.map(a => a.id) } catch {}
+  const reuse = opts.freshBaseline ? null : await reusableBaseline(opts.root, base, tasksDir, tasks, { exclude: state.id, accounts: usable })
   if (reuse) {
     const root = state.candidates.c0000
     root.results = JSON.parse(JSON.stringify(reuse.results))

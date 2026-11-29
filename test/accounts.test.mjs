@@ -86,7 +86,7 @@ test('the roster file is validated: at most ten accounts, unique ids, known role
   fs.writeFileSync(file, JSON.stringify({ accounts: [TEN[0], TEN[0]] }))
   assert.throws(() => A.loadRoster({}), /share the id/)
   fs.writeFileSync(file, JSON.stringify({ accounts: [TEN[0]], roles: { builder: ['ghost'] } }))
-  assert.throws(() => A.loadRoster({}), /not an enabled account/)
+  assert.throws(() => A.loadRoster({}), /names ghost, which is not an account/)
   assert.throws(() => A.normalize({ provider: 'gemini' }), /provider must be/)
   assert.throws(() => A.normalize({ provider: 'command' }), /needs "command"/)
   assert.equal(A.loadRoster({ accounts: [TEN[2]] }).source, 'project config', 'a project list wins over the file')
@@ -375,4 +375,51 @@ test('a text agent whose tool call is refused fails at once with the denial, for
 
   fs.writeFileSync(script, 'console.log("no json"); process.exit(0)')
   await assert.rejects(agents.command({ node: 'spec', stageDir: dir, cwd: dir, prompt: 'p', schema: WORKER, account: 'local', command: [process.execPath, script] }), e => e.kind === 'exit' || e.kind === 'invalid')
+})
+
+test('accounts: turn some off, keep only some on, set who goes first, and use a few for one run', async () => {
+  const { execFileSync } = await import('node:child_process')
+  const file = path.join(home, 'accounts.json')
+  const cli = (...args) => execFileSync(process.execPath, [path.join(import.meta.dirname, '..', 'src', 'cli.mjs'), ...args], { env: { ...process.env, DEVCREW_HOME: home }, encoding: 'utf8', cwd: home })
+  fs.writeFileSync(path.join(home, 'usage.json'), JSON.stringify({ codex: { windows: { seven_day: { used: 0.95, resetsAt: new Date(Date.now() + 864e5).toISOString() } }, windowsAt: new Date().toISOString() } }))
+
+  // No accounts file yet: the default crew is saved first, then codex goes off.
+  let out = cli('accounts', 'off', 'codex')
+  const spec = JSON.parse(fs.readFileSync(file, 'utf8'))
+  assert.deepEqual(spec.accounts.map(a => [a.id, a.enabled !== false]), [['codex', false], ['max', true], ['pro', true]])
+  assert.match(out, /off {2}codex +usage: week 95% \(resets /)
+  // Roles that named codex skip it instead of failing.
+  const r = A.loadRoster({})
+  assert.deepEqual(r.accounts.map(a => a.id), ['max', 'pro'])
+  assert.deepEqual(r.roles.architect, ['max'])
+  assert.deepEqual(r.off, ['codex'])
+
+  out = cli('accounts', 'only', 'max')
+  assert.deepEqual(A.loadRoster({}).accounts.map(a => a.id), ['max'])
+  assert.equal(A.loadRoster({}).roles.outsider[0], 'max', 'pro is off, so outsider work falls to max')
+  cli('accounts', 'on', 'codex,pro')
+  assert.deepEqual(A.loadRoster({}).accounts.map(a => a.id), ['codex', 'max', 'pro'])
+
+  cli('accounts', 'order', 'reviewer', 'max,codex')
+  assert.deepEqual(A.loadRoster({}).roles.reviewer, ['max', 'codex'])
+  cli('accounts', 'order', 'all', 'max,codex,pro')
+  const all = A.loadRoster({}).roles
+  assert.deepEqual(all.builder, ['max', 'codex', 'pro'])
+  const limited = { accounts: [{ id: 'max', provider: 'claude' }, { id: 'pro', provider: 'claude', roles: ['outsider'] }], roles: {} }
+  const both = A.setOrder(limited, 'all', ['pro', 'max'])
+  assert.deepEqual(both.roles.builder, ['max'], 'an account limited to outsider work is left out of other roles')
+  assert.deepEqual(both.roles.outsider, ['pro', 'max'])
+  cli('accounts', 'order', 'all', 'auto')
+  assert.deepEqual(A.loadRoster({}).roles, {})
+
+  assert.throws(() => cli('accounts', 'only', 'nobody'), /No account named nobody/)
+  assert.throws(() => A.setEnabled(JSON.parse(fs.readFileSync(file, 'utf8')), ['codex', 'max', 'pro'], false), /every account off/)
+  assert.throws(() => A.setOrder(limited, 'builder', ['pro']), /None of pro may take builder work/)
+
+  // One run can name its accounts, even ones turned off in the file.
+  cli('accounts', 'off', 'codex')
+  const used = A.loadRoster({}, { use: ['codex', 'max'] })
+  assert.deepEqual(used.accounts.map(a => a.id), ['codex', 'max'])
+  assert.deepEqual(used.off, ['pro'])
+  assert.throws(() => A.loadRoster({}, { use: ['ghost'] }), /No account named ghost/)
 })
