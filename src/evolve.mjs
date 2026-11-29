@@ -229,13 +229,20 @@ export function verdictOf(t, intent, sChild, sParent, ratios = [], claimed = fal
 }
 
 // Stage one screens on a small batch: the parent's failures (where a change can show) plus one task it
-// passes (where a change can break something).
-export function minibatchFor(parent, tasks, size) {
+// passes (where a change can break something). With `rand`, the passing tasks are shuffled, so the
+// candidates of a parent that passes everything are not all screened on the same two tasks' noise.
+export function minibatchFor(parent, tasks, size, rand = null) {
+  const shuffle = ids => {
+    if (!rand) return ids
+    const out = [...ids]
+    for (let i = out.length - 1; i > 0; i--) { const j = Math.floor(rand() * (i + 1)); [out[i], out[j]] = [out[j], out[i]] }
+    return out
+  }
   const search = tasks.filter(t => t.split === 'search').map(t => t.id)
   const failing = search.filter(id => !parent.results?.[id]?.success)
-  const passing = search.filter(id => parent.results?.[id]?.success)
+  const passing = shuffle(search.filter(id => parent.results?.[id]?.success))
   const pick = [...failing.slice(0, Math.max(1, size - (passing.length ? 1 : 0))), ...passing.slice(0, 1)]
-  for (const id of search) if (pick.length < size && !pick.includes(id)) pick.push(id)
+  for (const id of [...failing, ...passing]) if (pick.length < size && !pick.includes(id)) pick.push(id)
   return pick.slice(0, Math.max(1, size))
 }
 
@@ -650,7 +657,8 @@ export async function runCampaign(state, deps = {}) {
       await checkout(state.root, wt, c.commit)
       try {
         if (c.status === 'screening') {
-          const batch = minibatchFor(parent, tasks, cfg.minibatch)
+          // Seeded by the campaign seed and the candidate, so a resume screens on the same batch.
+          const batch = minibatchFor(parent, tasks, cfg.minibatch, rng((cfg.seed ?? 1) * 7919 + Number(c.id.slice(1))))
           say(`  Screening ${c.id} on ${batch.join(', ')}.`)
           if (!(await evaluate(c, wt, batch))) break
           const sum = (x, ids) => ids.reduce((s, id) => s + (x.results[id]?.fraction ?? 0), 0)

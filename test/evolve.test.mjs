@@ -258,6 +258,12 @@ test('the final pick respects the floor and the mode; the screening batch mixes 
   state.candidates.c0002.results = all([true, false, true, true], [0.2, 1.3, 0.2, 1.1])
   assert.equal(E.pickBest(state, tasks, { ...cfg, mode: 'lite' }), 'c0001')
   assert.deepEqual(E.minibatchFor(state.candidates.c0000, [...tasks, { id: 'e', split: 'search' }], 2), ['b', 'a'])
+  const passAll = { results: Object.fromEntries(['a', 'b', 'c', 'd', 'e', 'f'].map(id => [id, { success: true }])) }
+  const six = ['a', 'b', 'c', 'd', 'e', 'f'].map(id => ({ id, split: 'search' }))
+  const batches = new Set([1, 2, 3, 4, 5, 6].map(n => E.minibatchFor(passAll, six, 2, E.rng(7919 + n)).join(',')))
+  assert.ok(batches.size >= 3, `candidates screen on different tasks: ${[...batches].join(' ')}`)
+  assert.deepEqual(E.minibatchFor(passAll, six, 2, E.rng(42)), E.minibatchFor(passAll, six, 2, E.rng(42)), 'the same seed gives the same batch')
+  assert.equal(E.minibatchFor(state.candidates.c0000, [...tasks, { id: 'e', split: 'search' }], 2, E.rng(5))[0], 'b', 'a failing task still comes first')
   assert.equal(E.verdictOf({ fixed: ['b'], regressed: [] }, { expected_fixes: ['b'] }), 'supported')
   assert.equal(E.verdictOf({ fixed: ['b'], regressed: [] }, { expected_fixes: [] }), 'uncertain', 'one unpredicted flip may be noise')
   assert.equal(E.verdictOf({ fixed: [], regressed: ['a'] }, {}), 'refuted')
@@ -314,7 +320,11 @@ test('evolve: a real cost saving is promoted after it shows held out too; a lowe
   for (const [id, split] of ids) write(bench, `${id}/task.json`, JSON.stringify({ id: `task${id}`, group: id, split, brief: `build ${id}`, checks: [{ name: `${id} works`, command: 'exit 0' }] }))
   // Every run passes. "medium" builder effort halves the cost on every task; "lucky" makes two tasks
   // very cheap and the rest dearer, which lowers the mean but is not a saving.
-  const lucky = { taskt1: 0.1, taskt2: 0.1, taskt3: 1.2, taskt4: 1.2, taskt5: 1.1, taskh1: 1.2, taskh2: 1.2 }
+  // c0001 screens on two tasks the seeded shuffle picks; those are the lucky cheap ones.
+  const searchIds = ['taskt1', 'taskt2', 'taskt3', 'taskt4', 'taskt5']
+  const screened = E.minibatchFor({ results: Object.fromEntries(searchIds.map(id => [id, { success: true }])) }, searchIds.map(id => ({ id, split: 'search' })), 2, E.rng(7919 + 1))
+  const dear = [1.2, 1.2, 1.1]
+  const lucky = { ...Object.fromEntries(searchIds.map(id => [id, screened.includes(id) ? 0.1 : dear.shift()])), taskh1: 1.2, taskh2: 1.2 }
   const runTask = async ({ task, harnessRoot }) => {
     const config = JSON.parse(fs.readFileSync(path.join(harnessRoot, 'harness', 'config.json'), 'utf8'))
     const steering = JSON.parse(fs.readFileSync(path.join(harnessRoot, 'harness', 'steering.json'), 'utf8'))
@@ -397,7 +407,12 @@ test('a cost cut in the stages a candidate named counts when whole-run noise hid
   for (const [id, split] of [['t1', 'search'], ['t2', 'search'], ['t3', 'search'], ['t4', 'search'], ['t5', 'search'], ['h1', 'heldout'], ['h2', 'heldout']]) {
     write(bench, `${id}/task.json`, JSON.stringify({ id: `task${id}`, group: id, split, brief: `build ${id}`, checks: [{ name: `${id} works`, command: 'exit 0' }] }))
   }
-  const noise = { taskt1: 1.1, taskt2: 1.05, taskt3: 0.9, taskt4: 1, taskt5: 1.1, taskh1: 1, taskh2: 1 }
+  // Review noise per task; the two tasks the seeded shuffle screens c0001 on get 1.1 and 1.05.
+  const ids5 = ['taskt1', 'taskt2', 'taskt3', 'taskt4', 'taskt5']
+  const batch = E.minibatchFor({ results: Object.fromEntries(ids5.map(id => [id, { success: true }])) }, ids5.map(id => ({ id, split: 'search' })), 2, E.rng(7919 + 1))
+  const rest = [0.9, 1, 1.1]
+  const screenNoise = [1.1, 1.05]
+  const noise = { ...Object.fromEntries(ids5.map(id => [id, batch.includes(id) ? screenNoise.shift() : rest.shift()])), taskh1: 1, taskh2: 1 }
   const runTask = async ({ task, harnessRoot }) => {
     const steering = JSON.parse(fs.readFileSync(path.join(harnessRoot, 'harness', 'steering.json'), 'utf8'))
     const trim = /Trim the tests/.test(steering.tests ?? '')
