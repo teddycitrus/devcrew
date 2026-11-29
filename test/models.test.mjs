@@ -306,3 +306,19 @@ test('a limit hit keeps the usage windows and refused models already known for t
   assert.deepEqual(u.unavailableModels, ['fable'])
   assert.ok(u.limitedUntil && u.hits.length === 1)
 })
+
+test('a Claude account runs the integration review on its main model, unless a model is pinned for it', async () => {
+  fs.rmSync(path.join(home, 'usage.json'), { force: true })
+  const models = {}
+  const raw = { claude: async req => { models[`${req.account}:${req.node}`] = req.model; return { answer: {}, costUsd: 0 } } }
+  const ladder = M.ladderFor(A.normalize({ id: 'x', provider: 'claude', plan: 'max' }))
+  const r = { source: 'test', roles: { architect: ['max'], reviewer: ['max'] }, accounts: [A.normalize({ id: 'max', provider: 'claude', plan: 'max' })] }
+  const crew = createCrew({ roster: r, raw })
+  for (const node of ['spec', 'review', 'unit-review:a']) await crew.ask({ node, stageDir: home, cwd: home, prompt: 'p' })
+  assert.equal(models['max:spec'], ladder.top)
+  assert.equal(models['max:review'], ladder.main, 'the integration review moves down to the main model')
+  assert.equal(models['max:unit-review:a'], ladder.top, 'unit reviews keep the top model')
+  const pinned = { ...r, accounts: [A.normalize({ id: 'max', provider: 'claude', plan: 'max', models: { reviewer: ladder.top } })] }
+  await createCrew({ roster: pinned, raw }).ask({ node: 'review', stageDir: home, cwd: home, prompt: 'p' })
+  assert.equal(models['max:review'], ladder.top, 'a model pinned for the reviewer wins')
+})
