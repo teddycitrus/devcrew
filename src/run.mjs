@@ -31,6 +31,18 @@ async function pool(items, limit, fn) {
   return out
 }
 
+// Splits a review's findings by what they rest on. A finding with basis "beyond" (inputs and limits the
+// request never mentions) is not sent back; it joins optional_polish. A fix with nothing left is a pass,
+// which the caller still checks for evidence. Answers without a basis keep every finding.
+export function scopeFindings(review) {
+  const kept = []
+  const demoted = []
+  for (const f of review.findings ?? []) (f.basis === 'beyond' ? demoted : kept).push(f)
+  const polish = [...(review.optional_polish ?? []), ...demoted.map(f => `${f.reason} (beyond the request)`)]
+  const verdict = review.verdict === 'fix' && demoted.length && !kept.length ? 'pass' : review.verdict
+  return { review: { ...review, verdict, findings: kept, optional_polish: polish }, demoted }
+}
+
 export async function prepareProject(project) {
   ensureDir(project)
   if (!(await isRepoRoot(project))) {
@@ -656,6 +668,14 @@ async function execute({ state, agents: injected, interactive, ask }) {
         await gitTry(project, 'worktree', 'remove', '--force', scratch)
       }
       for (const c of review.checks) say(`  ${c.command} -> ${c.outcome}`)
+      // Findings that rest on nothing the request asks for become optional polish, so a review round
+      // cannot reopen correct work over inputs nobody asked about.
+      const scoped = scopeFindings(review)
+      if (scoped.demoted.length) {
+        say(`  ${scoped.demoted.length} finding(s) go beyond the request and are listed as optional polish: ${scoped.demoted.map(f => f.reason).join(' | ').slice(0, 400)}`)
+        trace.log({ node: `review-scope-${round}`, demoted: scoped.demoted.map(f => f.reason), verdict: scoped.review.verdict })
+      }
+      review = scoped.review
       // A pass needs a command that succeeded. Codex's own commands are parsed from its event log; other
       // providers' are not, so their pass counts only on the harness's green checks.
       const evidenced = parsedCommands ? commands.some(c => c.exitCode === 0) : results.length > 0 && results.every(c => c.ok)

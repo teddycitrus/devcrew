@@ -14,3 +14,17 @@ test('extractJson still prefers the last top-level object and ignores nested one
   assert.deepEqual(extractJson('[{"x":1},{"y":2}]'), { y: 2 }, 'a bare array is not an answer object, its last element is the best guess')
   assert.equal(extractJson('{"broken": '), null)
 })
+
+test('review findings beyond the request become optional polish; a fix with nothing left is a pass', async () => {
+  const { scopeFindings } = await import('../src/run.mjs')
+  const f = (reason, basis) => ({ unit: 'u', reason, evidence: '', scope: '', files: [], basis, cites: '' })
+  const mixed = scopeFindings({ verdict: 'fix', findings: [f('overflow at 1e308', 'beyond'), f('decode accepts 3a', 'criterion')], optional_polish: ['add --help'] })
+  assert.equal(mixed.review.verdict, 'fix')
+  assert.deepEqual(mixed.review.findings.map(x => x.reason), ['decode accepts 3a'])
+  assert.deepEqual(mixed.review.optional_polish, ['add --help', 'overflow at 1e308 (beyond the request)'])
+  assert.equal(scopeFindings({ verdict: 'fix', findings: [f('huge input', 'beyond')], optional_polish: [] }).review.verdict, 'pass')
+  assert.equal(scopeFindings({ verdict: 'blocked', findings: [f('huge input', 'beyond')] }).review.verdict, 'blocked')
+  const legacy = scopeFindings({ verdict: 'fix', findings: [{ unit: 'u', reason: 'r' }] })
+  assert.equal(legacy.review.verdict, 'fix', 'an answer without a basis keeps its findings')
+  assert.equal(legacy.demoted.length, 0)
+})

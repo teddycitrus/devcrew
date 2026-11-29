@@ -118,6 +118,15 @@ function fakeAgents(calls, opts = {}) {
             optional_polish: [], user_facing_summary: '',
           })
         }
+        if (opts.reviewBeyond) {
+          n('beyond')
+          return codexOut({
+            verdict: 'fix', checks: [{ command: 'node src/cli.js 6', outcome: 'printed 12' }],
+            findings: [{ unit: 'double', reason: `double loses precision past 2^53 (round ${count.beyond})`, evidence: 'double(2**53+1) printed 18014398509481984', scope: 'src/double.js', files: ['src/double.js'], basis: 'beyond', cites: '' }],
+            optional_polish: [], user_facing_summary: 'Run node src/cli.js 6 to print 12.',
+            criteria: [{ criterion: 'cli 6 prints 12', status: 'verified', how: 'node src/cli.js 6 printed 12' }],
+          })
+        }
         if (opts.reviewFindsOnce && n('review') === 1) {
           return codexOut({
             verdict: 'fix', checks: [{ command: 'node src/cli.js abc', outcome: 'printed NaN' }],
@@ -409,6 +418,18 @@ test('a finding about the checks goes back to the test writer, not to a worker t
   assert.match(report, /\| verified \| cli 6 prints 12 \| node src\/cli\.js 6 printed 12 \|/)
   const walk = Object.entries(agents.prompts).find(([k]) => k.startsWith('walkthrough#'))[1]
   assert.match(walk, /\[verified\] cli 6 prints 12: node src\/cli\.js 6 printed 12/, 'Pro judges coverage against per-criterion evidence')
+})
+
+test('a review finding beyond the request becomes optional polish, so no fix round reopens correct work', { timeout: 300000 }, async () => {
+  const project = freshProject()
+  const calls = []
+  const state = await newRun({ project, brief: 'Build a doubling CLI', agents: fakeAgents(calls, { reviewBeyond: true }), interactive: false })
+  assert.equal(state.review, 'pass')
+  assert.equal(calls.filter(c => c === 'codex:review').length, 1, 'one review round')
+  assert.ok(!calls.some(c => /:unit:(fix-|double:resume|cli:resume)/.test(c)), 'nothing was sent back')
+  const report = fs.readFileSync(path.join(home, 'runs', state.runId, 'report.md'), 'utf8')
+  assert.match(report, /## Optional polish[\s\S]*double loses precision past 2\^53 \(round 1\) \(beyond the request\)/)
+  assert.match(fs.readFileSync(path.join(home, 'runs', state.runId, 'trace.jsonl'), 'utf8'), /"node":"review-scope-1"/)
 })
 
 test('a fix unit reopened by resume is dropped when the integration review runs again', { timeout: 300000 }, async () => {

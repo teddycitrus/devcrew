@@ -5,6 +5,9 @@ const strs = { type: 'array', items: str }
 const obj = properties => ({ type: 'object', additionalProperties: false, properties, required: Object.keys(properties) })
 const check = obj({ name: str, command: str })
 
+// What a review finding rests on. Only "beyond" findings are not sent back: they become optional polish.
+export const FINDING_BASES = ['criterion', 'request', 'constraint', 'defect', 'beyond']
+
 export const SPEC = obj({
   title: str,
   main_prompt: str,
@@ -66,7 +69,10 @@ export const UNIT_REVIEW = obj({
 export const REVIEW = obj({
   verdict: { type: 'string', enum: ['pass', 'fix', 'blocked'] },
   checks: { type: 'array', items: obj({ command: str, outcome: str }) },
-  findings: { type: 'array', items: obj({ unit: str, reason: str, evidence: str, scope: str, files: strs }) },
+  findings: { type: 'array', items: obj({
+    unit: str, reason: str, evidence: str, scope: str, files: strs,
+    basis: { type: 'string', enum: FINDING_BASES }, cites: str,
+  }) },
   optional_polish: strs,
   user_facing_summary: str,
   criteria: { type: 'array', items: obj({ criterion: str, status: { type: 'string', enum: ['verified', 'failed', 'unverified'] }, how: str }) },

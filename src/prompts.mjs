@@ -302,6 +302,14 @@ The original request governs acceptance. Request changes only for a user require
 Verdicts:
 - pass: requirements are met and meaningful checks actually ran successfully.
 - fix: actionable defects. Each finding names the unit whose files contain the defect (use its id), or "new" when no unit owns the files, plus reason, evidence (command, expected, actual, file and line) and scope (the smallest fix, and what not to touch). Return the unit, not the batch: one finding per defect.
+
+Every finding has a basis and cites:
+- criterion: it breaks an acceptance criterion below. cites quotes the criterion.
+- request: it breaks something the original request or refined brief states. cites quotes that sentence.
+- constraint: it breaks an established project constraint or an existing behavior the change was not asked to alter. cites names it.
+- defect: a crash, wrong result, data loss or security hole on input the request covers or a typical user would give (ordinary sizes and values, the documented formats, the failure cases the request names). cites gives the input.
+- beyond: everything else, such as numeric overflow, huge or adversarial inputs, precision limits and formats the request never mentions. These are not sent back for fixing; the harness lists them as optional polish, so prefer optional_polish for them.
+Return fix only for findings with one of the first four bases. Fixes in earlier rounds do not raise the bar: judge later rounds by the same request, not by a search for new edge cases.
 - blocked: a missing external prerequisite prevents verification.
 
 user_facing_summary: verified behavior, how to run it, limitations. It goes to a separate account, so include no source code, logs or credentials.
