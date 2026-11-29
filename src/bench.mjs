@@ -8,6 +8,7 @@ import { usageFromTrace } from './budget.mjs'
 import { git, gitTry } from './git.mjs'
 import { ensureDir, readJson, readText, runsRoot, writeJson } from './util.mjs'
 import { loadRoster, ROLES } from './accounts.mjs'
+import { roleOf } from './crew.mjs'
 
 // The benchmark devcrew evolve scores candidates on. A task is a folder holding task.json (id, group,
 // split, brief, checks), an optional seed/ copied into a fresh repository before the run, and hidden/,
@@ -151,6 +152,15 @@ export function scoreRun({ checks, total, state, traceText = '' }) {
   return out
 }
 
+// Nodes that answered on an account other than the first one their role names in the benchmark roster.
+// Builders may use the whole pool, so only other roles count.
+export function reroutedNodes(accounts, er) {
+  return Object.entries(accounts ?? {}).filter(([node, acct]) => {
+    const [role] = roleOf(node)
+    return role !== 'builder' && er.roles[role]?.[0] && acct !== er.roles[role][0]
+  }).map(([node]) => node)
+}
+
 // Benchmark runs are many and alike, so they use only the accounts named (default: your builder pool) for
 // every role, instead of spending review and test accounts on each run. Builders get the whole list; every
 // other role gets its first account, so tests and reviews do not detour through an overflow builder.
@@ -196,6 +206,14 @@ export async function runTask({ task, harnessRoot, out, budgetUsd = 3, timeoutMs
     const traceText = readText(path.join(runDir, 'trace.jsonl'))
     const usage = usageFromTrace(traceText)
     Object.assign(result, provenanceFromTrace(traceText))
+    // Any node outside the builder pool must run on its role's first account. One that ran elsewhere,
+    // for whatever reason, was rerouted, which confounds the run the way a limit fallback does.
+    if (roster !== false) {
+      for (const node of reroutedNodes(result.accounts, evalRoster(roster ?? loadRoster({}), accounts))) {
+        result.fallbacks.count++
+        if (!result.fallbacks.nodes.includes(node)) result.fallbacks.nodes.push(node)
+      }
+    }
     result.costUsd = usage.costUsd
     result.tokens = usage.codexTokens
     result.stages = stagesFromTrace(traceText)

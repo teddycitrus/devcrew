@@ -64,10 +64,18 @@ export function createCrew({ roster, raw, cfg = {}, trace, say = () => {}, now =
     trace?.log({ node: `${a.id}-budget`, account: a.id, reason: why })
     say(`${a.label} is ${why}, so it takes no more work in this run.`)
   }
+  // A benchmark run must run on the accounts it was given, in their order, or it measures the account
+  // instead of the harness. So there an account nearly out of usage is out, and a role left with no
+  // account pauses the run (evolve then pauses the campaign) rather than moving the work elsewhere.
+  const outOfRun = (a, why) => {
+    down.set(a.id, why)
+    tally.get(a.id).limited = why
+    trace?.log({ node: `${a.id}-out`, account: a.id, reason: why })
+  }
   for (const a of roster.accounts) {
     const until = usage[a.id]?.limitedUntil
     if (until && new Date(until) > now()) cooling.set(a.id, `limited in an earlier run until about ${new Date(until).toLocaleString()}`)
-    else if (nearlyOut(a.id)) cooling.set(a.id, nearlyOut(a.id))
+    else if (nearlyOut(a.id)) (steady ? outOfRun(a, nearlyOut(a.id)) : cooling.set(a.id, nearlyOut(a.id)))
     checkBudget(a)
   }
   const opts = () => ({ usage: steady ? modelUsage() : usage, now: now(), measured })
@@ -80,7 +88,10 @@ export function createCrew({ roster, raw, cfg = {}, trace, say = () => {}, now =
     if (!start[acct.id] || !Object.keys(start[acct.id]).length) start[acct.id] = live(windows)
     checkBudget(acct)
     const why = nearlyOut(acct.id)
-    if (why && !cooling.has(acct.id)) {
+    if (why && steady && !down.has(acct.id)) {
+      outOfRun(acct, why)
+      say(`${acct.label} is ${why}, so this benchmark run takes no more work from it.`)
+    } else if (why && !steady && !cooling.has(acct.id)) {
       cooling.set(acct.id, why)
       say(`${acct.label} is ${why}, so other accounts go first.`)
     }
@@ -117,7 +128,7 @@ export function createCrew({ roster, raw, cfg = {}, trace, say = () => {}, now =
     const named = Boolean(roster.roles?.[role]?.length)
     const pool = (role === 'builder' ? builderPool(roster, opts()) : rolePool(roster, role, opts())).filter(up)
     const out = a => limited(a) || (!named && failed(a))
-    const outside = pool.some(a => !out(a)) ? [] : rank(roster, role, opts()).filter(a => up(a) && !pool.includes(a))
+    const outside = steady || pool.some(a => !out(a)) ? [] : rank(roster, role, opts()).filter(a => up(a) && !pool.includes(a))
     const order = part => (role === 'builder' ? spread(independent(part, req), role) : independent(part, req))
     let list = [...order(pool), ...order(outside)]
     const pinned = role === 'builder' && list.find(a => a.id === req.pin)

@@ -146,3 +146,40 @@ test('config: your settings apply to every project under the project\'s own, and
     else process.env.DEVCREW_EVAL = saved
   }
 })
+
+test('benchmark runs: an account nearly out is out, nothing covers its roles, and a node on another account counts as rerouted', async () => {
+  const { evalRoster, reroutedNodes } = await import('../src/bench.mjs')
+  const full = roster({ id: 'max' }, { id: 'max2' })
+  full.roles = { builder: ['max', 'max2'] }
+  const er = evalRoster(full)
+  const evalRun = { ...er, accounts: er.accounts.map(a => A.normalize(a)) }
+  const calls = []
+  const raw = { claude: async req => { calls.push(`${req.account}:${req.node ?? ''}`); return { answer: {}, costUsd: 0.1, windows: req.account === 'max' ? week(0.98) : week(0.2) } } }
+  const saved = process.env.DEVCREW_EVAL
+  process.env.DEVCREW_EVAL = '1'
+  try {
+    // Max starts fine, then reports 98 percent: the next spec call has nobody and pauses the run.
+    fs.writeFileSync(path.join(home, 'usage.json'), JSON.stringify({ max: { windows: week(0.5) } }))
+    const crew = createCrew({ roster: evalRun, raw })
+    await crew.ask({ node: 'spec', stageDir: home, cwd: home, prompt: 'p' })
+    await assert.rejects(crew.ask({ node: 'review', stageDir: home, cwd: home, prompt: 'p' }), err => err.limited === true && /max: nearly out of usage \(98 percent/.test(err.message))
+    await crew.ask({ node: 'unit:a', stageDir: home, cwd: home, prompt: 'p' })
+    assert.equal(calls.length, 2)
+    assert.match(calls[1], /^max2/, 'the builder pool still builds')
+
+    // Nearly out before the run starts: out from the first call.
+    fs.writeFileSync(path.join(home, 'usage.json'), JSON.stringify({ max: { windows: week(0.98) } }))
+    const late = createCrew({ roster: evalRun, raw })
+    await assert.rejects(late.ask({ node: 'spec', stageDir: home, cwd: home, prompt: 'p' }), err => err.limited === true)
+  } finally {
+    if (saved === undefined) delete process.env.DEVCREW_EVAL
+    else process.env.DEVCREW_EVAL = saved
+  }
+  // A real run still moves the work to the next account.
+  fs.writeFileSync(path.join(home, 'usage.json'), JSON.stringify({ max: { windows: week(0.98) } }))
+  const real = createCrew({ roster: { ...full, roles: { ...full.roles, architect: ['max'] } }, raw })
+  const r = await real.ask({ node: 'spec', stageDir: home, cwd: home, prompt: 'p' })
+  assert.equal(r.account, 'max2')
+
+  assert.deepEqual(reroutedNodes({ spec: 'max', 'unit:a': 'max2', review: 'max2', 'unit-review:a': 'max' }, er), ['review'])
+})
