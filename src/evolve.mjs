@@ -6,7 +6,7 @@ import { loadRoster } from './accounts.mjs'
 import { createCrew } from './crew.mjs'
 import { Trace, makeAgents, runProcess, resolveCli } from './harness.mjs'
 import { loadOverlay, TUNABLE, STEERABLE } from './overlay.mjs'
-import { loadTasks, leakTerms, leakIn, runTask as benchRunTask, BENCH_DIR } from './bench.mjs'
+import { loadTasks, leakTerms, leakIn, runTask as benchRunTask, BENCH_DIR, STAGES } from './bench.mjs'
 import { matches } from './glob.mjs'
 import { git, gitTry, isClean } from './git.mjs'
 import * as S from './schemas.mjs'
@@ -120,6 +120,29 @@ export function summarize(c, tasks, cfg, split = 'search') {
   }
 }
 
+// Cost per run of the same harness on the same task varies by half or more, so a lower mean says little.
+// A cost claim is judged per task instead: the child's cost over the other's on each task both ran with the
+// same outcome and no account fallback (a failed or rerouted run costs what it costs for other reasons).
+export function costRatios(child, other, tasks, cfg, split = 'search') {
+  const out = []
+  for (const t of tasks.filter(x => x.split === split)) {
+    const a = child.results?.[t.id], b = other.results?.[t.id]
+    if (!a || !b || a.infra || b.infra || hadFallback(a) || hadFallback(b) || a.success !== b.success) continue
+    const ca = costOf(a, cfg), cb = costOf(b, cfg)
+    if (ca > 0 && cb > 0) out.push({ id: t.id, ratio: ca / cb })
+  }
+  return out
+}
+export const geoMean = ratios => (ratios.length ? Math.exp(ratios.reduce((s, r) => s + Math.log(r.ratio), 0) / ratios.length) : 1)
+
+// Reliably cheaper: at least four paired tasks, cheaper on all but one in five of them, and a geometric
+// mean ratio at or below `max`. With no real change, passing that by chance is about one in ten or rarer.
+export function reliablyCheaper(ratios, { max = 0.85 } = {}) {
+  const n = ratios.length
+  if (n < 4) return false
+  return ratios.filter(r => r.ratio < 1).length >= n - Math.floor(n / 5) && geoMean(ratios) <= max
+}
+
 // Candidates no other candidate beats on both score and cost, among those scored on the whole search split.
 export function frontier(state, tasks, cfg) {
   const scored = Object.values(state.candidates).filter(c => c.status === 'evaluated')
@@ -132,7 +155,11 @@ export function frontier(state, tasks, cfg) {
 export function pickBest(state, tasks, cfg) {
   const front = frontier(state, tasks, cfg)
   const floor = summarize(state.candidates.c0000, tasks, cfg)?.score ?? 0
-  const eligible = front.filter(x => x.s.score >= floor - 1e-9)
+  // Above the floor on score, or level with it and reliably cheaper than the starting harness per task.
+  // A lower mean cost alone is noise and never makes a candidate eligible.
+  const base = state.candidates.c0000
+  const eligible = front.filter(x => x.c.id === 'c0000' || x.s.score > floor + 1e-9
+    || (x.s.score >= floor - 1e-9 && reliablyCheaper(costRatios(x.c, base, tasks, cfg))))
   if (!eligible.length) return 'c0000'
   const [wp, wc] = MODES[cfg.mode] ?? MODES.heavy
   const lo = Math.min(...eligible.map(x => x.s.cost)), hi = Math.max(...eligible.map(x => x.s.cost))
@@ -162,15 +189,16 @@ export function transitions(child, parent) {
 
 // What the outcome says about the hypothesis. A single run per task is noisy, so one flip is "uncertain"
 // unless it matches what the improver predicted. Confounded flips count for neither side, and when they
-// are the only flips the score and cost deltas are confounded too.
-export function verdictOf(t, intent, sChild, sParent) {
+// are the only flips the score and cost deltas are confounded too. "cheaper" needs the per-task test in
+// reliablyCheaper, never a lower mean.
+export function verdictOf(t, intent, sChild, sParent, ratios = []) {
   const predicted = new Set(intent?.expected_fixes ?? [])
   const hit = t.fixed.filter(id => predicted.has(id)).length
   if (t.fixed.length && !t.regressed.length) return hit || t.fixed.length > 1 ? 'supported' : 'uncertain'
   if (t.regressed.length && !t.fixed.length) return 'refuted'
   if (t.fixed.length && t.regressed.length) return 'mixed'
   if (t.confounded?.length) return 'uncertain'
-  if (sChild && sParent && sChild.cost < sParent.cost * 0.85) return 'cheaper'
+  if (reliablyCheaper(ratios)) return 'cheaper'
   if (sChild && sParent && Math.abs(sChild.score - sParent.score) > 0.05) return sChild.score > sParent.score ? 'supported' : 'refuted'
   return predicted.size ? 'refuted' : 'uncertain'
 }
@@ -272,6 +300,18 @@ function writeEvidence(state, wt, parentId, tasks, cfg) {
   }
 }
 
+function stageRows(state, tasks, cfg) {
+  const rows = []
+  for (const c of Object.values(state.candidates)) {
+    const rs = tasks.filter(t => t.split === 'search').map(t => c.results?.[t.id]).filter(r => r?.stages && !r.infra)
+    if (!rs.length) continue
+    const mean = f => rs.reduce((s, r) => s + f(r), 0) / rs.length
+    const cells = Object.keys(STAGES).map(s => `$${mean(r => (r.stages.cost[s] ?? 0) + ((r.stages.tokens[s] ?? 0) / 1e6) * cfg.codexUsdPerMTok).toFixed(2)}`)
+    rows.push(`| ${c.id} | ${cells.join(' | ')} | ${mean(r => r.stages.reviewRounds).toFixed(1)} | ${mean(r => r.stages.buildAttempts).toFixed(1)} | ${mean(r => r.stages.returns).toFixed(1)} |`)
+  }
+  return rows.length ? rows : ['| (no runs yet) |']
+}
+
 export function indexMarkdown(state, tasks, cfg) {
   const fmt = s => (s ? `${s.score.toFixed(2)} | ${(s.pass * 100).toFixed(0)}% | $${s.cost.toFixed(2)}` : '- | - | -')
   const search = tasks.filter(t => t.split === 'search')
@@ -299,6 +339,14 @@ export function indexMarkdown(state, tasks, cfg) {
     '| Candidate | Parent | Status | Kind | Score | Pass | Cost | Fixed | Regressed | Verdict | Hypothesis or reason |',
     '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |',
     ...rows,
+    '',
+    '## Where the cost went',
+    '',
+    'Mean estimated dollars per search task by stage (Codex tokens priced in), and mean review rounds, build attempts and gate returns per task. Per-task numbers are in each outcome.json under stages.',
+    '',
+    `| Candidate | ${Object.keys(STAGES).join(' | ')} | Review rounds | Build attempts | Returns |`,
+    `| --- | ${Object.keys(STAGES).map(() => '---').join(' | ')} | --- | --- | --- |`,
+    ...stageRows(state, tasks, cfg),
     '',
     '## Hidden check results per search task',
     '',
@@ -430,7 +478,7 @@ export async function runCampaign(state, deps = {}) {
   const recordOutcome = c => {
     writeJson(path.join(dir, 'candidates', c.id, 'outcome.json'), {
       status: c.status, verdict: c.verdict ?? null, transitions: c.transitions ?? null, reason: c.reason ?? null,
-      summary: summarize(c, tasks, cfg), results: Object.fromEntries(Object.entries(c.results).map(([k, r]) => [k, { success: r.success, fraction: r.fraction, checks: r.checks, costUsd: r.costUsd, tokens: r.tokens, status: r.status, review: r.review, infra: r.infra, runFailed: r.runFailed ?? false, failedNode: r.failedNode ?? null, accounts: r.accounts ?? {}, fallbacks: r.fallbacks ?? { count: 0, nodes: [] } }])),
+      summary: summarize(c, tasks, cfg), results: Object.fromEntries(Object.entries(c.results).map(([k, r]) => [k, { success: r.success, fraction: r.fraction, checks: r.checks, costUsd: r.costUsd, tokens: r.tokens, status: r.status, review: r.review, infra: r.infra, runFailed: r.runFailed ?? false, failedNode: r.failedNode ?? null, accounts: r.accounts ?? {}, fallbacks: r.fallbacks ?? { count: 0, nodes: [] }, stages: r.stages ?? null }])),
     })
     writeText(path.join(dir, 'INDEX.md'), indexMarkdown(state, tasks, cfg))
     save()
@@ -518,7 +566,9 @@ export async function runCampaign(state, deps = {}) {
           const sum = (x, ids) => ids.reduce((s, id) => s + (x.results[id]?.fraction ?? 0), 0)
           const cost = (x, ids) => ids.reduce((s, id) => s + (x.results[id] ? costOf(x.results[id], cfg) : 0), 0)
           const better = sum(c, batch) > sum(parent, batch) + 1e-9
+          // Level on score and cheaper on every screened task, not just on the total.
           const cheaper = Math.abs(sum(c, batch) - sum(parent, batch)) < 1e-9 && cost(c, batch) < cost(parent, batch) * 0.9
+            && batch.every(id => c.results[id] && parent.results[id] && costOf(c.results[id], cfg) < costOf(parent.results[id], cfg))
           if (!better && !cheaper) {
             c.status = 'rejected'
             c.transitions = transitions(c, parent)
@@ -534,7 +584,8 @@ export async function runCampaign(state, deps = {}) {
         say(`  ${c.id} passed screening; scoring it on the rest of the search split.`)
         const done = await evaluate(c, wt, tasks.filter(t => t.split === 'search').map(t => t.id))
         c.transitions = transitions(c, parent)
-        c.verdict = verdictOf(c.transitions, c.intent, summarize(c, tasks, cfg), summarize(parent, tasks, cfg))
+        c.costRatios = costRatios(c, parent, tasks, cfg)
+        c.verdict = verdictOf(c.transitions, c.intent, summarize(c, tasks, cfg), summarize(parent, tasks, cfg), c.costRatios)
         c.status = 'evaluated'
         if (!done) c.reason = 'the budget ran out before every search task was scored'
         recordOutcome(c)
@@ -562,9 +613,16 @@ export async function runCampaign(state, deps = {}) {
     const h0 = summarize(state.candidates.c0000, tasks, cfg, 'heldout')
     const sb = summarize(state.candidates[state.best], tasks, cfg)
     const s0 = summarize(state.candidates.c0000, tasks, cfg)
-    state.heldout = { best: hb, baseline: h0 }
-    state.promotable = state.best !== 'c0000' && sb && s0 && (sb.score > s0.score + 1e-9 || sb.cost < s0.cost * 0.9)
-      && (!heldout.length || (hb?.complete && h0?.complete && hb.score >= h0.score - 1e-9))
+    // A score win must hold on the held-out tasks; a cost win must also show there, with the held-out
+    // tasks cheaper on the whole (geometric mean below 1) under the same per-task pairing.
+    const bestC = state.candidates[state.best]
+    const scoreWin = sb && s0 && sb.score > s0.score + 1e-9
+    const costWin = sb && s0 && !scoreWin && reliablyCheaper(costRatios(bestC, state.candidates.c0000, tasks, cfg))
+    const heldRatios = costRatios(bestC, state.candidates.c0000, tasks, cfg, 'heldout')
+    state.heldout = { best: hb, baseline: h0, costRatio: heldRatios.length ? geoMean(heldRatios) : null }
+    state.promotable = Boolean(state.best !== 'c0000' && (scoreWin || costWin)
+      && (!heldout.length || (hb?.complete && h0?.complete && hb.score >= h0.score - 1e-9
+        && (!costWin || (heldRatios.length && geoMean(heldRatios) < 1)))))
     state.status = 'finished'
     save()
     writeText(path.join(dir, 'INDEX.md'), indexMarkdown(state, tasks, cfg))

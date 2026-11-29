@@ -106,6 +106,41 @@ export function failedNodeFromTrace(text, error) {
   return node
 }
 
+// Where a run's cost went, by stage, plus how many review rounds and build attempts it took, so an
+// improver can aim a cost hypothesis at the stage that spends the money.
+export const STAGES = {
+  plan: ['spec', 'acceptance', 'split', 'replan', 'scenarios'],
+  tests: ['tests', 'tests-fix', 'tests-revise'],
+  build: ['unit'],
+  unitReview: ['unit-review'],
+  review: ['review'],
+  docs: ['walkthrough', 'learn'],
+}
+const stageOf = node => {
+  const kind = String(node).split(/[:#]/)[0]
+  return Object.keys(STAGES).find(s => STAGES[s].includes(kind)) ?? 'other'
+}
+export function stagesFromTrace(text) {
+  const cost = {}
+  const tokens = {}
+  let reviewRounds = 0
+  let buildAttempts = 0
+  let returns = 0
+  for (const line of String(text ?? '').split(/\r?\n/)) {
+    let ev
+    try { ev = JSON.parse(line) } catch { continue }
+    if (!ev || typeof ev !== 'object') continue
+    if (ev.event === 'usage') {
+      const s = stageOf(ev.node)
+      cost[s] = (cost[s] ?? 0) + (ev.costUsd ?? 0)
+      tokens[s] = (tokens[s] ?? 0) + (ev.tokens ?? 0)
+    } else if (ev.agent && ev.ok && ev.node === 'review') reviewRounds++
+    else if (ev.agent && ev.ok && String(ev.node).startsWith('unit:')) buildAttempts++
+    else if (String(ev.node).startsWith('gate:') && ev.decision === 'return') returns++
+  }
+  return { cost, tokens, reviewRounds, buildAttempts, returns }
+}
+
 // Success needs every hidden check green and a run that reached its report. A run that died keeps
 // partial credit for its checks, halved, so it never ties a finished run.
 export function scoreRun({ checks, total, state, traceText = '' }) {
@@ -163,6 +198,7 @@ export async function runTask({ task, harnessRoot, out, budgetUsd = 3, timeoutMs
     Object.assign(result, provenanceFromTrace(traceText))
     result.costUsd = usage.costUsd
     result.tokens = usage.codexTokens
+    result.stages = stagesFromTrace(traceText)
     if (state.paused) {
       // A usage limit says nothing about the harness, so it is not scored.
       result.infra = true

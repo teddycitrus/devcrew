@@ -77,3 +77,24 @@ test('bench: a task id leaks only as a whole word, a hidden line anywhere', () =
   assert.equal(leakIn('read hidden_test_calc.py', ['hidden_test'], ids), 'hidden_test')
   assert.equal(leakIn('a wrapper', ['wrap']), 'wrap', 'without ids every term counts anywhere')
 })
+
+test('bench: a run\'s cost is split by stage, with review rounds, build attempts and returns counted', async () => {
+  const { stagesFromTrace } = await import('../src/bench.mjs')
+  const l = o => JSON.stringify(o)
+  const text = [
+    l({ event: 'usage', node: 'spec', costUsd: 0.1, tokens: 0 }),
+    l({ event: 'usage', node: 'tests', costUsd: 0, tokens: 2000 }),
+    l({ node: 'unit:a', agent: 'max', ok: true }), l({ event: 'usage', node: 'unit:a', costUsd: 0.5, tokens: 0 }),
+    l({ node: 'gate:a', decision: 'return' }),
+    l({ node: 'unit:a', agent: 'max', ok: true }), l({ event: 'usage', node: 'unit:a', costUsd: 0.4, tokens: 0 }),
+    l({ event: 'usage', node: 'unit-review:a', costUsd: 0, tokens: 500 }),
+    l({ node: 'review', agent: 'codex', ok: true }), l({ event: 'usage', node: 'review', costUsd: 0, tokens: 9000 }),
+    l({ node: 'review', agent: 'codex', ok: true }), l({ event: 'usage', node: 'review', costUsd: 0, tokens: 1000 }),
+    l({ event: 'usage', node: 'walkthrough#2', costUsd: 0.05, tokens: 0 }),
+    'garbage',
+  ].join('\n')
+  const s = stagesFromTrace(text)
+  assert.deepEqual(s.cost, { plan: 0.1, tests: 0, build: 0.9, unitReview: 0, review: 0, docs: 0.05 })
+  assert.deepEqual(s.tokens, { plan: 0, tests: 2000, build: 0, unitReview: 500, review: 10000, docs: 0 })
+  assert.deepEqual([s.reviewRounds, s.buildAttempts, s.returns], [2, 2, 1])
+})

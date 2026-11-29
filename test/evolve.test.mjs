@@ -71,6 +71,7 @@ function fakeRunTask(calls, { limitOnce, fallbackOn = () => false } = {}) {
       accounts: { spec: 'claude-max', 'unit:core': fell ? 'claude-max' : 'codex' }, fallbacks: fell ? { count: 1, nodes: ['unit:core'] } : { count: 0, nodes: [] },
       taskId: task.id, success: pass, fraction: pass ? 1 : 0, checks: [{ name: `${task.id} works`, ok: pass }],
       costUsd: config.effort?.builder === 'medium' ? 0.5 : 1, tokens: 0, ms: 5, runId: null, status: 'awaiting-approval', review: 'pass', infra: false,
+      stages: { cost: { plan: 0.1, build: 0.3, review: 0.1 }, tokens: { review: 200000 }, reviewRounds: 2, buildAttempts: 1, returns: 0 },
     }
   }
 }
@@ -157,6 +158,7 @@ test('evolve: one change per generation, screened and scored on hidden checks, t
   const index = fs.readFileSync(path.join(home, 'evolve', state.id, 'INDEX.md'), 'utf8')
   assert.match(index, /## Lessons[\s\S]*supported/)
   assert.match(index, /\| c\d{4} \* \|/, 'the frontier is marked')
+  assert.match(index, /## Where the cost went[\s\S]*\| c0000 \| \$0\.10 \| \$0\.00 \| \$0\.30 \| \$0\.00 \| \$0\.40 \| \$0\.00 \| 2\.0 \| 1\.0 \| 0\.0 \|/, 'the improver sees which stage spends the money')
 
   await E.promote(state.id, undefined, { say: () => {} })
   const steering = JSON.parse(fs.readFileSync(path.join(root, 'harness', 'steering.json'), 'utf8'))
@@ -237,20 +239,24 @@ test('clade counts credit ancestors, and Thompson sampling favors productive lin
 
 test('the final pick respects the floor and the mode; the screening batch mixes failures and a guard', () => {
   const r = (success, cost) => ({ success, fraction: success ? 1 : 0, costUsd: cost, tokens: 0, split: 'search', checks: [] })
-  const tasks = [{ id: 'a', split: 'search' }, { id: 'b', split: 'search' }]
+  const tasks = ['a', 'b', 'c', 'd'].map(id => ({ id, split: 'search' }))
   const cfg = { ...E.DEFAULTS }
+  const all = (pass, costs) => Object.fromEntries(tasks.map((t, i) => [t.id, r(pass[i], costs[i])]))
   const state = {
     candidates: {
-      c0000: { id: 'c0000', status: 'evaluated', results: { a: r(true, 1), b: r(false, 1) } },
-      c0001: { id: 'c0001', status: 'evaluated', results: { a: r(true, 2), b: r(true, 2) } },
-      c0002: { id: 'c0002', status: 'evaluated', results: { a: r(true, 0.4), b: r(false, 0.4) } },
-      c0003: { id: 'c0003', status: 'evaluated', results: { a: r(false, 0.1), b: r(false, 0.1) } },
+      c0000: { id: 'c0000', status: 'evaluated', results: all([true, false, true, true], [1, 1, 1, 1]) },
+      c0001: { id: 'c0001', status: 'evaluated', results: all([true, true, true, true], [2, 2, 2, 2]) },
+      c0002: { id: 'c0002', status: 'evaluated', results: all([true, false, true, true], [0.5, 0.6, 0.55, 0.5]) },
+      c0003: { id: 'c0003', status: 'evaluated', results: all([false, false, false, false], [0.1, 0.1, 0.1, 0.1]) },
     },
   }
   assert.deepEqual(E.frontier(state, tasks, cfg).map(x => x.c.id).sort(), ['c0001', 'c0002', 'c0003'])
   assert.equal(E.pickBest(state, tasks, { ...cfg, mode: 'heavy' }), 'c0001')
   assert.equal(E.pickBest(state, tasks, { ...cfg, mode: 'lite' }), 'c0002', 'lite trades score for cost, but never below the floor')
-  assert.deepEqual(E.minibatchFor(state.candidates.c0000, [...tasks, { id: 'c', split: 'search' }], 2), ['b', 'a'])
+  // Lower mean cost from one run per task, but dearer on half the tasks: noise, so never picked.
+  state.candidates.c0002.results = all([true, false, true, true], [0.2, 1.3, 0.2, 1.1])
+  assert.equal(E.pickBest(state, tasks, { ...cfg, mode: 'lite' }), 'c0001')
+  assert.deepEqual(E.minibatchFor(state.candidates.c0000, [...tasks, { id: 'e', split: 'search' }], 2), ['b', 'a'])
   assert.equal(E.verdictOf({ fixed: ['b'], regressed: [] }, { expected_fixes: ['b'] }), 'supported')
   assert.equal(E.verdictOf({ fixed: ['b'], regressed: [] }, { expected_fixes: [] }), 'uncertain', 'one unpredicted flip may be noise')
   assert.equal(E.verdictOf({ fixed: [], regressed: ['a'] }, {}), 'refuted')
@@ -283,4 +289,20 @@ test('the shipped benchmark loads, keeps held-out groups apart, and its hidden l
   const dir = fakeBench()
   write(dir, 'leak/task.json', JSON.stringify({ id: 'leak', group: 'alpha', split: 'heldout', brief: 'x', checks: [{ name: 'x', command: 'exit 0' }] }))
   assert.throws(() => loadTasks(dir), /share a group/)
+})
+
+test('a cost win counts only when it holds task by task, not on a noisy mean', () => {
+  const ratios = (...xs) => xs.map((ratio, i) => ({ id: `t${i}`, ratio }))
+  assert.equal(E.reliablyCheaper(ratios(0.7, 0.8, 0.75, 0.6)), true)
+  assert.equal(E.reliablyCheaper(ratios(0.7, 0.8, 0.75)), false, 'three tasks are too few')
+  assert.equal(E.reliablyCheaper(ratios(0.3, 0.4, 1.2, 0.9)), false, 'dearer on one of four')
+  assert.equal(E.reliablyCheaper(ratios(0.6, 0.7, 0.7, 0.8, 1.1)), true, 'one in five may go the other way')
+  assert.equal(E.reliablyCheaper(ratios(0.95, 0.9, 0.92, 0.97)), false, 'consistent but too small to matter')
+  const r = (success, cost, extra = {}) => ({ success, fraction: success ? 1 : 0, costUsd: cost, tokens: 0, checks: [], ...extra })
+  const tasks = ['a', 'b', 'c', 'd'].map(id => ({ id, split: 'search' }))
+  const child = { results: { a: r(true, 1), b: r(false, 0.1), c: r(true, 1, { fallbacks: { count: 1 } }), d: r(true, 1, { infra: true }) } }
+  const parent = { results: { a: r(true, 2), b: r(true, 2), c: r(true, 2), d: r(true, 2) } }
+  assert.deepEqual(E.costRatios(child, parent, tasks, E.DEFAULTS), [{ id: 'a', ratio: 0.5 }], 'only like-for-like runs are paired')
+  assert.equal(E.verdictOf({ fixed: [], regressed: [] }, {}, { score: 1, cost: 0.5 }, { score: 1, cost: 1 }, ratios(1.4, 0.2, 0.3, 1.1)), 'uncertain', 'a lower mean alone is not cheaper')
+  assert.equal(E.verdictOf({ fixed: [], regressed: [] }, {}, { score: 1, cost: 0.7 }, { score: 1, cost: 1 }, ratios(0.7, 0.8, 0.6, 0.75)), 'cheaper')
 })

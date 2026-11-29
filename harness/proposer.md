@@ -10,6 +10,7 @@
 4. Pick the smallest lever that tests it:
    - steering: guidance for one node kind in harness/steering.json, written as a general rule about briefs, never about one task.
    - capability: a run setting in harness/config.json (attempts, rounds, effort), a rule in node-rules.md, or in the code tier a change to how a node is prompted or scheduled.
-5. Check the lessons before choosing. Do not repeat a refuted change unless the raw runs show new evidence. Build on supported ones. A change that cut cost without losing score is also progress.
-6. When several runs fail the same way, prefer the change that addresses the shared cause over a fix for one symptom.
-7. Keep this file useful: when the history shows a better way to find and test improvements, update these steps.
+5. When the parent passes every task, the goal is cost. Read "Where the cost went" in .evolve/INDEX.md and aim at the stage that spends the most (often review rounds or build attempts), then open that stage's requests and answers in the raw runs to see what it spent turns on. One run of the same harness on the same task can cost half again as much or as little, so a cost change counts only when it is cheaper on nearly every task by about 15 percent or more: prefer a change that removes work (a round, an attempt, a node's effort) over one that trims words.
+6. Check the lessons before choosing. Do not repeat a refuted change unless the raw runs show new evidence. Build on supported ones. A change that cut cost without losing score is also progress.
+7. When several runs fail the same way, prefer the change that addresses the shared cause over a fix for one symptom.
+8. Keep this file useful: when the history shows a better way to find and test improvements, update these steps.
