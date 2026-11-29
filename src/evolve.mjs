@@ -319,9 +319,45 @@ function copyDir(from, to) {
 
 // Everything the improver may read, laid out on disk: the index, then for the parent's lineage, the
 // frontier and the latest candidates, each one's intent, outcome, patch and raw benchmark runs.
+// What earlier finished campaigns tried, so a new one does not start blind: up to three, newest first,
+// each candidate's change, verdict and per-task stage costs against its parent.
+// Their numbers come from an older harness and other runs, so they are leads to test, not results.
+export function earlierCampaigns(state, cfg, { limit = 3 } = {}) {
+  const out = []
+  let ids = []
+  try { ids = fs.readdirSync(campaignsRoot()).filter(id => id.startsWith('evo-') && id !== state.id).sort().reverse() } catch { return out }
+  for (const id of ids) {
+    if (out.length >= limit) break
+    const past = readJson(path.join(dirOf(id), 'state.json'), null)
+    if (!past || past.status !== 'finished') continue
+    const money = (r, k) => (r?.stages?.cost?.[k] ?? 0) + ((r?.stages?.tokens?.[k] ?? 0) / 1e6) * cfg.codexUsdPerMTok
+    const lines = Object.values(past.candidates ?? {}).filter(c => c.id !== 'c0000').map(c => {
+      const base = past.candidates[c.parent] ?? past.candidates.c0000
+      const tasksRun = Object.keys(c.results ?? {}).filter(t => base?.results?.[t] && !c.results[t].infra)
+      const per = tasksRun.map(t => {
+        const a = base.results[t], b = c.results[t]
+        const moved = Object.keys(STAGES).filter(k => Math.abs(money(b, k) - money(a, k)) >= 0.05).map(k => `${k} ${money(a, k).toFixed(2)} to ${money(b, k).toFixed(2)}`)
+        return `${t} ${a.success ? 'pass' : 'fail'} to ${b.success ? 'pass' : 'fail'}, $${costOf(a, cfg).toFixed(2)} to $${costOf(b, cfg).toFixed(2)}${moved.length ? ` (${moved.join(', ')})` : ''}`
+      })
+      const what = String(c.intent?.hypothesis ?? '').replace(/\s+/g, ' ').slice(0, 300)
+      return `- ${id}/${c.id}, ${c.intent?.kind ?? '-'}, ${c.verdict ?? c.status}${c.reason ? ` (${c.reason})` : ''}: ${what || '(no intent)'}${per.length ? ` Against its parent ${c.parent}: ${per.join('; ')}.` : ''}`
+    })
+    out.push({ id, base: past.base, promoted: past.promoted ?? null, best: past.best, lines })
+  }
+  return out
+}
+
 function writeEvidence(state, wt, parentId, tasks, cfg) {
   const ev = ensureDir(path.join(wt, '.evolve'))
   writeText(path.join(ev, 'INDEX.md'), indexMarkdown(state, tasks, cfg))
+  for (const past of earlierCampaigns(state, cfg)) {
+    for (const c of fs.readdirSync(path.join(dirOf(past.id), 'candidates'), { withFileTypes: true }).filter(d => d.isDirectory() && d.name !== 'c0000')) {
+      for (const f of ['intent.json', 'outcome.json', 'patch.diff']) {
+        const from = path.join(dirOf(past.id), 'candidates', c.name, f)
+        if (fs.existsSync(from)) { ensureDir(path.join(ev, 'earlier', past.id, c.name)); fs.copyFileSync(from, path.join(ev, 'earlier', past.id, c.name, f)) }
+      }
+    }
+  }
   const ids = new Set()
   for (let p = parentId; p; p = state.candidates[p]?.parent) ids.add(p)
   for (const x of frontier(state, tasks, cfg)) ids.add(x.c.id)
@@ -373,6 +409,8 @@ export function indexMarkdown(state, tasks, cfg) {
   const lessons = Object.values(state.candidates).filter(c => c.verdict && c.id !== 'c0000')
     .map(c => `- ${c.id} from ${c.parent}, ${c.intent?.kind}, ${c.verdict}: ${c.intent?.hypothesis ?? ''} Fixed: ${(c.transitions?.fixed ?? []).join(', ') || 'none'}. Regressed: ${(c.transitions?.regressed ?? []).join(', ') || 'none'}.${c.transitions?.confounded?.length ? ` Confounded: ${c.transitions.confounded.join(', ')}.` : ''}`)
   const invalid = Object.values(state.candidates).filter(c => c.status === 'invalid').map(c => `- ${c.id}: ${c.reason}`)
+  const earlier = earlierCampaigns(state, cfg).flatMap(p => [
+    `### ${p.id} (from commit ${String(p.base).slice(0, 7)}; best ${p.best ?? '-'}${p.promoted ? `, promoted ${p.promoted}` : ', nothing promoted'})`, '', ...(p.lines.length ? p.lines : ['(no candidates)']), ''])
   return [
     `# Evolve campaign ${state.id}`,
     '',
@@ -407,6 +445,11 @@ export function indexMarkdown(state, tasks, cfg) {
     '',
     ...(invalid.length ? invalid : ['(none)']),
     '',
+    '## Earlier campaigns',
+    '',
+    'What earlier campaigns tried, each candidate against its parent. Those runs used an older harness, and one run per task is noisy, so read these as leads to test and evidence of what did not work, not as results. A change rejected on a two-task screen may still be worth naming target_stages for. Their intent.json, outcome.json and patch.diff are in .evolve/earlier/<campaign>/<candidate>/.',
+    '',
+    ...(earlier.length ? earlier : ['(none)', '']),
     'Raw runs: candidates/<id>/tasks/<task>/run/ holds trace.jsonl, report.md, state.json and one folder per node with its request and answer. candidates/<id>/patch.diff is the change.',
     '',
   ].join('\n')
@@ -426,6 +469,7 @@ Evidence:
 - .evolve/INDEX.md lists every earlier candidate: parent, kind, hypothesis, verdict, the tasks it fixed or broke, score and cost, and the hidden-check result of every task.
 - .evolve/candidates/<id>/ holds each candidate's intent.json, outcome.json, patch.diff and, under tasks/<task>/run/, the raw devcrew run of every benchmark task: trace.jsonl, report.md, state.json and one folder per node with its request and answer. Read the raw runs of the failing tasks before deciding. A summary loses the detail that explains a failure.
 - .evolve/real-runs/ holds reports of recent real devcrew runs, as extra evidence of how runs go wrong.
+- .evolve/earlier/<campaign>/<candidate>/ holds the intent, outcome and patch of candidates from earlier campaigns, summed up under "Earlier campaigns" in INDEX.md. Do not repeat one that was refuted; one left uncertain by a noisy screen may be worth trying again with target_stages.
 
 Rules, enforced by code. A candidate that breaks one is discarded:
 - Change only files matching: ${TIERS[state.opts.tier].join(', ')}. The evaluator, the gate, the checks, the tests and the benchmark are fixed.

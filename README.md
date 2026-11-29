@@ -808,7 +808,7 @@ roman (search)...
 
 Flags without a PowerShell name pass through `dc` as written: `dc evolve -Generations 6 --minibatch 3 --repeats 2 -Accounts max,devin`.
 
-Fixed in code: per-task spend is capped at $3 (`budgetUsd` in a task overrides it), a patch may change at most 300 lines, the improver reads the five latest real-run reports, and Codex tokens are priced at $1.50 per million for cost comparisons.
+Fixed in code: per-task spend is capped at $3 (`budgetUsd` in a task overrides it), a patch may change at most 300 lines, the improver reads the five latest real-run reports and what the three latest finished campaigns tried (each candidate's change, verdict and per-task stage costs against its parent, under "Earlier campaigns" in its INDEX.md, with their intent, outcome and patch files), and Codex tokens are priced at $1.50 per million for cost comparisons.
 
 ### Where the design comes from
 

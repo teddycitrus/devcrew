@@ -102,6 +102,7 @@ function scriptedImprover(seen) {
     seen.push({
       prompt, bench: fs.existsSync(path.join(wt, 'bench')), index: fs.readFileSync(path.join(wt, '.evolve', 'INDEX.md'), 'utf8'),
       evidence: fs.readdirSync(path.join(wt, '.evolve', 'candidates')), gen: state.gen,
+      earlier: fs.existsSync(path.join(wt, '.evolve', 'earlier')) ? fs.readdirSync(path.join(wt, '.evolve', 'earlier'), { recursive: true }) : [],
     })
     const intent = moves[i++ % moves.length](wt)
     return { answer: { evidence: ['.evolve/INDEX.md'], change: 'see patch', risk: 'low', ...intent }, costUsd: 0.1 }
@@ -435,4 +436,23 @@ test('a cost cut in the stages a candidate named counts when whole-run noise hid
   assert.notEqual(paidFor.candidates.c0001.verdict, 'cheaper')
   assert.equal(paidFor.best, 'c0000')
   assert.equal(paidFor.promotable, false)
+})
+
+test('evolve: a new campaign sees what earlier finished campaigns tried, with their stage costs and files', { timeout: 180000 }, async () => {
+  const bench = fakeBench()
+  const root = fakeRepo()
+  const first = await E.startCampaign({ root, tasks: bench, generations: 1, budgetUsd: 100, realRuns: 0, deps: { propose: scriptedImprover([]), runTask: fakeRunTask([]), say: () => {} } })
+  assert.equal(first.status, 'finished')
+  const seen = []
+  const improver = scriptedImprover(seen)
+  await E.startCampaign({ root, tasks: bench, generations: 1, budgetUsd: 100, realRuns: 0, deps: { propose: improver, runTask: fakeRunTask([]), say: () => {} } })
+  const index = seen[0].index
+  const section = index.slice(index.indexOf('## Earlier campaigns'))
+  assert.ok(index.includes('## Earlier campaigns'))
+  assert.ok(section.includes(`### ${first.id} (from commit `) && section.includes('; best c0001, nothing promoted)'), section)
+  const line = section.split('\n').find(l => l.startsWith(`- ${first.id}/c0001, steering, supported: Builders skip input validation`))
+  assert.ok(line, section)
+  assert.match(line, /Against its parent c0000: .*beta fail to pass/)
+  assert.ok(seen[0].earlier.includes(path.join(first.id, 'c0001', 'intent.json')), 'its intent is copied for the improver')
+  assert.ok(seen[0].earlier.some(f => f.endsWith('patch.diff')))
 })
