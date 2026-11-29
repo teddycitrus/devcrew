@@ -345,3 +345,33 @@ test('evolve: a real cost saving is promoted after it shows held out too; a lowe
   assert.equal(real.heldout.costRatio, 0.5)
   assert.equal(real.promotable, true)
 })
+
+test('code tier: the suite runs from an argv array with the withheld benchmark back in place, then withheld again', async () => {
+  const root = fakeRepo()
+  const wt = path.join(tmpDir('devcrew-code-wt'), 'c0001')
+  const g = gitIn(root)
+  g('worktree', 'add', '--no-checkout', '-q', '--detach', wt, 'HEAD')
+  const w = gitIn(wt)
+  w('reset', '-q')
+  w('checkout', '--', '.', ':(exclude)bench')
+  write(wt, 'src/prompts.mjs', 'export const review = () => "shorter"\n')
+  const sees = path.join('bench', 'secret', 'hidden', 'answers.txt')
+  const node = [process.execPath, '-e']
+  const opts = { tier: 'code', terms: [], maxPatchLines: 300 }
+  assert.equal(fs.existsSync(path.join(wt, 'bench')), false)
+  const ok = await E.validateCandidate(wt, { ...opts, testCommand: [...node, `process.exit(require('fs').existsSync(${JSON.stringify(sees)}) ? 0 : 3)`] })
+  assert.equal(ok.ok, true, ok.reason)
+  assert.deepEqual(ok.changed, ['src/prompts.mjs'])
+  assert.equal(fs.existsSync(path.join(wt, 'bench')), false, 'the benchmark is withheld again after the run')
+  const red = await E.validateCandidate(wt, { ...opts, testCommand: [...node, 'console.log("1 failing"); process.exit(1)'] })
+  assert.equal(red.ok, false)
+  assert.match(red.reason, /the test suite fails: 1 failing/)
+  assert.equal(fs.existsSync(path.join(wt, 'bench')), false)
+})
+
+test('code tier: the npm command evolve runs the suite with spawns without a shell', async () => {
+  const { runProcess } = await import('../src/harness.mjs')
+  const r = await runProcess([...E.npmCommand(), '--version'], [], { cwd: home, timeoutMs: 60000 })
+  assert.equal(r.code, 0, r.stderr)
+  assert.match(r.stdout.trim(), /^\d+\.\d+\.\d+$/)
+})

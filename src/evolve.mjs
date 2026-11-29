@@ -249,10 +249,28 @@ export async function validateCandidate(wt, { tier, terms, words = [], maxPatchL
     if (r.code !== 0) return { ok: false, reason: `${f} does not parse: ${r.stderr.slice(0, 300)}`, changed }
   }
   if (tier === 'code' && testCommand) {
-    const r = await runProcess(testCommand[0], testCommand.slice(1), { cwd: wt, timeoutMs: 20 * 60000 })
+    // The suite includes tests of the shipped benchmark, which the improver's checkout leaves out. The
+    // improver is done by now, so the benchmark comes back for the test run and goes again after it.
+    const withheld = !fs.existsSync(path.join(wt, 'bench'))
+    if (withheld) await gitTry(wt, 'checkout', '--', 'bench')
+    let r
+    try {
+      r = await runProcess(testCommand, [], { cwd: wt, timeoutMs: 20 * 60000 })
+    } finally {
+      if (withheld) fs.rmSync(path.join(wt, 'bench'), { recursive: true, force: true })
+    }
     if (r.code !== 0) return { ok: false, reason: `the test suite fails: ${(r.stdout + r.stderr).slice(-600)}`, changed }
   }
   return { ok: true, changed, diff }
+}
+
+// npm is a Node script. Run it on this Node, since npm's own Windows shim is not the kind resolveCli
+// unwraps and a bare 'npm' cannot be spawned there without a shell.
+export function npmCommand() {
+  for (const cli of [process.env.npm_execpath, path.join(path.dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js')]) {
+    if (cli && /npm-cli\.js$/.test(cli) && fs.existsSync(cli)) return [process.execPath, cli]
+  }
+  return resolveCli('npm')
 }
 
 // A worktree of the devcrew repository at a commit, with the benchmark left out of its checkout.
@@ -389,7 +407,7 @@ Rules, enforced by code. A candidate that breaks one is discarded:
 - The hidden checks and task files are not available to you. Do not name tasks, add task-specific text or special-case any brief; a change must help briefs in general.
 - harness/config.json accepts only: ${Object.keys(TUNABLE).join(', ')} (unitAttempts 1-5, replansPerUnit 0-2, splitRetries 0-3, integrationRounds 0-3, maxDiffLines 100-3000, maxParallel "auto" or 1-8, effort values low, medium, high or xhigh per node: spec, split, replan, tests, unitReview, review, builder, outsider, learn). harness/steering.json maps a node kind (${STEERABLE.join(', ')}) to guidance appended to that node's prompt.
 - Keep the patch under ${cfg.maxPatchLines} changed lines. Prefer one additive change; a bundle of edits cannot tell you which one helped.
-${state.opts.tier === 'code' ? '- npm test must pass. Run it before you answer.\n' : ''}- Do not run devcrew or any benchmark. Do not commit; devcrew commits your change.
+${state.opts.tier === 'code' ? "- npm test must pass. Run it before you answer. The test 'the shipped benchmark loads' fails here because the benchmark is left out of this checkout; devcrew runs the suite with the benchmark in place.\n" : ''}- Do not run devcrew or any benchmark. Do not commit; devcrew commits your change.
 - ${phase}
 
 The improver's strategy follows. It is harness/proposer.md, and it is part of the harness: you may change it too, and a better strategy is judged by how the candidates built after it do.
@@ -536,7 +554,7 @@ export async function runCampaign(state, deps = {}) {
           }
           c.intent = answer
           writeJson(path.join(dir, 'candidates', id, 'intent.json'), answer)
-          const v = await validateCandidate(wt, { tier: cfg.tier, terms, words: tasks.map(t => t.id), maxPatchLines: cfg.maxPatchLines, testCommand: deps.testCommand ?? [...resolveCli('npm'), 'test'] })
+          const v = await validateCandidate(wt, { tier: cfg.tier, terms, words: tasks.map(t => t.id), maxPatchLines: cfg.maxPatchLines, testCommand: deps.testCommand ?? [...npmCommand(), 'test'] })
           if (!v.ok) {
             c.status = 'invalid'
             c.reason = v.reason

@@ -134,11 +134,14 @@ test('config: your settings apply to every project under the project\'s own, and
   fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({ budget: { usagePercent: 90, usd: 12 } }))
   fs.mkdirSync(path.join(project, '.devcrew'))
   fs.writeFileSync(path.join(project, '.devcrew', 'config.json'), JSON.stringify({ budget: { usd: 5 } }))
-  const cfg = loadConfig(project)
-  assert.deepEqual([cfg.budget.usagePercent, cfg.budget.usd, cfg.budget.claudeUsd], [90, 5, 25])
   const saved = process.env.DEVCREW_EVAL
-  process.env.DEVCREW_EVAL = '1'
-  try { assert.equal(loadConfig(project).budget.usagePercent, null) } finally {
+  delete process.env.DEVCREW_EVAL
+  try {
+    const cfg = loadConfig(project)
+    assert.deepEqual([cfg.budget.usagePercent, cfg.budget.usd, cfg.budget.claudeUsd], [90, 5, 25])
+    process.env.DEVCREW_EVAL = '1'
+    assert.equal(loadConfig(project).budget.usagePercent, null)
+  } finally {
     if (saved === undefined) delete process.env.DEVCREW_EVAL
     else process.env.DEVCREW_EVAL = saved
   }
