@@ -142,6 +142,13 @@ async function bench(args) {
     const capped = Number.isFinite(args.budgetUsd) ? { ...task, budgetUsd: args.budgetUsd } : task
     const r = await runTask({ task: capped, harnessRoot: root, budgetUsd: 3, accounts: args.accounts, dropRun: id => drop(id) })
     say(`  ${r.infra ? `infra failure: ${r.error}` : r.success ? 'pass' : 'fail'}: ${r.checks.filter(c => c.ok).length}/${task.checks.length} hidden checks, $${r.costUsd.toFixed(2)}, ${r.tokens} Codex tokens, ${Math.round(r.ms / 1000)}s, run ${r.runId ?? '-'}`)
+    const failed = r.checks.filter(c => !c.ok).map(c => c.name)
+    if (failed.length) say(`  failed: ${failed.join(', ')}`)
+    if (r.stages) {
+      const spent = Object.entries(r.stages.cost).filter(([, v]) => v > 0).map(([k, v]) => `${k} $${v.toFixed(2)}`)
+      const toks = Object.entries(r.stages.tokens).filter(([, v]) => v > 0).map(([k, v]) => `${k} ${v}`)
+      say(`  stages: ${[...spent, ...toks.map(t => `${t} tokens`)].join(', ') || 'none'}; ${r.stages.reviewRounds} review round(s), ${r.stages.buildAttempts} build attempt(s), ${r.stages.returns} return(s)`)
+    }
     pass += r.success ? 1 : 0
     score += r.fraction
     cost += r.costUsd

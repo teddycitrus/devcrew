@@ -306,3 +306,42 @@ test('a cost win counts only when it holds task by task, not on a noisy mean', (
   assert.equal(E.verdictOf({ fixed: [], regressed: [] }, {}, { score: 1, cost: 0.5 }, { score: 1, cost: 1 }, ratios(1.4, 0.2, 0.3, 1.1)), 'uncertain', 'a lower mean alone is not cheaper')
   assert.equal(E.verdictOf({ fixed: [], regressed: [] }, {}, { score: 1, cost: 0.7 }, { score: 1, cost: 1 }, ratios(0.7, 0.8, 0.6, 0.75)), 'cheaper')
 })
+
+test('evolve: a real cost saving is promoted after it shows held out too; a lower mean that is noise is not', { timeout: 120000 }, async () => {
+  const bench = tmpDir('devcrew-cost-bench')
+  const ids = [['t1', 'search'], ['t2', 'search'], ['t3', 'search'], ['t4', 'search'], ['t5', 'search'], ['h1', 'heldout'], ['h2', 'heldout']]
+  for (const [id, split] of ids) write(bench, `${id}/task.json`, JSON.stringify({ id: `task${id}`, group: id, split, brief: `build ${id}`, checks: [{ name: `${id} works`, command: 'exit 0' }] }))
+  // Every run passes. "medium" builder effort halves the cost on every task; "lucky" makes two tasks
+  // very cheap and the rest dearer, which lowers the mean but is not a saving.
+  const lucky = { taskt1: 0.1, taskt2: 0.1, taskt3: 1.2, taskt4: 1.2, taskt5: 1.1, taskh1: 1.2, taskh2: 1.2 }
+  const runTask = async ({ task, harnessRoot }) => {
+    const config = JSON.parse(fs.readFileSync(path.join(harnessRoot, 'harness', 'config.json'), 'utf8'))
+    const steering = JSON.parse(fs.readFileSync(path.join(harnessRoot, 'harness', 'steering.json'), 'utf8'))
+    const cost = config.effort?.builder === 'medium' ? 0.5 : /lucky/.test(steering.review ?? '') ? lucky[task.id] : 1
+    return { taskId: task.id, success: true, fraction: 1, checks: [{ name: 'ok', ok: true }], costUsd: cost, tokens: 0, infra: false, status: 'awaiting-approval', fallbacks: { count: 0, nodes: [] } }
+  }
+  const improver = move => async ({ wt }) => {
+    move(wt)
+    return { answer: { kind: 'capability', hypothesis: 'h', evidence: [], change: 'c', expected_fixes: [], risk: 'low' }, costUsd: 0 }
+  }
+  const noisy = await E.startCampaign({
+    root: fakeRepo(), tasks: bench, generations: 1, budgetUsd: 100, realRuns: 0, minibatch: 2, mode: 'lite',
+    deps: { propose: improver(wt => write(wt, 'harness/steering.json', JSON.stringify({ review: 'Be lucky.' }))), runTask, say: () => {} },
+  })
+  const n1 = noisy.candidates.c0001
+  // The two screened tasks happen to be the cheap ones, so it passes screening, and its mean cost (0.74)
+  // beats the start's on the frontier. Per task it is dearer on three of five: not a saving.
+  assert.equal(n1.status, 'evaluated')
+  assert.equal(n1.verdict, 'uncertain')
+  assert.equal(noisy.best, 'c0000')
+  assert.equal(noisy.promotable, false)
+
+  const real = await E.startCampaign({
+    root: fakeRepo(), tasks: bench, generations: 1, budgetUsd: 100, realRuns: 0, minibatch: 2, mode: 'lite',
+    deps: { propose: improver(wt => write(wt, 'harness/config.json', JSON.stringify({ effort: { builder: 'medium' } }))), runTask, say: () => {} },
+  })
+  assert.equal(real.candidates.c0001.verdict, 'cheaper')
+  assert.equal(real.best, 'c0001')
+  assert.equal(real.heldout.costRatio, 0.5)
+  assert.equal(real.promotable, true)
+})
