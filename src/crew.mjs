@@ -1,5 +1,5 @@
 import { PROVIDERS, NODE_ROLES, rank, rolePool, builderPool, score, loadUsage, refreshCodexWindows, recordLimit, clearLimit, recordWindows, markModelUnavailable, tierOf, NEARLY_OUT } from './accounts.mjs'
-import { modelFor, usedShare } from './models.mjs'
+import { modelFor, ladderFor, usedShare } from './models.mjs'
 import { measuredStrengths } from './measure.mjs'
 import { windowRise } from './budget.mjs'
 import { allowRules, denyRules } from './checks.mjs'
@@ -137,10 +137,21 @@ export function createCrew({ roster, raw, cfg = {}, trace, say = () => {}, now =
     return [...list.filter(ok), ...list.filter(a => limited(a) && !failed(a)), ...list.filter(failed)]
   }
 
+  // The integration review runs only after every deterministic check is green and judges by running
+  // commands, so on a Claude account it takes the main model where the plan would give it the top one.
+  // A model pinned on the account or for the reviewer still wins; other providers are unchanged.
+  const pickModel = (acct, role, req) => {
+    const m = modelFor(acct, role, { tierOf, usage: modelUsage(), now: now() })
+    if (acct.provider !== 'claude' || kindOf(req.node) !== 'review' || acct.model || acct.models?.reviewer || acct.models?.heavy) return m
+    const ladder = ladderFor(acct)
+    const refused = new Set(modelUsage()[acct.id]?.unavailableModels ?? [])
+    return ladder && m === ladder.top && !refused.has(ladder.main) ? ladder.main : m
+  }
+
   // Provider-specific arguments for one request.
   const translate = (acct, role, access, req) => {
     // The devcrew 2 key codex.model still pins every Codex account that sets no model of its own.
-    const model = (acct.provider === 'codex' && !acct.model && cfg.codex?.model) || modelFor(acct, role, { tierOf, usage: modelUsage(), now: now() })
+    const model = (acct.provider === 'codex' && !acct.model && cfg.codex?.model) || pickModel(acct, role, req)
     const base = { node: req.node, stageDir: req.stageDir, cwd: req.cwd, prompt: req.prompt, schema: req.schema, effort: req.effort, account: acct.id, model: model ?? undefined, timeoutMs: req.timeoutMs ?? (cfg.timeoutMinutes?.[role] ?? 25) * 60000 }
     const resumable = req.resume && req.pin === acct.id && PROVIDERS[acct.provider].resume
     if (req.resume && !resumable) base.prompt = req.freshPrompt ?? req.prompt
@@ -198,7 +209,7 @@ export function createCrew({ roster, raw, cfg = {}, trace, say = () => {}, now =
           markModelUnavailable(acct.id, args.model)
           usage[acct.id] = { ...(usage[acct.id] ?? {}), unavailableModels: [...new Set([...(usage[acct.id]?.unavailableModels ?? []), args.model])] }
           trace?.log({ node: `${acct.id}-model`, at: req.node, account: acct.id, model: args.model, reason: err.message })
-          say(`${acct.label} cannot use ${args.model}, so it retries on ${modelFor(acct, role, { tierOf, usage: modelUsage(), now: now() }) ?? 'its default model'}.`)
+          say(`${acct.label} cannot use ${args.model}, so it retries on ${pickModel(acct, role, req) ?? 'its default model'}.`)
           tried.pop()
           continue
         }
