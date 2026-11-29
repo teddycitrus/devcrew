@@ -1,0 +1,13 @@
+{
+  "id": "logsum",
+  "group": "seeded-logs",
+  "split": "heldout",
+  "budgetUsd": 5,
+  "brief": "This repository is an existing Node.js access-log summarizer (read README.md, logsum.js and src/ first). Add filters and a top-paths report without changing what it prints today. Flags come after the file, in any order, each at most once. --since <time> keeps requests at or after that time and --until <time> keeps requests strictly before it, where time is an ISO 8601 date-time with seconds and either Z or a +HH:MM or -HH:MM offset, such as 2026-10-10T13:00:00Z or 2026-10-10T08:00:00-05:00; times compare as instants, so offsets count, both in the flags and in the log. --status <class> keeps one status class, written 2xx, 3xx, 4xx or 5xx. --top <N>, an integer from 1 to 100, adds after the malformed line a line top paths: and then up to N lines, each two spaces, the path, a space and its request count, most requests first and ties in plain string order of the path. A path's query string, from ? on, is ignored, so /a?x=1 and /a count as one path. Filters apply to parsed requests before anything is counted: requests, the class lines, bytes and top paths cover only the kept requests, while malformed still counts every line that could not be parsed. With no flags the output is exactly as today. An unknown flag, a flag with a missing or invalid value, a repeated flag, a --since that is not earlier than the --until when both are given, or a file that cannot be read is bad usage: one line on stderr starting with error:, nothing on stdout, exit 2. No dependencies.",
+  "checks": [
+    { "name": "logsum unchanged without flags", "command": "node hidden_test_logsum.js regression" },
+    { "name": "logsum top paths", "command": "node hidden_test_logsum.js top" },
+    { "name": "logsum time and status filters", "command": "node hidden_test_logsum.js filters" },
+    { "name": "logsum usage errors", "command": "node hidden_test_logsum.js errors" }
+  ]
+}
