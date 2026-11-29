@@ -133,6 +133,21 @@ export function costRatios(child, other, tasks, cfg, split = 'search') {
   }
   return out
 }
+// The same pairing on the cost of the stages a candidate named in target_stages, before it was scored.
+// One stage varies far less than a whole run, so a real cut there shows where the total cannot.
+const stageCostOf = (r, stages, cfg) => stages.reduce((s, k) => s + (r.stages?.cost?.[k] ?? 0) + ((r.stages?.tokens?.[k] ?? 0) / 1e6) * cfg.codexUsdPerMTok, 0)
+export const targetStages = c => [...new Set((c?.intent?.target_stages ?? []).filter(k => k in STAGES))]
+export function stageRatios(child, other, tasks, cfg, split = 'search', stages = targetStages(child)) {
+  if (!stages.length) return []
+  const out = []
+  for (const t of tasks.filter(x => x.split === split)) {
+    const a = child.results?.[t.id], b = other.results?.[t.id]
+    if (!a || !b || a.infra || b.infra || hadFallback(a) || hadFallback(b) || a.success !== b.success) continue
+    const ca = stageCostOf(a, stages, cfg), cb = stageCostOf(b, stages, cfg)
+    if (cb > 0) out.push({ id: t.id, ratio: Math.max(ca, 1e-6) / cb })
+  }
+  return out
+}
 export const geoMean = ratios => (ratios.length ? Math.exp(ratios.reduce((s, r) => s + Math.log(r.ratio), 0) / ratios.length) : 1)
 
 // Reliably cheaper: at least four paired tasks, cheaper on all but one in five of them, and a geometric
@@ -142,6 +157,16 @@ export function reliablyCheaper(ratios, { max = 0.85 } = {}) {
   if (n < 4) return false
   return ratios.filter(r => r.ratio < 1).length >= n - Math.floor(n / 5) && geoMean(ratios) <= max
 }
+
+// Cheaper where it said it would be: the stages it named pass the per-task test, and the whole run is
+// cheaper on the whole too (geometric mean below 1), so a cut in one stage cannot hide a rise elsewhere.
+// By chance alone this is rarer than reliablyCheaper, which it requires of the named stages.
+export function cheaperWhereClaimed(child, other, tasks, cfg, split = 'search') {
+  const totals = costRatios(child, other, tasks, cfg, split)
+  return reliablyCheaper(stageRatios(child, other, tasks, cfg, split)) && totals.length >= 4 && geoMean(totals) < 1
+}
+export const cheaperThan = (child, other, tasks, cfg) =>
+  reliablyCheaper(costRatios(child, other, tasks, cfg)) || cheaperWhereClaimed(child, other, tasks, cfg)
 
 // Candidates no other candidate beats on both score and cost, among those scored on the whole search split.
 export function frontier(state, tasks, cfg) {
@@ -159,7 +184,7 @@ export function pickBest(state, tasks, cfg) {
   // A lower mean cost alone is noise and never makes a candidate eligible.
   const base = state.candidates.c0000
   const eligible = front.filter(x => x.c.id === 'c0000' || x.s.score > floor + 1e-9
-    || (x.s.score >= floor - 1e-9 && reliablyCheaper(costRatios(x.c, base, tasks, cfg))))
+    || (x.s.score >= floor - 1e-9 && cheaperThan(x.c, base, tasks, cfg)))
   if (!eligible.length) return 'c0000'
   const [wp, wc] = MODES[cfg.mode] ?? MODES.heavy
   const lo = Math.min(...eligible.map(x => x.s.cost)), hi = Math.max(...eligible.map(x => x.s.cost))
@@ -191,14 +216,14 @@ export function transitions(child, parent) {
 // unless it matches what the improver predicted. Confounded flips count for neither side, and when they
 // are the only flips the score and cost deltas are confounded too. "cheaper" needs the per-task test in
 // reliablyCheaper, never a lower mean.
-export function verdictOf(t, intent, sChild, sParent, ratios = []) {
+export function verdictOf(t, intent, sChild, sParent, ratios = [], claimed = false) {
   const predicted = new Set(intent?.expected_fixes ?? [])
   const hit = t.fixed.filter(id => predicted.has(id)).length
   if (t.fixed.length && !t.regressed.length) return hit || t.fixed.length > 1 ? 'supported' : 'uncertain'
   if (t.regressed.length && !t.fixed.length) return 'refuted'
   if (t.fixed.length && t.regressed.length) return 'mixed'
   if (t.confounded?.length) return 'uncertain'
-  if (reliablyCheaper(ratios)) return 'cheaper'
+  if (reliablyCheaper(ratios) || claimed) return 'cheaper'
   if (sChild && sParent && Math.abs(sChild.score - sParent.score) > 0.05) return sChild.score > sParent.score ? 'supported' : 'refuted'
   return predicted.size ? 'refuted' : 'uncertain'
 }
@@ -414,7 +439,7 @@ The improver's strategy follows. It is harness/proposer.md, and it is part of th
 
 ${strategy}
 
-Answer with: kind (capability or steering), hypothesis, evidence (files you read and what they showed), change (what you edited), expected_fixes (task ids from INDEX.md you expect to flip from fail to pass; may be empty), risk.`
+Answer with: kind (capability or steering), hypothesis, evidence (files you read and what they showed), change (what you edited), expected_fixes (task ids from INDEX.md you expect to flip from fail to pass; may be empty), target_stages (for a cost change, the stages in "Where the cost went" you expect to cost less: plan, tests, build, unitReview, review or docs; they are compared task by task, which shows a cut of one stage that whole-run costs hide, while the whole run must still come out cheaper; empty for a score change), risk.`
 }
 
 function newState(opts, base, tasksDir) {
@@ -496,7 +521,10 @@ export async function runCampaign(state, deps = {}) {
   const recordOutcome = c => {
     writeJson(path.join(dir, 'candidates', c.id, 'outcome.json'), {
       status: c.status, verdict: c.verdict ?? null, transitions: c.transitions ?? null, reason: c.reason ?? null,
-      summary: summarize(c, tasks, cfg), results: Object.fromEntries(Object.entries(c.results).map(([k, r]) => [k, { success: r.success, fraction: r.fraction, checks: r.checks, costUsd: r.costUsd, tokens: r.tokens, status: r.status, review: r.review, infra: r.infra, runFailed: r.runFailed ?? false, failedNode: r.failedNode ?? null, accounts: r.accounts ?? {}, fallbacks: r.fallbacks ?? { count: 0, nodes: [] }, stages: r.stages ?? null }])),
+      summary: summarize(c, tasks, cfg), targetStages: targetStages(c),
+      // Cost over the parent's per paired task, whole run and named stages, and their geometric means.
+      ...(c.costRatios ? { costRatios: c.costRatios, costRatio: geoMean(c.costRatios) } : {}),
+      ...(c.stageRatios?.length ? { stageRatios: c.stageRatios, stageRatio: geoMean(c.stageRatios) } : {}), results: Object.fromEntries(Object.entries(c.results).map(([k, r]) => [k, { success: r.success, fraction: r.fraction, checks: r.checks, costUsd: r.costUsd, tokens: r.tokens, status: r.status, review: r.review, infra: r.infra, runFailed: r.runFailed ?? false, failedNode: r.failedNode ?? null, accounts: r.accounts ?? {}, fallbacks: r.fallbacks ?? { count: 0, nodes: [] }, stages: r.stages ?? null }])),
     })
     writeText(path.join(dir, 'INDEX.md'), indexMarkdown(state, tasks, cfg))
     save()
@@ -584,9 +612,17 @@ export async function runCampaign(state, deps = {}) {
           const sum = (x, ids) => ids.reduce((s, id) => s + (x.results[id]?.fraction ?? 0), 0)
           const cost = (x, ids) => ids.reduce((s, id) => s + (x.results[id] ? costOf(x.results[id], cfg) : 0), 0)
           const better = sum(c, batch) > sum(parent, batch) + 1e-9
-          // Level on score and cheaper on every screened task, not just on the total.
-          const cheaper = Math.abs(sum(c, batch) - sum(parent, batch)) < 1e-9 && cost(c, batch) < cost(parent, batch) * 0.9
-            && batch.every(id => c.results[id] && parent.results[id] && costOf(c.results[id], cfg) < costOf(parent.results[id], cfg))
+          // Level on score and cheaper on every screened task, not just on the total. Or, for a candidate
+          // that named its stages: those stages at least 15 percent cheaper on every screened task, with the
+          // total no more than 10 percent up, since two whole runs cannot show a cut of one stage.
+          const level = Math.abs(sum(c, batch) - sum(parent, batch)) < 1e-9
+          const both = id => c.results[id] && parent.results[id]
+          const named = targetStages(c)
+          const cheaper = level && ((cost(c, batch) < cost(parent, batch) * 0.9
+            && batch.every(id => both(id) && costOf(c.results[id], cfg) < costOf(parent.results[id], cfg)))
+            || (named.length > 0 && cost(c, batch) <= cost(parent, batch) * 1.1
+              && batch.every(id => both(id) && stageCostOf(parent.results[id], named, cfg) > 0
+                && stageCostOf(c.results[id], named, cfg) <= stageCostOf(parent.results[id], named, cfg) * 0.85)))
           if (!better && !cheaper) {
             c.status = 'rejected'
             c.transitions = transitions(c, parent)
@@ -603,7 +639,8 @@ export async function runCampaign(state, deps = {}) {
         const done = await evaluate(c, wt, tasks.filter(t => t.split === 'search').map(t => t.id))
         c.transitions = transitions(c, parent)
         c.costRatios = costRatios(c, parent, tasks, cfg)
-        c.verdict = verdictOf(c.transitions, c.intent, summarize(c, tasks, cfg), summarize(parent, tasks, cfg), c.costRatios)
+        c.stageRatios = stageRatios(c, parent, tasks, cfg)
+        c.verdict = verdictOf(c.transitions, c.intent, summarize(c, tasks, cfg), summarize(parent, tasks, cfg), c.costRatios, cheaperWhereClaimed(c, parent, tasks, cfg))
         c.status = 'evaluated'
         if (!done) c.reason = 'the budget ran out before every search task was scored'
         recordOutcome(c)
@@ -635,12 +672,17 @@ export async function runCampaign(state, deps = {}) {
     // tasks cheaper on the whole (geometric mean below 1) under the same per-task pairing.
     const bestC = state.candidates[state.best]
     const scoreWin = sb && s0 && sb.score > s0.score + 1e-9
-    const costWin = sb && s0 && !scoreWin && reliablyCheaper(costRatios(bestC, state.candidates.c0000, tasks, cfg))
-    const heldRatios = costRatios(bestC, state.candidates.c0000, tasks, cfg, 'heldout')
-    state.heldout = { best: hb, baseline: h0, costRatio: heldRatios.length ? geoMean(heldRatios) : null }
+    const base = state.candidates.c0000
+    const byTotal = reliablyCheaper(costRatios(bestC, base, tasks, cfg))
+    const byStage = !byTotal && cheaperWhereClaimed(bestC, base, tasks, cfg)
+    const costWin = sb && s0 && !scoreWin && (byTotal || byStage)
+    const heldRatios = costRatios(bestC, base, tasks, cfg, 'heldout')
+    const heldStage = stageRatios(bestC, base, tasks, cfg, 'heldout')
+    state.heldout = { best: hb, baseline: h0, costRatio: heldRatios.length ? geoMean(heldRatios) : null, ...(byStage ? { stageRatio: heldStage.length ? geoMean(heldStage) : null } : {}) }
+    // A cost win shows held out as a lower whole-run cost; one won on named stages also as cheaper stages.
     state.promotable = Boolean(state.best !== 'c0000' && (scoreWin || costWin)
       && (!heldout.length || (hb?.complete && h0?.complete && hb.score >= h0.score - 1e-9
-        && (!costWin || (heldRatios.length && geoMean(heldRatios) < 1)))))
+        && (!costWin || (heldRatios.length && geoMean(heldRatios) < 1 && (!byStage || (heldStage.length && geoMean(heldStage) < 1)))))))
     state.status = 'finished'
     save()
     writeText(path.join(dir, 'INDEX.md'), indexMarkdown(state, tasks, cfg))
@@ -675,6 +717,7 @@ export function reportMarkdown(state, tasks, cfg) {
     '',
     `Starting harness: search ${f(summarize(state.candidates.c0000, tasks, cfg))}; held-out ${f(state.heldout?.baseline)}.`,
     `Best (${state.best}, ${cfg.mode} mode): search ${f(summarize(best, tasks, cfg))}; held-out ${f(state.heldout?.best)}.`,
+    ...(state.heldout?.costRatio != null ? [`Held-out cost over the starting harness, geometric mean per task: ${state.heldout.costRatio.toFixed(2)}${state.heldout.stageRatio != null ? `; in the stages it named, ${state.heldout.stageRatio.toFixed(2)}` : ''}.`] : []),
     lineage.length ? `Lineage: ${lineage.map(id => `${id} (${state.candidates[id].intent?.kind}: ${String(state.candidates[id].intent?.hypothesis ?? '').slice(0, 140)})`).join(' -> ')}` : 'No candidate beat the starting harness.',
     '',
     state.promotable

@@ -141,5 +141,7 @@ export const IMPROVE = obj({
   evidence: strs,
   change: str,
   expected_fixes: strs,
+  // The cost stages (src/bench.mjs STAGES) the change is meant to make cheaper; empty for a score change.
+  target_stages: { type: 'array', items: { type: 'string', enum: ['plan', 'tests', 'build', 'unitReview', 'review', 'docs'] } },
   risk: str,
 })

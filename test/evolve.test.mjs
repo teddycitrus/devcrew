@@ -375,3 +375,64 @@ test('code tier: the npm command evolve runs the suite with spawns without a she
   assert.equal(r.code, 0, r.stderr)
   assert.match(r.stdout.trim(), /^\d+\.\d+\.\d+$/)
 })
+
+test('a cost cut in the stages a candidate named counts when whole-run noise hides it, but not when another stage pays for it', { timeout: 180000 }, async () => {
+  const ratios = (...xs) => xs.map((ratio, i) => ({ id: `t${i}`, ratio }))
+  const tasks4 = ['a', 'b', 'c', 'd'].map(id => ({ id, split: 'search' }))
+  const run = (tests, review) => ({ success: true, fraction: 1, costUsd: 0.6 + tests + review, tokens: 0, checks: [], stages: { cost: { plan: 0.6, tests, review }, tokens: {} } })
+  const parent = { results: Object.fromEntries(tasks4.map(t => [t.id, run(0.6, 1)])) }
+  const trimmed = review => ({ intent: { target_stages: ['tests', 'nonsense'] }, results: Object.fromEntries(tasks4.map((t, i) => [t.id, run(0.36, review[i])])) })
+  assert.deepEqual(E.targetStages(trimmed([1, 1, 1, 1])), ['tests'], 'unknown stage names are dropped')
+  const hidden = trimmed([1.1, 1.05, 0.9, 1.1])
+  assert.equal(E.reliablyCheaper(E.costRatios(hidden, parent, tasks4, E.DEFAULTS)), false, 'the whole-run test misses it')
+  assert.equal(E.cheaperWhereClaimed(hidden, parent, tasks4, E.DEFAULTS), true)
+  assert.equal(E.cheaperWhereClaimed(trimmed([1.4, 1.4, 1.4, 1.4]), parent, tasks4, E.DEFAULTS), false, 'review rose by more than tests fell')
+  assert.equal(E.cheaperWhereClaimed({ ...hidden, intent: {} }, parent, tasks4, E.DEFAULTS), false, 'nothing named, nothing to test')
+  assert.equal(E.verdictOf({ fixed: [], regressed: [] }, {}, null, null, ratios(0.94, 0.91, 0.85, 0.94), true), 'cheaper')
+
+  // The same on whole campaigns. "Trim the tests." cuts the tests stage by 40 percent on every task, and
+  // review cost moves per task by noise; "Review harder." also makes every review dearer.
+  const bench = tmpDir('devcrew-stage-bench')
+  for (const [id, split] of [['t1', 'search'], ['t2', 'search'], ['t3', 'search'], ['t4', 'search'], ['t5', 'search'], ['h1', 'heldout'], ['h2', 'heldout']]) {
+    write(bench, `${id}/task.json`, JSON.stringify({ id: `task${id}`, group: id, split, brief: `build ${id}`, checks: [{ name: `${id} works`, command: 'exit 0' }] }))
+  }
+  const noise = { taskt1: 1.1, taskt2: 1.05, taskt3: 0.9, taskt4: 1, taskt5: 1.1, taskh1: 1, taskh2: 1 }
+  const runTask = async ({ task, harnessRoot }) => {
+    const steering = JSON.parse(fs.readFileSync(path.join(harnessRoot, 'harness', 'steering.json'), 'utf8'))
+    const trim = /Trim the tests/.test(steering.tests ?? '')
+    const tests = trim ? 0.36 : 0.6
+    const review = /Review harder/.test(steering.review ?? '') ? 1.4 : trim ? noise[task.id] : 1
+    return { taskId: task.id, success: true, fraction: 1, checks: [{ name: 'ok', ok: true }], costUsd: 0.6 + tests + review, tokens: 0, infra: false,
+      status: 'awaiting-approval', fallbacks: { count: 0, nodes: [] }, stages: { cost: { plan: 0.6, tests, review }, tokens: {}, reviewRounds: 1, buildAttempts: 1, returns: 0 } }
+  }
+  const campaign = (steering, target_stages) => E.startCampaign({
+    root: fakeRepo(), tasks: bench, generations: 1, budgetUsd: 100, realRuns: 0, minibatch: 2, mode: 'balanced',
+    deps: {
+      runTask, say: () => {},
+      propose: async ({ wt }) => {
+        write(wt, 'harness/steering.json', JSON.stringify(steering))
+        return { answer: { kind: 'steering', hypothesis: 'h', evidence: [], change: 'c', expected_fixes: [], target_stages, risk: 'low' }, costUsd: 0 }
+      },
+    },
+  })
+  const named = await campaign({ tests: 'Trim the tests.' }, ['tests'])
+  assert.equal(named.candidates.c0001.verdict, 'cheaper')
+  assert.equal(named.best, 'c0001')
+  assert.equal(named.promotable, true)
+  assert.ok(named.heldout.stageRatio < 1 && named.heldout.costRatio < 1)
+  const report = fs.readFileSync(path.join(home, 'evolve', named.id, 'report.md'), 'utf8')
+  assert.match(report, /Held-out cost over the starting harness, geometric mean per task: 0\.\d\d; in the stages it named, 0\.60\./)
+  const outcome = JSON.parse(fs.readFileSync(path.join(home, 'evolve', named.id, 'candidates', 'c0001', 'outcome.json'), 'utf8'))
+  assert.deepEqual(outcome.targetStages, ['tests'])
+  assert.equal(Math.round(outcome.stageRatio * 100), 60)
+
+  const unnamed = await campaign({ tests: 'Trim the tests.' }, [])
+  assert.equal(unnamed.candidates.c0001.status, 'rejected', 'without a named stage two noisy totals cannot show it')
+  assert.equal(unnamed.promotable, false)
+
+  const paidFor = await campaign({ tests: 'Trim the tests.', review: 'Review harder.' }, ['tests'])
+  assert.equal(paidFor.candidates.c0001.status, 'evaluated', 'it passes screening on its named stage')
+  assert.notEqual(paidFor.candidates.c0001.verdict, 'cheaper')
+  assert.equal(paidFor.best, 'c0000')
+  assert.equal(paidFor.promotable, false)
+})
