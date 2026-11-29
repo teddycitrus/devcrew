@@ -1,6 +1,7 @@
 import { PROVIDERS, NODE_ROLES, rank, rolePool, builderPool, score, loadUsage, refreshCodexWindows, recordLimit, clearLimit, recordWindows, markModelUnavailable, tierOf, NEARLY_OUT } from './accounts.mjs'
 import { modelFor, usedShare } from './models.mjs'
 import { measuredStrengths } from './measure.mjs'
+import { windowRise } from './budget.mjs'
 import { allowRules, denyRules } from './checks.mjs'
 
 export { NODE_ROLES }
@@ -14,7 +15,7 @@ export { NODE_ROLES }
 export const roleOf = node => NODE_ROLES[kindOf(node)] ?? ['architect', 'read']
 const kindOf = node => String(node).split(':')[0]
 
-export function createCrew({ roster, raw, cfg = {}, trace, say = () => {}, now = () => new Date() }) {
+export function createCrew({ roster, raw, cfg = {}, trace, say = () => {}, now = () => new Date(), startWindows = null }) {
   const usage = refreshCodexWindows(roster, loadUsage())
   // Limits hit in this run exclude the account. Limits remembered from earlier runs only send it to the
   // back of the line: the reset time is often a guess, and a resume should still try it if nothing else can.
@@ -23,7 +24,7 @@ export function createCrew({ roster, raw, cfg = {}, trace, say = () => {}, now =
   const inflight = new Map()
   // Accounts that failed a node kind in this run, for reasons other than a limit, go last for that kind.
   const failedAt = new Map()
-  const tally = new Map(roster.accounts.map(a => [a.id, { calls: 0, costUsd: 0, tokens: 0, limited: null, models: new Set() }]))
+  const tally = new Map(roster.accounts.map(a => [a.id, { calls: 0, costUsd: 0, tokens: 0, claudeTokens: 0, limited: null, models: new Set() }]))
   // Benchmark runs keep models and ranking steady, so evolve compares harnesses, not usage levels.
   const steady = process.env.DEVCREW_EVAL === '1'
   // How each account has done each role in your recent runs; cfg.measuredStrengths: false turns it off.
@@ -35,10 +36,39 @@ export function createCrew({ roster, raw, cfg = {}, trace, say = () => {}, now =
     const used = usedShare(usage[id], now())
     return used != null && used >= NEARLY_OUT ? `nearly out of usage (${Math.round(used * 100)} percent of a window used)` : null
   }
+  // Usage budgets. usagePercent (the run's budget, or an account's maxUsagePercent, whichever is lower)
+  // is a ceiling on any live window; usagePoints caps how many percentage points of a window this run may
+  // use. An account past either takes no more work in this run, and a role left with no account pauses
+  // the run until you raise the budget or the window resets.
+  const live = windows => Object.fromEntries(Object.entries(windows ?? {}).filter(([, w]) => w && typeof w.used === 'number' && (!w.resetsAt || new Date(w.resetsAt) > now())))
+  const start = { ...(startWindows ?? {}) }
+  for (const a of roster.accounts) if (!start[a.id] && usage[a.id]?.windows) start[a.id] = live(usage[a.id].windows)
+  const capsOf = a => {
+    const pct = [a.maxUsagePercent, cfg.budget?.usagePercent].filter(Number.isFinite)
+    return { ceiling: pct.length ? Math.min(...pct) : null, points: Number.isFinite(cfg.budget?.usagePoints) ? cfg.budget.usagePoints : null }
+  }
+  const riseOf = id => windowRise(start[id], live(usage[id]?.windows))
+  const overBudget = a => {
+    const { ceiling, points } = capsOf(a)
+    const used = usedShare(usage[a.id], now())
+    if (ceiling != null && used != null && used * 100 >= ceiling) return `at ${Math.round(used * 100)} percent of a usage window, over its ${ceiling} percent budget`
+    const top = Math.max(0, ...Object.values(riseOf(a.id)))
+    if (points != null && top * 100 >= points) return `used ${Math.round(top * 100)} points of a usage window in this run, over the ${points}-point budget`
+    return null
+  }
+  const checkBudget = a => {
+    const why = overBudget(a)
+    if (!why || down.has(a.id)) return
+    down.set(a.id, why)
+    tally.get(a.id).limited = why
+    trace?.log({ node: `${a.id}-budget`, account: a.id, reason: why })
+    say(`${a.label} is ${why}, so it takes no more work in this run.`)
+  }
   for (const a of roster.accounts) {
     const until = usage[a.id]?.limitedUntil
     if (until && new Date(until) > now()) cooling.set(a.id, `limited in an earlier run until about ${new Date(until).toLocaleString()}`)
     else if (nearlyOut(a.id)) cooling.set(a.id, nearlyOut(a.id))
+    checkBudget(a)
   }
   const opts = () => ({ usage: steady ? modelUsage() : usage, now: now(), measured })
   // Keep the in-memory view and usage.json in step with what the providers report.
@@ -46,6 +76,9 @@ export function createCrew({ roster, raw, cfg = {}, trace, say = () => {}, now =
     if (!windows) return
     usage[acct.id] = { ...(usage[acct.id] ?? {}), windows }
     recordWindows(acct.id, windows, now())
+    // The first report from an account with no earlier snapshot is its baseline for this run.
+    if (!start[acct.id] || !Object.keys(start[acct.id]).length) start[acct.id] = live(windows)
+    checkBudget(acct)
     const why = nearlyOut(acct.id)
     if (why && !cooling.has(acct.id)) {
       cooling.set(acct.id, why)
@@ -121,7 +154,7 @@ export function createCrew({ roster, raw, cfg = {}, trace, say = () => {}, now =
       const list = candidates(role, req).filter(a => !tried.includes(a.id))
       const acct = list[0]
       if (!acct) {
-        const why = tried.length ? `every account for ${role} work is at its usage limit` : `no account can take ${role} work`
+        const why = tried.length ? `every account for ${role} work is at its usage limit or budget` : `no account can take ${role} work`
         const err = new Error(`${why} (${[...down.entries()].map(([id, r]) => `${id}: ${r}`).join('; ') || 'none enabled'})`)
         err.limited = true
         throw err
@@ -140,12 +173,14 @@ export function createCrew({ roster, raw, cfg = {}, trace, say = () => {}, now =
         if (r.model ?? args.model) t.models.add(r.model ?? args.model)
         t.costUsd += r.costUsd ?? 0
         t.tokens += r.tokens ?? 0
-        trace?.usage({ node: req.node, costUsd: r.costUsd ?? 0, tokens: r.tokens ?? 0 })
+        t.claudeTokens += r.claudeTokens ?? 0
+        trace?.usage({ node: req.node, account: acct.id, costUsd: r.costUsd ?? 0, tokens: r.tokens ?? 0, claudeTokens: r.claudeTokens ?? 0 })
         return { ...r, account: acct.id, accountLabel: acct.label, provider: acct.provider, viaMax: acct.provider !== 'codex' }
       } catch (err) {
         t.costUsd += err.costUsd ?? 0
         t.tokens += err.tokens ?? 0
-        trace?.usage({ node: req.node, costUsd: err.costUsd ?? 0, tokens: err.tokens ?? 0 })
+        t.claudeTokens += err.claudeTokens ?? 0
+        trace?.usage({ node: req.node, account: acct.id, costUsd: err.costUsd ?? 0, tokens: err.tokens ?? 0, claudeTokens: err.claudeTokens ?? 0 })
         noteWindows(acct, err.windows)
         // The login turned the model down: remember it and try the same account on its next model.
         if (err.modelUnavailable && args.model) {
@@ -191,6 +226,11 @@ export function createCrew({ roster, raw, cfg = {}, trace, say = () => {}, now =
     isDown: id => down.has(id),
     downList: () => [...down.entries(), ...cooling.entries()],
     tallies: () => roster.accounts.map(a => ({ id: a.id, label: a.label, provider: a.provider, ...tally.get(a.id), models: [...tally.get(a.id).models] })),
+    // Usage windows at the start of the run (saved with the run, so a resume measures from the same
+    // point), where each account stands now, and how far each window rose in between.
+    windowsAtStart: () => start,
+    windowsNow: () => Object.fromEntries(roster.accounts.map(a => [a.id, live(usage[a.id]?.windows)])),
+    windowRises: () => Object.fromEntries(roster.accounts.map(a => [a.id, riseOf(a.id)])),
     measured,
     roster,
   }

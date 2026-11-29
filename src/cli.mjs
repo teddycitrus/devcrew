@@ -3,16 +3,22 @@ import path from 'node:path'
 import readline from 'node:readline/promises'
 import { newRun, resume, ship, drop, runs, traceSummary } from './run.mjs'
 import { execFileSync } from 'node:child_process'
-import { loadConfig } from './config.mjs'
+import { loadConfig, userConfigFile } from './config.mjs'
+import { spendReport } from './spend.mjs'
 import { loadRoster, describeRoster, refreshCodexWindows, loadUsage, detectAccounts, mergeDetected, accountsFile, MAX_ACCOUNTS } from './accounts.mjs'
 import { measuredStrengths } from './measure.mjs'
 import { isWindows, readJson, say, writeJson } from './util.mjs'
 import { startCampaign, resumeCampaign, campaigns, loadCampaign, promote, dropCampaign, reportMarkdown, DEFAULTS as EVOLVE, REPO_ROOT } from './evolve.mjs'
 import { loadTasks, runTask } from './bench.mjs'
 
-const HELP = `devcrew new [brief] [--folder <dir>] [--budget-usd <n>] [--budget-codex-tokens <n>]
-                                       Build from one brief, then ask you to ship it.
-devcrew resume <run> [--force] [--budget-usd <n>] [--budget-codex-tokens <n>]
+const HELP = `devcrew new [brief] [--folder <dir>] [budget flags]
+                                       Build from one brief, then ask you to ship it. Budget flags,
+                                       each for this run only: --budget-usd <n> (Claude dollars),
+                                       --budget-codex-tokens <n>, --budget-total-usd <n> (all spend,
+                                       Codex tokens priced in), --budget-tokens <n> (all providers),
+                                       --budget-usage-percent <n> (ceiling on any usage window),
+                                       --budget-usage-points <n> (window points one run may use).
+devcrew resume <run> [--force] [budget flags]
                                        Continue a failed or interrupted run. A larger budget
                                        also reopens units and steps the old one skipped.
 devcrew trace <run>                    Show the path a run took: nodes, attempts, gates, cost.
@@ -22,6 +28,14 @@ devcrew runs                           List recent runs.
 devcrew accounts [--folder <dir>]      Show the accounts a run would use and who takes each role.
 devcrew accounts detect [--write]      Find the coding-agent logins on this machine; --write
                                        adds them to your accounts file.
+devcrew usage [--days <n>]             Spend per account over the last days (default 7), real runs
+                                       and benchmark runs apart, and each account's usage windows.
+devcrew budget [--folder <dir>]        Show the budget a run would use and where each value is set.
+devcrew budget set <key> <value|none> [--folder <dir>]
+devcrew budget clear <key> [--folder <dir>]
+                                       Set or clear a budget key in your settings for every
+                                       project, or with --folder in that project's config. Keys:
+                                       claudeUsd, codexTokens, usd, tokens, usagePercent, usagePoints.
 devcrew evolve [--generations <n>] [--budget-usd <n>] [--tier overlay|code] [--mode lite|balanced|heavy]
                [--minibatch <n>] [--repeats <n>] [--tasks <dir>] [--accounts <id,id>] [--promote]
                                        Improve devcrew's own harness against the benchmark.
@@ -40,6 +54,11 @@ function parse(argv) {
     if (a === '--folder' || a === '-Folder' || a === '-f') out.folder = argv[++i]
     else if (a === '--budget-usd') out.budgetUsd = Number(argv[++i])
     else if (a === '--budget-codex-tokens') out.budgetTokens = Number(argv[++i])
+    else if (a === '--budget-total-usd') out.budgetTotalUsd = Number(argv[++i])
+    else if (a === '--budget-tokens') out.budgetAllTokens = Number(argv[++i])
+    else if (a === '--budget-usage-percent') out.budgetUsagePercent = Number(argv[++i])
+    else if (a === '--budget-usage-points') out.budgetUsagePoints = Number(argv[++i])
+    else if (a === '--days') out.days = Number(argv[++i])
     else if (a === '--force') out.force = true
     else if (a === '--write') out.write = true
     else if (a === '--promote') out.promote = true
@@ -59,10 +78,67 @@ function parse(argv) {
   return out
 }
 
+// Budget keys, what each caps, and the range a value must fall in.
+const BUDGET_KEYS = {
+  claudeUsd: ['estimated Claude dollars per run', 0, Infinity],
+  codexTokens: ['Codex tokens per run', 0, Infinity],
+  usd: ['estimated dollars per run in all, Codex tokens priced in', 0, Infinity],
+  tokens: ['tokens per run across providers', 0, Infinity],
+  usagePercent: ['the highest share of any usage window an account may reach, in percent', 1, 100],
+  usagePoints: ['percentage points of a usage window one run may use per account', 1, 100],
+}
+function checkBudgetValue(key, value) {
+  const spec = BUDGET_KEYS[key]
+  if (!spec) throw new Error(`Unknown budget key ${key}. Keys: ${Object.keys(BUDGET_KEYS).join(', ')}.`)
+  if (value === null) return
+  if (!Number.isFinite(value) || value < spec[1] || value > spec[2]) throw new Error(`budget ${key} must be a number from ${spec[1]}${spec[2] === Infinity ? ' up' : ` to ${spec[2]}`}.`)
+}
+
+// dc budget: show the budget a run here would use and where each value comes from; set or clear one key
+// in your settings for every project, or in this project's config with --folder.
+function budgetCommand(rest, args) {
+  const [verb, key, raw] = rest
+  const project = path.resolve(args.folder ?? process.cwd())
+  const file = args.folder ? path.join(project, '.devcrew', 'config.json') : userConfigFile()
+  if (verb === 'set' || verb === 'clear') {
+    if (!key) throw new Error(`Name a budget key: devcrew budget ${verb} <key>${verb === 'set' ? ' <value>' : ''}. Keys: ${Object.keys(BUDGET_KEYS).join(', ')}.`)
+    const value = verb === 'clear' ? undefined : raw === 'none' ? null : Number(raw)
+    if (verb === 'set') checkBudgetValue(key, value)
+    else if (!BUDGET_KEYS[key]) checkBudgetValue(key, 0)
+    const conf = readJson(file, {})
+    conf.budget = { ...(conf.budget ?? {}) }
+    if (value === undefined) delete conf.budget[key]
+    else conf.budget[key] = value
+    if (!Object.keys(conf.budget).length) delete conf.budget
+    writeJson(file, conf)
+    say(verb === 'set' ? `Set budget ${key} to ${value === null ? 'no cap' : value} in ${file}.` : `Cleared budget ${key} in ${file}.`)
+  } else if (verb) {
+    throw new Error('Use devcrew budget, devcrew budget set <key> <value|none>, or devcrew budget clear <key>.')
+  }
+  const cfg = loadConfig(project)
+  const user = readJson(userConfigFile(), {}).budget ?? {}
+  const own = readJson(path.join(project, '.devcrew', 'config.json'), {}).budget ?? {}
+  say(`Budget for a run in ${project}:`)
+  for (const [k, [what]] of Object.entries(BUDGET_KEYS)) {
+    const v = cfg.budget?.[k]
+    const from = k in own ? 'this project' : k in user ? 'your settings' : 'default'
+    say(`  ${k.padEnd(13)} ${String(v ?? 'no cap').padEnd(10)} ${what} (${from})`)
+  }
+  const roster = loadRoster(cfg)
+  const capped = roster.accounts.filter(a => a.maxUsagePercent)
+  if (capped.length) say(`Per account (maxUsagePercent in the accounts file): ${capped.map(a => `${a.id} ${a.maxUsagePercent}%`).join(', ')}.`)
+  say(`Codex tokens are priced at $${cfg.codexUsdPerMTok} per million (codexUsdPerMTok). One run overrides any key with --budget-usd, --budget-codex-tokens, --budget-total-usd, --budget-tokens, --budget-usage-percent or --budget-usage-points.`)
+}
+
 function budgetOf(args) {
   const budget = {}
   if (Number.isFinite(args.budgetUsd)) budget.claudeUsd = args.budgetUsd
   if (Number.isFinite(args.budgetTokens)) budget.codexTokens = args.budgetTokens
+  if (Number.isFinite(args.budgetTotalUsd)) budget.usd = args.budgetTotalUsd
+  if (Number.isFinite(args.budgetAllTokens)) budget.tokens = args.budgetAllTokens
+  if (Number.isFinite(args.budgetUsagePercent)) budget.usagePercent = args.budgetUsagePercent
+  if (Number.isFinite(args.budgetUsagePoints)) budget.usagePoints = args.budgetUsagePoints
+  for (const [k, v] of Object.entries(budget)) checkBudgetValue(k, v)
   return Object.keys(budget).length ? budget : undefined
 }
 
@@ -187,6 +263,11 @@ async function main() {
     await bench(args)
   } else if (command === 'accounts') {
     await accounts(rest[0], args)
+  } else if (command === 'usage') {
+    const roster = loadRoster(loadConfig(process.cwd()))
+    say(spendReport({ days: Number.isFinite(args.days) && args.days > 0 ? args.days : 7, usage: refreshCodexWindows(roster, loadUsage()), roster, codexUsdPerMTok: loadConfig(process.cwd()).codexUsdPerMTok }))
+  } else if (command === 'budget') {
+    budgetCommand(rest, args)
   } else {
     say(HELP)
     process.exitCode = 1

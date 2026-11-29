@@ -94,6 +94,8 @@ flowchart LR
     DV -.->|"limit or failure"| CREW
     CMD -.->|"limit or failure"| CREW
     CREW -.->|"reset time, windows, refused models"| USAGE
+    BUDGET["Budget<br/><sub>usagePercent, usagePoints</sub>"] -.->|"account past its cap: out of the run"| CREW
+    USAGE -.->|"windows now and at run start"| BUDGET
 ```
 
 `dc evolve` runs the whole pipeline as the unit of evaluation, inside an outer loop that changes the harness:
@@ -119,7 +121,7 @@ The five layers, and where each lives:
 
 1. **Prompt.** Every node gets a role, the task, a definition of done and a strict JSON schema for its answer (`src/prompts.mjs`, `src/schemas.mjs`). The spec defines done as conditions a program can evaluate, never "looks good" or "the model is confident".
 2. **Context.** One context per agent. A worker sees its unit, its owned files, the protected tests and the handoffs of the units it consumes, nothing else. Learned constraints go to the spec and the splitter, never to a worker. The outsider sees the brief, verified summaries and the reviewer's per-criterion result (verified, failed or unverified, with the command it ran), never source or logs; it lists the criteria those results do not show. The first return resumes the worker's session; after two returns the worker starts a fresh session with a compact brief (unit, owned files, latest envelope).
-3. **Harness.** `src/crew.mjs` picks the account for each call and translates the node's access (none, web, read or write) into that provider's flags; `src/harness.mjs` has one adapter per provider. It spawns the real CLI binaries (no `.cmd` shims), points each account at its own login (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`), sets effort per node instead of using the global setting, uses `--strict-mcp-config` to skip MCP servers, retries once, enforces timeouts, parses structured output (Codex and Claude enforce the schema; for Devin and command accounts the harness pulls the last JSON object out of the output, checks it against the schema and sends the problems back once), meters Claude cost and Codex tokens (including subagents Codex spawns, read from its session files, and failed attempts), and appends every step to `trace.jsonl`. Claude builders get `--permission-mode acceptEdits` plus allow rules derived from their own check commands (`Bash(python:*)`, `PowerShell(python:*)`), never a global bypass; git, shells, delete commands and installers are never allowed, and deny rules block the install subcommands of allowed tools under any spelling of the tool (`python -m pip`, `.venv\Scripts\python -m pip`, `npm install`, `npx --yes` and similar). That guards the common paths; it is not a sandbox, since an allowed interpreter can still spawn a process. So the worker prompt also forbids installs, and every agent runs with pip, uv, npm, yarn, bun, cargo and go set to offline, which leaves an install that slips past the rules no index to fetch from. A Claude node with shell access is told its allowed commands and that chained commands are refused, so it does not spend turns on refusals. Interpreter and tool caches (`__pycache__`, `*.pyc`, `node_modules` and similar) go in the repository's local `.git/info/exclude`, so no harness commit picks them up.
+3. **Harness.** `src/crew.mjs` picks the account for each call and translates the node's access (none, web, read or write) into that provider's flags; `src/harness.mjs` has one adapter per provider. It spawns the real CLI binaries (no `.cmd` shims), points each account at its own login (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`), sets effort per node instead of using the global setting, uses `--strict-mcp-config` to skip MCP servers, retries once, enforces timeouts, parses structured output (Codex and Claude enforce the schema; for Devin and command accounts the harness pulls the last JSON object out of the output, checks it against the schema and sends the problems back once), meters Claude cost and tokens and Codex tokens (including subagents Codex spawns, read from its session files, and failed attempts), and appends every step to `trace.jsonl`. Claude builders get `--permission-mode acceptEdits` plus allow rules derived from their own check commands (`Bash(python:*)`, `PowerShell(python:*)`), never a global bypass; git, shells, delete commands and installers are never allowed, and deny rules block the install subcommands of allowed tools under any spelling of the tool (`python -m pip`, `.venv\Scripts\python -m pip`, `npm install`, `npx --yes` and similar). That guards the common paths; it is not a sandbox, since an allowed interpreter can still spawn a process. So the worker prompt also forbids installs, and every agent runs with pip, uv, npm, yarn, bun, cargo and go set to offline, which leaves an install that slips past the rules no index to fetch from. A Claude node with shell access is told its allowed commands and that chained commands are refused, so it does not spend turns on refusals. Interpreter and tool caches (`__pycache__`, `*.pyc`, `node_modules` and similar) go in the repository's local `.git/info/exclude`, so no harness commit picks them up.
 4. **Loop.** Inside each unit: the builder produces, code commits, code runs the unit's checks and a scope check, the gate decides. A red result goes back as an envelope (`UNIT`, `VERDICT`, `REASON`, `EVIDENCE`, `SCOPE`). The same failure twice, or three failed corrections, means the plan is the suspect, so the splitter replans that one unit (once).
 5. **Graph.** The splitter cuts work by blast radius. The validator rejects edges that name nothing they consume, cycles, parallel units with overlapping files, units without checks or a lens, units that own tests, checks a headless worker could not run, automatic work waiting on the hard lane, plans where every unit owns whole folders or three or more units share one top-level folder, and parallel units with the same lens. The scheduler runs every unit whose inputs have merged, up to `maxParallel` at a time, and the splitter is told how many builder accounts are available so it cuts parallel units where the work truly separates.
 
@@ -179,7 +181,7 @@ Rules the harness always applies:
 7. Every integration review finding names its basis: an acceptance criterion, a statement in the request, a project constraint or existing behavior, a defect on input the request covers, or `beyond` (overflow, huge or adversarial inputs, precision limits, formats nobody asked for). A `beyond` finding is never sent back for fixing; it goes to the report's optional polish, and a `fix` verdict with only such findings counts as a pass, which still needs a command that succeeded. So a later round cannot reopen correct work over edge cases outside the request.
 8. Every verdict changes what runs next: a return gets a new envelope, a repeated failure stops the retries and replans, a hold waits for you.
 9. Rollback history is per unit: a shipped unit counts as rolled back when its run was reverted or every file it changed is back to its pre-ship content. Similar past units (same lane, overlapping or same-folder ownership) are preferred over the lane as a whole.
-10. Once the budget is reached no new unit, replan, correction, review or learning step starts; running units finish, and the report lists what was skipped.
+10. Once a spend cap is reached (estimated Claude dollars, Codex tokens, all estimated dollars with Codex tokens priced in, or all tokens) no new unit, replan, correction, review or learning step starts; running units finish, and the report lists what was skipped. A usage cap acts per account instead: an account past `usagePercent` of any usage window, past its own `maxUsagePercent`, or `usagePoints` above where its windows stood when the run began takes no more work in the run, and a role left with no account pauses the run like a usage limit.
 11. Every node's output is saved. `dc resume <run>` reuses finished nodes, keeps merged and held units, and reopens unfinished units in their worktrees with their sessions and envelopes. A run whose process died shows as `interrupted` in `dc runs`; a run whose process is still alive cannot be resumed a second time (`-Force` overrides). Resuming with a larger budget (`dc resume <run> -BudgetUsd 10`) reopens the units and steps the old budget skipped.
 12. A provider usage limit is never retried and never counts as a verdict. The account is marked down for the rest of the run, its reset time (read from the provider's message, an hour when it gives none) goes to `usage.json`, and the next account ranked for that role takes the call with the same prompt, schema and access. A unit whose builder hits its limit moves to another builder with a self-contained brief instead of a session resume. Only when no account for a role has usage left, or `fallback` is `pause`, does the unit pause: nothing new starts, and the run stops with a message to resume once a limit resets. A limit remembered from an earlier run only sends that account to the back of the line, so a resume still tries it. A call that fails for a reason of the account's own (a refused tool call, no usable answer after its retry, a crash or timeout) moves to the next account for that role without marking a limit, that account goes last for that kind of node for the rest of the run, and each account is tried at most once per call. Resume reopens paused, skipped and blocked units and units held or failed only because an agent call or review step crashed. A worker attempt that finished before an interruption is judged again rather than redone. An unfinished integration fix is dropped on resume, because the integration review runs again and its findings decide what gets fixed. Merges into the integration branch run one at a time.
 13. The only human step is `ship`. Shipping takes merged work only; held, failed, blocked and skipped units are listed in the report, and when any stayed out, the commit message names only the units that shipped.
@@ -198,7 +200,8 @@ Hard limits, with the config key where one exists:
 | Correction rounds after the integration review | 2 | `integrationRounds` |
 | Wide-lane diff before the trajectory is unclean | 600 lines | `maxDiffLines` |
 | Rollback rate a lane tolerates | 25 percent | Fixed (`src/gate.mjs`) |
-| Run budget | $25 estimated Claude spend, 4,000,000 Codex tokens | `budget` |
+| Run budget | $25 estimated Claude spend, 4,000,000 Codex tokens; no cap on all spend, all tokens or usage windows | `budget` |
+| Price of Codex tokens in the all-in figure | $1.50 per million | `codexUsdPerMTok` |
 | Call timeouts | architect, tester, reviewer 25 min; builder 40; outsider, learner 15; improver 45; each check 10 | `timeoutMinutes` |
 | Retries per agent call on the same account | 1 | Fixed |
 | Reset time when a limit message names none | 1 hour | Fixed |
@@ -244,7 +247,7 @@ node src/cli.mjs accounts detect --write
 node src/cli.mjs new --folder my-app "a Python CLI double.py that prints twice an integer argument"
 ```
 
-The PowerShell flags map onto the node flags: `-Folder` is `--folder`, `-BudgetUsd` is `--budget-usd`, `-BudgetCodexTokens` is `--budget-codex-tokens`, `-Force` is `--force`, `-Write` is `--write`, `-Generations` is `--generations`, `-Tier` is `--tier`, `-EvolveMode` is `--mode`, `-Promote` is `--promote`, and `-Accounts a,b` is `--accounts a,b`. Flags with no PowerShell name (`--minibatch`, `--repeats`, `--seed`, `--tasks`, `--split`, `--task`) pass through `dc` as written, for example `dc evolve --repeats 2`.
+The PowerShell flags map onto the node flags: `-Folder` is `--folder`, `-BudgetUsd` is `--budget-usd`, `-BudgetCodexTokens` is `--budget-codex-tokens`, `-BudgetTotalUsd` is `--budget-total-usd`, `-BudgetTokens` is `--budget-tokens`, `-BudgetUsagePercent` is `--budget-usage-percent`, `-BudgetUsagePoints` is `--budget-usage-points`, `-Days` is `--days`, `-Force` is `--force`, `-Write` is `--write`, `-Generations` is `--generations`, `-Tier` is `--tier`, `-EvolveMode` is `--mode`, `-Promote` is `--promote`, and `-Accounts a,b` is `--accounts a,b`. Flags with no PowerShell name (`--minibatch`, `--repeats`, `--seed`, `--tasks`, `--split`, `--task`) pass through `dc` as written, for example `dc evolve --repeats 2`.
 
 ### First run
 
@@ -274,6 +277,8 @@ A run like this takes about 5 minutes. It ends with `Ship devcrew/<run> into mas
 | `dc new -Folder <dir> ["brief"]` | Anywhere | Creates or uses `<dir>`; asks for the brief if you leave it out |
 | `dc new -BudgetUsd 3 -BudgetCodexTokens 500000 "brief"` | The project folder | Starts a run with a spend cap |
 | `dc new --folder <dir> "brief"` | Anywhere | The same through the node flag, which `dc` passes through |
+| `dc new -BudgetTotalUsd 8 -BudgetUsagePercent 90 "brief"` | The project folder | Caps all estimated spend at $8 and keeps every account under 90 percent of each usage window |
+| `dc new -BudgetUsagePoints 15 "brief"` | The project folder | Lets the run use at most 15 points of any account's usage window |
 | `dc runs` | Anywhere | Lists the 15 most recent runs: id, status, title, project |
 | `dc trace <run>` | Anywhere | Shows the path a run took: nodes and their times, gate decisions, attempts per unit, compactions, cost, permission denials |
 | `dc resume <run>` | Anywhere | Continues a crashed, interrupted or paused run, reusing every finished node |
@@ -285,6 +290,12 @@ A run like this takes about 5 minutes. It ends with `Ship devcrew/<run> into mas
 | `dc accounts -Folder <dir>` | Anywhere | The same for the project in `<dir>` |
 | `dc accounts detect` | Anywhere | Finds signed-in Codex, Claude and Devin CLIs and reads each plan, never a token |
 | `dc accounts detect -Write` | Anywhere | Adds what it found to your accounts file, keeping fields you set by hand |
+| `dc usage` | Anywhere | Spend per account over the last 7 days (runs, calls, Claude cost and tokens, Codex tokens, estimated total), real runs and benchmark runs apart, and each account's usage windows now |
+| `dc usage -Days 30` | Anywhere | The same over 30 days |
+| `dc budget` | The project folder | The budget a run there would use, and whether each key comes from the defaults, your settings or the project |
+| `dc budget set usagePercent 90` | Anywhere | Sets a budget key for every project, in `<data root>\config.json`; `none` means no cap |
+| `dc budget set usd 10 -Folder <dir>` | Anywhere | Sets it in that project's `.devcrew\config.json` instead |
+| `dc budget clear usagePercent` | Anywhere | Removes a key you set, so the default applies again |
 | `dc evolve -Generations 4 -BudgetUsd 40` | Anywhere | Starts a self-improvement campaign on devcrew itself; see [Self-improvement](#self-improvement) for every flag |
 | `dc evolve status` | Anywhere | Lists campaigns: id, status, generation, best candidate |
 | `dc evolve status <campaign>` | Anywhere | Prints a finished campaign's report, or an unfinished one's status |
@@ -393,8 +404,9 @@ The report prints at the end of a run and is saved as `report.md` in the run fol
 
 | Section | Tells you |
 | --- | --- |
-| Header | The run, its branch, the review verdict, estimated Claude spend and Codex tokens, and one row per unit (lane, status, the account that built it, attempts, diff lines, turns, cost, reason) |
-| Crew | Each account that took calls: provider, calls, cost, tokens, and whether it hit its limit |
+| Header | The run, its branch, the review verdict, estimated Claude spend and Codex tokens, all estimated spend and all tokens, and one row per unit (lane, status, the account that built it, attempts, diff lines, turns, cost, reason) |
+| Crew | Each account that took calls: provider, models, calls, cost, tokens (Codex tokens for Codex, Claude tokens with cached input for Claude), and whether it hit its limit or reached its usage budget |
+| Spend | The caps in force, and per account its usage windows at the start of the run and now, and the points they rose in this run |
 | Verified summary | What the reviewer confirmed by running commands |
 | Walkthrough | How to use the result, from the outsider |
 | Verification by criterion | Each acceptance criterion as verified, failed or unverified, with how it was checked |
@@ -591,6 +603,8 @@ Both main providers report how much of each usage window an account has used, so
 
 - Claude Code reports it with every call (devcrew runs it with `--output-format stream-json`, whose `rate_limit_event` lines give the 5-hour and weekly windows).
 - Codex writes it into its session files. devcrew reads the session of each call, and when it loads the roster it reads the newest session of each Codex login, so your interactive Codex use counts too.
+
+Add `"maxUsagePercent": 90` to an account to keep devcrew from taking it past 90 percent of any window, whatever the run's budget says; the lower of the two applies.
 
 The numbers go to `usage.json` and lower an account's score past 75 percent, step its model down at 80 percent, and send it to the back of the line at 97 percent; when a call crosses that line during a run the crew says so and moves the next work elsewhere. A window that has reset no longer counts. A limit hit still works as before: the account is out for the run and its reset time is saved. Devin and command accounts report no windows, so only their limit hits count.
 
@@ -808,12 +822,12 @@ Fixed in code: per-task spend is capped at $3 (`budgetUsd` in a task overrides i
 
 ## Configuration
 
-Put overrides in `<project>/.devcrew/config.json`. Every key is optional; nested objects merge with the defaults. Settings apply in this order, later ones winning: the defaults, the harness overlay in `harness/config.json`, then the project's file. `dc new -BudgetUsd` and `-BudgetCodexTokens` override `budget` for that run, and the run keeps them on resume.
+Put overrides in `<project>/.devcrew/config.json`, or settings for every project in `<data root>\config.json` (`dc budget set` writes there). Every key is optional; nested objects merge with the defaults. Settings apply in this order, later ones winning: the defaults, the harness overlay in `harness/config.json`, your settings for every project, then the project's file. Benchmark runs skip your settings, so every candidate runs on the same ones. The budget flags on `dc new` override `budget` for that run, and the run keeps them on resume.
 
 ```json
 {
   "maxParallel": 3,
-  "budget": { "claudeUsd": 10, "codexTokens": 1000000 },
+  "budget": { "claudeUsd": 10, "codexTokens": 1000000, "usagePercent": 90 },
   "fallback": "pause",
   "effort": { "review": "xhigh", "builder": "medium" },
   "timeoutMinutes": { "builder": 60 }
@@ -832,6 +846,11 @@ Put overrides in `<project>/.devcrew/config.json`. Every key is optional; nested
 | `maxDiffLines` | `600` | A wide-lane diff larger than this is an unclean trajectory |
 | `budget.claudeUsd` | `25` | Cap on estimated Claude spend; `null` means no cap |
 | `budget.codexTokens` | `4000000` | Cap on Codex tokens; `null` means no cap |
+| `budget.usd` | `null` | Cap on all estimated spend: Claude dollars plus Codex tokens at `codexUsdPerMTok` |
+| `budget.tokens` | `null` | Cap on all tokens: Codex tokens plus every token Claude reports, cached input included |
+| `budget.usagePercent` | `null` | No account goes past this percent of any usage window; an account's own `maxUsagePercent` can set it lower |
+| `budget.usagePoints` | `null` | No account's usage window rises more than this many percentage points in one run, measured from where it stood when the run began (a resume measures from the same point) |
+| `codexUsdPerMTok` | `1.5` | Dollars per million Codex tokens, for the all-in figures |
 | `measuredStrengths` | `true` | Rank accounts partly on how they did each role in your recent runs; `false` uses the provider strengths alone. See [Measured strengths](#measured-strengths) |
 | `fallback` | `"next"` | On a usage limit or a failed call, the next account ranked for the role takes over; `"pause"` keeps work on its account, so a limit pauses the run until you resume and a failed call is not handed on |
 | `globalInstructions` | `"skip"` | Nodes run on node-rules.md and the project's CLAUDE.md, not your global CLAUDE.md; `"keep"` drops node-rules.md and lets each CLI load its usual instruction files |
@@ -840,7 +859,7 @@ Put overrides in `<project>/.devcrew/config.json`. Every key is optional; nested
 
 Settings from devcrew 2 still work and map onto roles: `codex.effort.*` sets the same node keys, `max.effort` sets `builder` and `learn`, `pro.effort` sets `outsider`, `timeoutMinutes.codex` sets architect, tester and reviewer, `timeoutMinutes.max` sets builder and learner, `timeoutMinutes.pro` sets outsider. `codexFallback: "pause"` pauses on any Codex account's limit, and `proFallback: "pause"` pauses on a limit during outsider work. Without an accounts file, `codex.model`, `max.model`, `pro.model` and `pro.configDir` configure the default crew; `codex.model` also applies to any Codex account without its own `model`. New keys win over these when both are set.
 
-The budget is in estimated API-equivalent dollars, as the Claude CLI reports them. On a subscription plan your real limit is the plan's usage window, which the crew handles by moving work between accounts. Devin and command accounts report no spend, so they never count toward the budget.
+The dollar caps are in estimated API-equivalent dollars, as the Claude CLI reports them. On a subscription plan your real limit is the plan's usage window: `usagePercent` and `usagePoints` cap that directly, and the crew moves work between accounts as each one reaches its cap. A usage cap only knows what a provider reported, so an account that has not reported windows yet is measured from its first report in the run. Devin and command accounts report no spend or windows, so they never count toward the budget.
 
 ### Nodes
 
@@ -888,6 +907,7 @@ The data root is `%LOCALAPPDATA%\DevCrew` on Windows, `~/.devcrew` elsewhere, or
 | `<data root>\runs\<run>\` | One run: `state.json`, `trace.jsonl`, `plan.json`, `report.md`, `brief.txt`, `checks\` (the generated check scripts), one folder per node with its prompt, answer and logs, and the worktrees in `wt\` (`_integration`, one per unit, `_review-<round>` while a review runs) |
 | `<data root>\projects\<hash>\history.jsonl` | Ship and drop events per project, used for rollback rates. The hash is from the project's path |
 | `<data root>\accounts.json` | Your accounts and role order |
+| `<data root>\config.json` | Your settings for every project, under each project's own; `dc budget set` writes its `budget` |
 | `<data root>\usage.json` | Per account: when it last hit its usage limit, when that limit resets, its hits in the last 7 days, the usage windows its provider last reported (`windows`, `windowsAt`), and models its login refused (`unavailableModels`) |
 | `<data root>\evolve\<campaign>\` | One campaign: `state.json`, `INDEX.md`, `report.md`, `trace.jsonl` (the improver's calls), `wt\`, and per candidate in `candidates\<candidate>\` its `intent.json`, `outcome.json`, `patch.diff`, `improver\` call and, under `tasks\<task>\`, the task's `result.json`, logs and raw devcrew run in `run\` |
 | `%LOCALAPPDATA%\DevCrew\research\` | Working folder of the `claude2` window in the manual sessions |

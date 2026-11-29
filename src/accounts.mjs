@@ -74,6 +74,8 @@ export function normalize(raw, i = 0) {
     configDir: expand(raw.configDir), home: expand(raw.home),
     weight: Number.isFinite(raw.weight) ? raw.weight : 1,
     concurrency: Number.isFinite(raw.concurrency) ? Math.max(1, raw.concurrency) : 2,
+    // The highest share of any usage window this account may reach in a run, in percent (1 to 100).
+    maxUsagePercent: Number.isFinite(raw.maxUsagePercent) ? Math.min(100, Math.max(1, raw.maxUsagePercent)) : null,
     enabled: raw.enabled !== false,
   }
 }
@@ -272,7 +274,7 @@ export function describeRoster(roster, { usage = loadUsage(), now = new Date(), 
     const where = a.configDir ? `, config ${a.configDir}` : a.home ? `, home ${a.home}` : ''
     const windows = describeWindows(usage[a.id]?.windows, now)
     const refused = usage[a.id]?.unavailableModels?.length ? `, cannot use ${usage[a.id].unavailableModels.join('/')}` : ''
-    lines.push(`  ${a.id.padEnd(width)}  ${a.provider.padEnd(7)}  plan ${a.plan ?? 'unknown'}${a.model ? `, model ${a.model}` : ''}${a.roles ? `, only ${a.roles.join('/')}` : ''}${where}${windows ? `, used ${windows}` : ''}${refused}${limit}`)
+    lines.push(`  ${a.id.padEnd(width)}  ${a.provider.padEnd(7)}  plan ${a.plan ?? 'unknown'}${a.model ? `, model ${a.model}` : ''}${a.roles ? `, only ${a.roles.join('/')}` : ''}${a.maxUsagePercent ? `, budget ${a.maxUsagePercent}% of a window` : ''}${where}${windows ? `, used ${windows}` : ''}${refused}${limit}`)
   }
   lines.push('', 'Roles, best first (model in brackets):')
   const named = (a, role) => {

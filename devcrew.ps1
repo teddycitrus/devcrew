@@ -11,6 +11,16 @@ param(
 
     [long]$BudgetCodexTokens,
 
+    [double]$BudgetTotalUsd,
+
+    [long]$BudgetTokens,
+
+    [double]$BudgetUsagePercent,
+
+    [double]$BudgetUsagePoints,
+
+    [int]$Days,
+
     [switch]$Force,
 
     [switch]$Write,
@@ -42,6 +52,14 @@ Build from one brief (automatic):
   dc new -Folder my-app          Create or use my-app and ask for the idea.
   dc new -BudgetUsd 3 -BudgetCodexTokens 500000 "..."
                                  Cap spend; no new work starts past the cap.
+                                 Also -BudgetTotalUsd (all spend, Codex priced in),
+                                 -BudgetTokens (all providers), -BudgetUsagePercent
+                                 (ceiling on any usage window), -BudgetUsagePoints
+                                 (window points one run may use per account).
+  dc usage [-Days 7]             Spend per account and each account's usage windows.
+  dc budget                      The budget a run would use, and where it is set.
+  dc budget set usagePercent 90  Set a budget for every project (-Folder for one).
+  dc budget clear usagePercent   Remove it again.
   dc runs                        List recent runs.
   dc resume <run> [-Force]       Continue a failed or interrupted run.
   dc trace <run>                 Nodes, attempts, gate decisions and cost.
@@ -86,7 +104,7 @@ You can use dc, dcrew, or devc anywhere you would type devcrew.
     return
 }
 
-if ($Mode -in 'new', 'resume', 'trace', 'ship', 'drop', 'runs', 'accounts', 'evolve', 'bench') {
+if ($Mode -in 'new', 'resume', 'trace', 'ship', 'drop', 'runs', 'accounts', 'evolve', 'bench', 'usage', 'budget') {
     $nodeArgs = @($cli, $Mode) + @($Rest | Where-Object { $_ })
     if ($Folder) {
         $target = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Folder)
@@ -94,6 +112,11 @@ if ($Mode -in 'new', 'resume', 'trace', 'ship', 'drop', 'runs', 'accounts', 'evo
     }
     if ($PSBoundParameters.ContainsKey('BudgetUsd')) { $nodeArgs += @('--budget-usd', [string]$BudgetUsd) }
     if ($PSBoundParameters.ContainsKey('BudgetCodexTokens')) { $nodeArgs += @('--budget-codex-tokens', [string]$BudgetCodexTokens) }
+    if ($PSBoundParameters.ContainsKey('BudgetTotalUsd')) { $nodeArgs += @('--budget-total-usd', [string]$BudgetTotalUsd) }
+    if ($PSBoundParameters.ContainsKey('BudgetTokens')) { $nodeArgs += @('--budget-tokens', [string]$BudgetTokens) }
+    if ($PSBoundParameters.ContainsKey('BudgetUsagePercent')) { $nodeArgs += @('--budget-usage-percent', [string]$BudgetUsagePercent) }
+    if ($PSBoundParameters.ContainsKey('BudgetUsagePoints')) { $nodeArgs += @('--budget-usage-points', [string]$BudgetUsagePoints) }
+    if ($Days) { $nodeArgs += @('--days', [string]$Days) }
     if ($Force) { $nodeArgs += '--force' }
     if ($Write) { $nodeArgs += '--write' }
     if ($Generations) { $nodeArgs += @('--generations', [string]$Generations) }

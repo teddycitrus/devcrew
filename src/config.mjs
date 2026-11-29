@@ -1,5 +1,5 @@
 import path from 'node:path'
-import { readJson } from './util.mjs'
+import { dataRoot, readJson } from './util.mjs'
 import { overlay } from './overlay.mjs'
 
 // Which accounts exist and which roles they take come from the roster (src/accounts.mjs). This file
@@ -24,8 +24,12 @@ export const DEFAULTS = {
   integrationRounds: 2,
   // A wide-lane diff larger than this is an unclean trajectory.
   maxDiffLines: 600,
-  // Run budget. Once either cap is reached no new work starts; null means no cap.
-  budget: { claudeUsd: 25, codexTokens: 4000000 },
+  // Run budget; null means no cap. claudeUsd, codexTokens, usd (all estimated spend, Codex tokens priced
+  // at codexUsdPerMTok) and tokens (every provider) stop new work once reached. usagePercent (a ceiling on
+  // any usage window) and usagePoints (points of a window one run may use) take an account out of the run.
+  budget: { claudeUsd: 25, codexTokens: 4000000, usd: null, tokens: null, usagePercent: null, usagePoints: null },
+  // Dollars per million Codex tokens, for the all-in spend figure and the usd cap.
+  codexUsdPerMTok: 1.5,
   timeoutMinutes: { architect: 25, tester: 25, reviewer: 25, builder: 40, outsider: 15, learner: 15, improver: 45, check: 10 },
 }
 
@@ -56,7 +60,12 @@ export function upgrade(user) {
   return out
 }
 
-// Defaults, then the harness overlay (what devcrew evolve tunes), then the project's own config.
+// Your settings for every project: config.json in the data root (dc budget set writes its budget).
+export const userConfigFile = () => path.join(dataRoot(), 'config.json')
+
+// Defaults, then the harness overlay (what devcrew evolve tunes), then your settings for every project,
+// then the project's own config. Benchmark runs skip your settings, so every candidate runs the same.
 export function loadConfig(project, { harness = overlay() } = {}) {
-  return merge(merge(DEFAULTS, harness.config), upgrade(readJson(path.join(project, '.devcrew', 'config.json'), {})))
+  const user = process.env.DEVCREW_EVAL === '1' ? {} : upgrade(readJson(userConfigFile(), {}))
+  return merge(merge(merge(DEFAULTS, harness.config), user), upgrade(readJson(path.join(project, '.devcrew', 'config.json'), {})))
 }

@@ -39,7 +39,12 @@ function fakeAgents(calls, opts = {}) {
   const n = key => (count[key] = (count[key] ?? 0) + 1)
   const prompts = {}
   const codexOut = answer => ({ answer, commands: [{ command: 'node src/cli.js 6', exitCode: 0 }], tokens: 1000 })
-  const claudeOut = (answer, sessionId) => ({ answer, sessionId, costUsd: opts.cost ?? 0.01, turns: 3 })
+  // opts.maxWeek(n) gives the weekly window Max reports on its nth call, when set.
+  const weekEnds = new Date(Date.now() + 864e5).toISOString()
+  const claudeOut = (answer, sessionId, account) => ({
+    answer, sessionId, costUsd: opts.cost ?? 0.01, claudeTokens: 1000, turns: 3,
+    ...(opts.maxWeek && account === 'max' ? { windows: { seven_day: { used: opts.maxWeek(n('maxCall')), resetsAt: weekEnds } } } : {}),
+  })
   return {
     prompts,
     async codex({ node, cwd, prompt }) {
@@ -150,6 +155,10 @@ function fakeAgents(calls, opts = {}) {
     },
     async claude({ node, account, cwd, resume: session, prompt, tools, allowedTools, disallowedTools }) {
       calls.push(`${account}:${node}${session ? ':resume' : ''}`)
+      if (opts.maxWeek) return this.claudeWork({ node, account, cwd, resume: session, prompt, tools, allowedTools, disallowedTools }).then(r => ({ ...r, ...claudeOut(r.answer, r.sessionId, account) }))
+      return this.claudeWork({ node, account, cwd, resume: session, prompt, tools, allowedTools, disallowedTools })
+    },
+    async claudeWork({ node, account, cwd, resume: session, prompt, tools, allowedTools, disallowedTools }) {
       if (opts.proLimitFrom && account === 'pro' && (count.proDown || node === opts.proLimitFrom)) {
         count.proDown = 1
         throw new AgentError(`Pro failed at ${node} (exit 1): You've hit your 5-hour limit · resets 12:20pm (America/Toronto)`, cwd, { costUsd: 0, limited: true })
@@ -327,6 +336,24 @@ test('e: the run budget stops new work and reports what was skipped', { timeout:
   assert.equal(done.review, 'pass')
   assert.deepEqual(done.skipped, [])
   for (const paid of ['codex:spec', 'codex:split', 'codex:tests']) assert.ok(!later.includes(paid), `${paid} came from cache`)
+})
+
+test('a usage budget takes an account out of the run once it crosses the line, and the report shows spend and window rise', { timeout: 300000 }, async () => {
+  const project = freshProject()
+  const calls = []
+  // Max reports 62 percent of its week after its first call and rises 12 points a call.
+  const state = await newRun({ project, brief: 'Build a doubling CLI', agents: fakeAgents(calls, { maxWeek: k => 0.5 + 0.12 * k }), interactive: false, budget: { usagePoints: 10 } })
+  const maxCalls = calls.filter(c => c.startsWith('max:'))
+  assert.deepEqual(maxCalls, ['max:unit:double', 'max:unit:cli'], 'both units ran; the second took Max 12 points past its start')
+  const trace = fs.readFileSync(path.join(home, 'runs', state.runId, 'trace.jsonl'), 'utf8')
+  assert.match(trace, /"node":"max-budget".*over the 10-point budget/)
+  assert.match(trace, /"event":"usage","node":"[^"]+","account":"max","costUsd":0.01,"tokens":0,"claudeTokens":1000/)
+  assert.equal(state.windowsAtStart.max.seven_day.used, 0.62, 'the first report is the baseline when nothing earlier is known')
+  const report = fs.readFileSync(path.join(home, 'runs', state.runId, 'report.md'), 'utf8')
+  assert.match(report, /Estimated spend in all: \$[\d.]+ \(Codex tokens at \$1\.5 per million\)\. Tokens in all: \d+ \(\d+ Claude, cached input included\)\./)
+  assert.match(report, /## Spend\n\nBudget: Claude \$25, 4000000 Codex tokens, 10 points of a usage window per account\./)
+  assert.match(report, /\| Max \| week 62% \| week 74% \| week 12 points \|/)
+  assert.match(report, /\| Max \| claude \|[^\n]*reached its usage budget \|/)
 })
 
 test('a: a dead run shows as interrupted, and a live one cannot be resumed twice', async () => {

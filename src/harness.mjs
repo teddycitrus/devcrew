@@ -98,10 +98,11 @@ export const USAGE_LIMIT = /usage limit|rate[ _-]?limit|limit reached|hit your (
 // `kind` says why a call failed without a limit: denied (a tool call was refused), invalid (no usable
 // answer), timeout or exit. The crew moves any of these to the next account for the node.
 export class AgentError extends Error {
-  constructor(message, stage, { tokens = 0, costUsd = 0, limited = false, kind = null, denials = [], windows = null, modelUnavailable = false } = {}) {
+  constructor(message, stage, { tokens = 0, claudeTokens = 0, costUsd = 0, limited = false, kind = null, denials = [], windows = null, modelUnavailable = false } = {}) {
     super(`${message} See ${stage}`)
     this.stage = stage
     this.tokens = tokens
+    this.claudeTokens = claudeTokens
     this.costUsd = costUsd
     this.limited = limited
     this.kind = limited ? null : kind ?? 'exit'
@@ -119,15 +120,18 @@ const failKind = ({ timedOut, denials = [], answered = false }) => (timedOut ? '
 export class Trace {
   constructor(dir) {
     this.file = path.join(ensureDir(dir), 'trace.jsonl')
-    const { costUsd, codexTokens } = usageFromTrace(readText(this.file))
+    const { costUsd, codexTokens, claudeTokens } = usageFromTrace(readText(this.file))
     this.costUsd = costUsd
     this.codexTokens = codexTokens
+    this.claudeTokens = claudeTokens
   }
 
-  usage({ node, costUsd = 0, tokens = 0 }) {
+  // tokens are Codex tokens (as before); claudeTokens count every token a Claude call reports, cached input included.
+  usage({ node, account, costUsd = 0, tokens = 0, claudeTokens = 0 }) {
     this.costUsd += costUsd
     this.codexTokens += tokens
-    this.log({ event: 'usage', node, costUsd, tokens })
+    this.claudeTokens += claudeTokens
+    this.log({ event: 'usage', node, ...(account ? { account } : {}), costUsd, tokens, ...(claudeTokens ? { claudeTokens } : {}) })
   }
 
   log(event) {
@@ -227,6 +231,7 @@ export function makeAgents({ cfg, trace }) {
     }
     timeoutMs ??= minutes(cfg.timeoutMinutes?.builder ?? 40)
     let spent = 0
+    let spentTokens = 0
     for (let attempt = 1; attempt <= 2; attempt++) {
       const started = Date.now()
       const r = await runProcess(resolveCli('claude'), args, { cwd, input: prompt, env, timeoutMs })
@@ -242,23 +247,26 @@ export function makeAgents({ cfg, trace }) {
       const windows = claudeWindows(r.stdout)
       const answer = result && !result.is_error ? (schema ? result.structured_output : result.result) : null
       const cost = result?.total_cost_usd ?? 0
+      const u = result?.usage ?? {}
+      const toks = (u.input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0) + (u.output_tokens ?? 0)
       const denials = (result?.permission_denials ?? []).map(d => `${d.tool_name}: ${JSON.stringify(d.tool_input ?? {}).slice(0, 200)}`)
       const ranOn = Object.keys(result?.modelUsage ?? {})[0] ?? model ?? null
-      trace.log({ node, agent: account, attempt, ok: answer != null, ms: Date.now() - started, costUsd: cost, turns: result?.num_turns, denials, model: ranOn, timedOut: r.timedOut, ...(windows ? { windows } : {}) })
+      trace.log({ node, agent: account, attempt, ok: answer != null, ms: Date.now() - started, costUsd: cost, claudeTokens: toks, turns: result?.num_turns, denials, model: ranOn, timedOut: r.timedOut, ...(windows ? { windows } : {}) })
       if (answer != null) {
         writeText(path.join(stageDir, 'handoff.txt'), typeof answer === 'string' ? answer : JSON.stringify(answer, null, 2))
-        return { answer, sessionId: result.session_id, costUsd: spent + cost, turns: result.num_turns ?? 0, denials, windows, model: ranOn }
+        return { answer, sessionId: result.session_id, costUsd: spent + cost, claudeTokens: spentTokens + toks, turns: result.num_turns ?? 0, denials, windows, model: ranOn }
       }
       spent += cost
+      spentTokens += toks
       const who = account
       const why = tail(`${result?.result ?? ''} ${result?.error ?? ''} ${r.stderr}`.trim(), 300)
-      if (USAGE_LIMIT.test(why)) throw new AgentError(`${who} hit its usage limit at ${node}: ${why}`, stageDir, { costUsd: spent, limited: true, windows })
+      if (USAGE_LIMIT.test(why)) throw new AgentError(`${who} hit its usage limit at ${node}: ${why}`, stageDir, { costUsd: spent, claudeTokens: spentTokens, limited: true, windows })
       // The login does not offer this model: the crew retries the account on its default model.
       if (model && (result?.api_error_status === 404 || MODEL_UNAVAILABLE.test(why))) {
-        throw new AgentError(`${who} cannot use model ${model} at ${node}: ${why}`, stageDir, { costUsd: spent, kind: 'model', modelUnavailable: true, windows })
+        throw new AgentError(`${who} cannot use model ${model} at ${node}: ${why}`, stageDir, { costUsd: spent, claudeTokens: spentTokens, kind: 'model', modelUnavailable: true, windows })
       }
       if (attempt === 2) {
-        throw new AgentError(`${who} failed at ${node} (exit ${r.code}${r.timedOut ? ', timed out' : ''}): ${why}.`, stageDir, { costUsd: spent, denials, windows, kind: failKind({ timedOut: r.timedOut, denials, answered: r.code === 0 && result != null }) })
+        throw new AgentError(`${who} failed at ${node} (exit ${r.code}${r.timedOut ? ', timed out' : ''}): ${why}.`, stageDir, { costUsd: spent, claudeTokens: spentTokens, denials, windows, kind: failKind({ timedOut: r.timedOut, denials, answered: r.code === 0 && result != null }) })
       }
     }
   }

@@ -94,7 +94,7 @@ test('e: budget caps Claude spend and Codex tokens, and survives a restart', () 
   assert.match(budgetStatus({ costUsd: 0, codexTokens: 500 }, { codexTokens: 100 }).reasons[0], /Codex used 500/)
   assert.equal(budgetStatus({ costUsd: 99 }, { claudeUsd: null }).over, false)
   const text = ['{"event":"usage","costUsd":0.25,"tokens":0}', '{"event":"usage","costUsd":0,"tokens":1200}', '{"event":"usa'].join('\n')
-  assert.deepEqual(usageFromTrace(text), { costUsd: 0.25, codexTokens: 1200 })
+  assert.deepEqual(usageFromTrace(text), { costUsd: 0.25, codexTokens: 1200, claudeTokens: 0, byAccount: {} })
 })
 
 test('e: the scheduler stops starting work once the budget is reached and skips the rest', async () => {

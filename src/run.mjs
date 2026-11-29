@@ -13,7 +13,8 @@ import { Trace, makeAgents, runProcess, resolveCli } from './harness.mjs'
 import { loadRoster, autoParallel, builderPool, ROLES } from './accounts.mjs'
 import { createCrew } from './crew.mjs'
 import { overlay, steeringFor } from './overlay.mjs'
-import { budgetStatus } from './budget.mjs'
+import { budgetStatus, spendOf } from './budget.mjs'
+import { describeWindows } from './limits.mjs'
 import { failureSignature, diffLines, summarize, stuck } from './trajectory.mjs'
 import { summarizeTrace, formatTraceSummary } from './report.mjs'
 import { ensureDir, list, newRunId, readJson, readText, runsRoot, say, tail, writeJson, writeText } from './util.mjs'
@@ -168,7 +169,9 @@ async function execute({ state, agents: injected, interactive, ask }) {
   // Harness: every call goes through the crew, which picks the account for its role, meters it in one
   // place (so faked and real agents count the same way), and moves work on when an account hits its limit.
   const roster = loadRoster(cfg)
-  const crew = createCrew({ roster, raw, cfg, trace, say })
+  const crew = createCrew({ roster, raw, cfg, trace, say, startWindows: state.windowsAtStart ?? null })
+  // Where every account's usage windows stood when the run began, so its rise is measured from there.
+  if (!state.windowsAtStart) state.windowsAtStart = crew.windowsAtStart()
   if (cfg.maxParallel === 'auto') cfg.maxParallel = autoParallel(roster)
   const builders = builderPool(roster)
   // The architect cuts the plan knowing how much building capacity there is; tests and reviews come
@@ -197,7 +200,7 @@ async function execute({ state, agents: injected, interactive, ask }) {
   const save = () => writeJson(path.join(runDir, 'state.json'), state)
   const stage = name => ensureDir(path.join(runDir, name))
   const checkOpts = { scratchDir: stage('checks'), timeoutMs: cfg.timeoutMinutes.check * 60000 }
-  const budgetNow = () => budgetStatus(trace, cfg.budget)
+  const budgetNow = () => budgetStatus(trace, cfg.budget, { codexUsdPerMTok: cfg.codexUsdPerMTok })
   const skip = what => {
     const reason = `Skipped ${what}: ${budgetNow().reasons.join('; ')}`
     if (!state.skipped.includes(reason)) state.skipped.push(reason)
@@ -838,13 +841,28 @@ async function execute({ state, agents: injected, interactive, ask }) {
       return `| ${u.id} | ${u.lane} | ${s.status} | ${by} | ${s.attempts ?? 0} | ${s.diffLines ?? 0} | ${s.turns ?? 0} | ${money(s.costUsd)} | ${cell(s.reason)} |`
     })
     const crewTable = crew.tallies().filter(t => t.calls).map(t =>
-      `| ${t.label} | ${t.provider} | ${cell((t.models ?? []).join(', '))} | ${t.calls} | ${money(t.costUsd)} | ${t.tokens} | ${cell(t.limited ? 'hit its usage limit' : '')} |`)
+      `| ${t.label} | ${t.provider} | ${cell((t.models ?? []).join(', '))} | ${t.calls} | ${money(t.costUsd)} | ${t.provider === 'codex' ? t.tokens : t.claudeTokens || t.tokens} | ${cell(t.limited ? (/budget/.test(t.limited) ? 'reached its usage budget' : 'hit its usage limit') : '')} |`)
+    const spend = spendOf(trace, cfg.codexUsdPerMTok)
+    const nowWin = crew.windowsNow()
+    const rises = crew.windowRises()
+    const risen = r => Object.entries(r ?? {}).filter(([, v]) => v > 0)
+      .map(([k, v]) => describeWindows({ [k]: { used: v } }).replace(/%$/, ' points')).join(', ')
+    const spendRows = roster.accounts
+      .filter(a => crew.tallies().find(t => t.id === a.id)?.calls || Object.keys(nowWin[a.id] ?? {}).length)
+      .map(a => `| ${a.label} | ${describeWindows(state.windowsAtStart?.[a.id]) || '-'} | ${describeWindows(nowWin[a.id]) || '-'} | ${risen(rises[a.id]) || '-'} |`)
+    const capText = {
+      claudeUsd: v => `Claude $${v}`, codexTokens: v => `${v} Codex tokens`, usd: v => `$${v} in all`, tokens: v => `${v} tokens in all`,
+      usagePercent: v => `${v} percent of any usage window`, usagePoints: v => `${v} points of a usage window per account`,
+    }
+    const caps = Object.entries(cfg.budget ?? {}).filter(([, v]) => v != null).map(([k, v]) => (capText[k] ? capText[k](v) : `${k} ${v}`))
+    const accountCaps = roster.accounts.filter(a => a.maxUsagePercent).map(a => `${a.label} ${a.maxUsagePercent} percent of a window`)
     const diffstat = await git(project, 'diff', '--stat', base, state.branch)
     const report = [
       `# ${specOut.title}`,
       '',
       `Run ${runId}. Branch \`${state.branch}\` from \`${base}\`.`,
       `Review verdict: **${state.review ?? 'none'}**. Estimated Claude spend: ${money(trace.costUsd)}. Codex tokens: ${trace.codexTokens}.`,
+      `Estimated spend in all: ${money(spend.usd)} (Codex tokens at $${cfg.codexUsdPerMTok} per million). Tokens in all: ${spend.tokens} (${spend.claudeTokens} Claude, cached input included).`,
       '',
       '| Unit | Lane | Status | Built by | Attempts | Diff lines | Turns | Cost | Reason |',
       '| --- | --- | --- | --- | --- | --- | --- | --- | --- |',
@@ -855,6 +873,15 @@ async function execute({ state, agents: injected, interactive, ask }) {
       ...(crewTable.length
         ? ['| Account | Provider | Models | Calls | Cost | Tokens | Note |', '| --- | --- | --- | --- | --- | --- | --- |', ...crewTable]
         : ['(no agent calls in this session)']),
+      '',
+      '## Spend',
+      '',
+      `Budget: ${caps.length ? caps.join(', ') : 'none'}${accountCaps.length ? `; per account: ${accountCaps.join(', ')}` : ''}.`,
+      '',
+      ...(spendRows.length
+        ? ['Usage windows each account reported at the start of the run and now, and how far they rose in this run:', '',
+          '| Account | At start | Now | Rose by |', '| --- | --- | --- | --- |', ...spendRows]
+        : ['No account reported usage windows.']),
       '',
       '## Verified summary',
       '',
