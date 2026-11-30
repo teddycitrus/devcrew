@@ -291,3 +291,33 @@ test('a process timeout counts only awake time, so a machine that slept does not
   const r = await runProcess([process.execPath], ['-e', 'setTimeout(() => {}, 60000)'], { timeoutMs: 300 })
   assert.equal(r.timedOut, true)
 })
+
+test('a tracked cache the checks rewrite goes back to its committed bytes before the harness commits', async () => {
+  const fs = await import('node:fs')
+  const path = await import('node:path')
+  const { execFileSync } = await import('node:child_process')
+  const { tmpDir } = await import('./tmp.mjs')
+  const { commitWork, isArtifact } = await import('../src/run.mjs')
+  const dir = tmpDir('devcrew-artifacts')
+  const g = (...a) => execFileSync('git', a, { cwd: dir, encoding: 'utf8' }).trim()
+  g('init', '-q'); g('config', 'user.email', 't@t'); g('config', 'user.name', 't'); g('config', 'core.autocrlf', 'false')
+  fs.mkdirSync(path.join(dir, '__pycache__'))
+  fs.writeFileSync(path.join(dir, '__pycache__', 'store.cpython-314.pyc'), 'old bytes')
+  fs.writeFileSync(path.join(dir, 'store.py'), 'x = 1\n')
+  g('add', '-A'); g('commit', '-q', '-m', 'seed with a tracked cache')
+  assert.ok(isArtifact('__pycache__/store.cpython-314.pyc'))
+  assert.ok(isArtifact('tests\__pycache__\t.cpython-314.pyc'))
+  assert.ok(!isArtifact('store.py'))
+
+  // The checks rewrote the cache; the unit changed its own file.
+  fs.writeFileSync(path.join(dir, '__pycache__', 'store.cpython-314.pyc'), 'new bytes')
+  fs.writeFileSync(path.join(dir, 'store.py'), 'x = 2\n')
+  await commitWork(dir, 'unit work', ['store.py'])
+  assert.equal(g('show', '--name-only', '--format=', 'HEAD'), 'store.py', 'only the real change is committed')
+  assert.equal(fs.readFileSync(path.join(dir, '__pycache__', 'store.cpython-314.pyc'), 'utf8'), 'old bytes')
+
+  // A unit that owns the cache (asked to remove it, say) keeps its change.
+  fs.rmSync(path.join(dir, '__pycache__'), { recursive: true })
+  await commitWork(dir, 'drop the cache', ['__pycache__/**'])
+  assert.equal(g('ls-files', '__pycache__'), '', 'the owned removal is committed')
+})
