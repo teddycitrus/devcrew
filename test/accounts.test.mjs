@@ -152,12 +152,13 @@ test('devcrew 2 config keys map onto roles', () => {
 
 // A raw agent set that answers every provider and records which account took each call. Accounts in
 // `failing` fail every call with that kind of AgentError; `crash` throws a plain Error.
-function recorder({ limited = [], failing = {}, crash = [], delayMs = 0 } = {}) {
+function recorder({ limited = [], signedOut = [], failing = {}, crash = [], delayMs = 0 } = {}) {
   const calls = []
   const call = provider => async a => {
     calls.push({ provider, ...a })
     if (delayMs) await new Promise(r => setTimeout(r, delayMs))
     if (limited.includes(a.account)) throw new AgentError(`${a.account} hit its usage limit: resets 11:59pm`, a.stageDir, { limited: true })
+    if (signedOut.includes(a.account)) throw new AgentError(`${a.account} is signed out at ${a.node}, so it is out of this run until you sign in again: Failed to authenticate`, a.stageDir, { limited: true, signedOut: true })
     if (crash.includes(a.account)) throw new Error('bug in devcrew')
     if (failing[a.account]) {
       const denials = failing[a.account] === 'denied' ? ['Devin: rejected a tool call that requires confirmation (Bash: npm test)'] : []
@@ -265,6 +266,18 @@ test('a command account runs any CLI, and an answer that misses the schema is se
 
   fs.writeFileSync(script, 'console.error("Error: quota exceeded for this account"); process.exit(1)')
   await assert.rejects(agents.command({ node: 'spec', stageDir: dir, cwd: dir, prompt: 'p', schema: WORKER, account: 'local', command: [process.execPath, script] }), e => e.limited === true)
+
+  // An expired login fails every retry the same way, so it takes the account out instead of failing the node.
+  fs.writeFileSync(script, 'console.error("Failed to authenticate: OAuth session expired and could not be refreshed."); process.exit(1)')
+  await assert.rejects(agents.command({ node: 'spec', stageDir: dir, cwd: dir, prompt: 'p', schema: WORKER, account: 'local', command: [process.execPath, script] }), e => e.limited === true && e.signedOut === true && /local is signed out at spec/.test(e.message))
+})
+
+test('signed-out messages from the CLIs are told apart from ordinary failures', async () => {
+  const { SIGNED_OUT } = await import('../src/harness.mjs')
+  for (const m of ['Failed to authenticate: OAuth session expired and could not be refreshed.', 'Invalid API key · Please run /login', 'Not logged in. Please run devin auth login', 'error: 401 Unauthorized', 'API Error: 401 {"type":"error","error":{"type":"authentication_error","message":"OAuth token has expired."}}'])
+    assert.ok(SIGNED_OUT.test(m), m)
+  for (const m of ['no JSON object in the answer', 'npm test failed: 3 failing', 'timed out after 25 minutes', 'Cannot find module ./auth.js', 'tests for the login form fail'])
+    assert.ok(!SIGNED_OUT.test(m), m)
 })
 
 const events = () => {
@@ -422,4 +435,21 @@ test('accounts: turn some off, keep only some on, set who goes first, and use a 
   assert.deepEqual(used.accounts.map(a => a.id), ['codex', 'max'])
   assert.deepEqual(used.off, ['pro'])
   assert.throws(() => A.loadRoster({}, { use: ['ghost'] }), /No account named ghost/)
+})
+
+test('crew: a signed-out account is out of the run with no reset time saved, and with no one left the run pauses', async () => {
+  const r = roster(TEN)
+  const { calls, raw } = recorder({ signedOut: ['codex-2'] })
+  const said = []
+  const crew = createCrew({ roster: r, raw, say: m => said.push(m) })
+  const out = await crew.ask({ node: 'spec', stageDir: home, cwd: home, prompt: 'p', schema: {} })
+  assert.deepEqual(calls.map(c => c.account), ['codex-2', 'max-2'])
+  assert.equal(out.account, 'max-2')
+  assert.match(said[0], /codex-2\) is signed out, so .*max-2.* takes its architect work.*Sign .*in again/i)
+  assert.equal(A.loadUsage()['codex-2']?.limitedUntil, undefined, 'signing in again is enough; no reset time is waited for')
+
+  // A benchmark-style roster with one account: nothing covers it, so the error is a pause, not a failed node.
+  const solo = roster([{ id: 'max', provider: 'claude', plan: 'max' }])
+  const lone = createCrew({ roster: solo, raw: recorder({ signedOut: ['max'] }).raw, say: () => {} })
+  await assert.rejects(lone.ask({ node: 'spec', stageDir: home, cwd: home, prompt: 'p', schema: {} }), e => e.limited === true && /signed out/.test(e.message))
 })

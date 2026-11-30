@@ -94,17 +94,23 @@ export function nodeRules(cwd, { withProject = true } = {}) {
 }
 
 export const USAGE_LIMIT = /usage limit|rate[ _-]?limit|limit reached|hit your ([\w-]+ ){0,3}limit|out of (extra )?usage/i
+// The CLI's login is gone or expired. Like a limit it says nothing about the work, and every retry fails
+// the same way until you sign in again, so the account is out of the run instead of failing the node.
+export const SIGNED_OUT = /failed to authenticate|oauth (session|token)[^.]{0,40}expired|session expired and could not be refreshed|not (logged|signed) in|please (run [`'"]?\S*\s*)?(log|sign) ?in|invalid (api|x-api)[ -]key|authentication_error|unauthori[sz]ed|re-?authenticate|login (has )?expired/i
+const signedOut = (who, node, why) => `${who} is signed out at ${node}, so it is out of this run until you sign in again: ${why}`
 
 // `kind` says why a call failed without a limit: denied (a tool call was refused), invalid (no usable
 // answer), timeout or exit. The crew moves any of these to the next account for the node.
 export class AgentError extends Error {
-  constructor(message, stage, { tokens = 0, claudeTokens = 0, costUsd = 0, limited = false, kind = null, denials = [], windows = null, modelUnavailable = false } = {}) {
+  constructor(message, stage, { tokens = 0, claudeTokens = 0, costUsd = 0, limited = false, signedOut = false, kind = null, denials = [], windows = null, modelUnavailable = false } = {}) {
     super(`${message} See ${stage}`)
     this.stage = stage
     this.tokens = tokens
     this.claudeTokens = claudeTokens
     this.costUsd = costUsd
     this.limited = limited
+    // The login is gone or expired: out of the run like a limit, but with no reset time to wait for.
+    this.signedOut = signedOut
     this.kind = limited ? null : kind ?? 'exit'
     this.denials = denials
     // Usage windows the provider reported during the call, and whether it turned the model down.
@@ -201,6 +207,7 @@ export function makeAgents({ cfg, trace }) {
       }
       const why = parsed.error || tail(r.stderr, 300)
       if (USAGE_LIMIT.test(why)) throw new AgentError(`${account} hit its usage limit at ${node}: ${why}`, stageDir, { tokens: used, limited: true, windows })
+      if (SIGNED_OUT.test(why)) throw new AgentError(signedOut(account, node, why), stageDir, { tokens: used, limited: true, signedOut: true, windows })
       if (model && MODEL_UNAVAILABLE.test(why)) throw new AgentError(`${account} cannot use model ${model} at ${node}: ${why}`, stageDir, { tokens: used, kind: 'model', modelUnavailable: true, windows })
       if (attempt === 2) throw new AgentError(`${account} failed at ${node} (exit ${r.code}${r.timedOut ? ', timed out' : ''}): ${why}`, stageDir, { tokens: used, kind: failKind({ timedOut: r.timedOut, answered: ok }), windows })
     }
@@ -261,6 +268,7 @@ export function makeAgents({ cfg, trace }) {
       const who = account
       const why = tail(`${result?.result ?? ''} ${result?.error ?? ''} ${r.stderr}`.trim(), 300)
       if (USAGE_LIMIT.test(why)) throw new AgentError(`${who} hit its usage limit at ${node}: ${why}`, stageDir, { costUsd: spent, claudeTokens: spentTokens, limited: true, windows })
+      if (SIGNED_OUT.test(why)) throw new AgentError(signedOut(who, node, why), stageDir, { costUsd: spent, claudeTokens: spentTokens, limited: true, signedOut: true, windows })
       // The login does not offer this model: the crew retries the account on its default model.
       if (model && (result?.api_error_status === 404 || MODEL_UNAVAILABLE.test(why))) {
         throw new AgentError(`${who} cannot use model ${model} at ${node}: ${why}`, stageDir, { costUsd: spent, claudeTokens: spentTokens, kind: 'model', modelUnavailable: true, windows })
@@ -299,6 +307,7 @@ export function makeAgents({ cfg, trace }) {
       if (USAGE_LIMIT.test(why) || /out of credits|insufficient credits|quota (exceeded|reached)/i.test(why)) {
         throw new AgentError(`${account} hit its usage limit at ${node}: ${why}`, stageDir, { limited: true })
       }
+      if (SIGNED_OUT.test(why)) throw new AgentError(signedOut(account, node, why), stageDir, { limited: true, signedOut: true })
       // A refused tool call is refused again on retry, so it goes straight back to the crew.
       if (attempt === 2 || (denials.length && answer == null)) {
         const detail = denials.length && answer == null ? denials.slice(0, 3).join('; ') : problems.length ? problems.slice(0, 3).join('; ') : why

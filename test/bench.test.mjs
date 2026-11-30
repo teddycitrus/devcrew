@@ -98,3 +98,15 @@ test('bench: a run\'s cost is split by stage, with review rounds, build attempts
   assert.deepEqual(s.tokens, { plan: 0, tests: 2000, build: 0, unitReview: 500, review: 10000, docs: 0 })
   assert.deepEqual([s.reviewRounds, s.buildAttempts, s.returns], [2, 2, 1])
 })
+
+test('bench: a run whose login had expired is read from its trace, so it is never scored as the harness failing', () => {
+  const line = o => JSON.stringify(o)
+  const expired = [
+    line({ node: 'max-fallback', at: 'spec', account: 'max', to: null, kind: 'exit', reason: 'max failed at spec (exit 1): Failed to authenticate: OAuth session expired and could not be refreshed.' }),
+    line({ node: '01-spec', event: 'error', error: 'max failed at spec (exit 1): Failed to authenticate: OAuth session expired and could not be refreshed.' }),
+  ].join('\n')
+  assert.match(B.signedOutIn(expired), /^max is signed out: .*OAuth session expired/)
+  const ordinary = [line({ node: 'max-fallback', at: 'unit:core', account: 'max', kind: 'exit', reason: 'no JSON object' }), line({ node: 'unit:core', event: 'error', error: 'tests for the login form fail' }), 'not json'].join('\n')
+  assert.equal(B.signedOutIn(ordinary), null)
+  assert.equal(B.signedOutIn(''), null)
+})

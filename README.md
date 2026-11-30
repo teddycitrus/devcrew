@@ -639,7 +639,7 @@ Both main providers report how much of each usage window an account has used, so
 
 Add `"maxUsagePercent": 90` to an account to keep devcrew from taking it past 90 percent of any window, whatever the run's budget says; the lower of the two applies.
 
-The numbers go to `usage.json` and lower an account's score past 75 percent, step its model down at 80 percent, and send it to the back of the line at 97 percent; when a call crosses that line during a run the crew says so and moves the next work elsewhere. A window that has reset no longer counts. A limit hit still works as before: the account is out for the run and its reset time is saved. Devin and command accounts report no windows, so only their limit hits count.
+The numbers go to `usage.json` and lower an account's score past 75 percent, step its model down at 80 percent, and send it to the back of the line at 97 percent; when a call crosses that line during a run the crew says so and moves the next work elsewhere. A window that has reset no longer counts. A limit hit still works as before: the account is out for the run and its reset time is saved. A login that is gone or expired (`Failed to authenticate`, `OAuth session expired`, `Not logged in`, `401 Unauthorized` and the like) is treated the same way, except that no reset time is saved, so the next run tries the account again once you have signed in. A benchmark run never scores a run that failed this way: it pauses, and the campaign pauses with it, whatever the candidate's own harness made of the error, since the check reads the run's trace. Devin and command accounts report no windows, so only their limit hits count.
 
 ### Measured strengths
 
@@ -979,7 +979,8 @@ Node folders in a run are named by step: `01-spec`, `02-acceptance`, `03-split-<
 | `The plan still fails validation` | The splitter could not cut the brief into valid units. Make the brief more concrete (files, behavior) and start a new run |
 | `Harness overlay: ...; ignored.` at the start of a run | An entry in `harness/config.json` or `steering.json` is out of bounds. Fix or remove it |
 | `The accounts list is empty`, `Two accounts share the id ...`, `Role ... names ..., which is not an enabled account` | Fix `accounts.json` (or the project's `accounts`), then check with `dc accounts` |
-| `A usage limit paused the benchmark run ...` or `... stopped the improver` | `dc evolve resume <campaign>` after the limit resets |
+| `The benchmark run of ... paused` or `The improver could not run` | A usage limit: `dc evolve resume <campaign>` after it resets. A signed-out login: sign that CLI in again (for Claude, `claude` then `/login`), then resume |
+| `... is signed out, so ... takes its ... work` during a run | The login expired. Sign that CLI in again before the next run; nothing is saved against the account |
 | `The devcrew repository has uncommitted changes` on promote | Commit or stash in the devcrew clone, then promote |
 | `... does not apply on top of the current devcrew commit` | The repository moved on in a way that conflicts. Start a new campaign from the current commit |
 | `No run named ...` or `No evolve campaign named ...` | Check the id with `dc runs` or `dc evolve status` |

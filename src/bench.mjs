@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { runProcess } from './harness.mjs'
+import { runProcess, SIGNED_OUT } from './harness.mjs'
 import { runCheck } from './checks.mjs'
 import { usageFromTrace } from './budget.mjs'
 import { git, gitTry } from './git.mjs'
@@ -172,6 +172,18 @@ export function evalRoster(roster, ids) {
   return { accounts, roles: Object.fromEntries(ROLES.map(r => [r, r === 'builder' ? ids2 : ids2.slice(0, 1)])) }
 }
 
+// Why a run's login failed, from its trace, or null. It reads the trace, not the error's kind, so it holds
+// whatever the candidate's own harness made of the error.
+export function signedOutIn(traceText) {
+  for (const line of String(traceText ?? '').split(/\r?\n/)) {
+    let e
+    try { e = JSON.parse(line) } catch { continue }
+    const text = `${e?.error ?? ''} ${e?.reason ?? ''}`
+    if ((e?.event === 'error' || /-(fallback|out)$/.test(e?.node ?? '')) && SIGNED_OUT.test(text)) return `${e.account ?? 'an account'} is signed out: ${text.trim().slice(0, 200)}`
+  }
+  return null
+}
+
 // One devcrew run of a task with the harness checked out at harnessRoot, scored by the hidden checks.
 // `out` receives the raw run (trace, report, every node's request and answer) for later proposers.
 export async function runTask({ task, harnessRoot, out, budgetUsd = 3, timeoutMs = 45 * 60000, dropRun, accounts, roster }) {
@@ -217,11 +229,14 @@ export async function runTask({ task, harnessRoot, out, budgetUsd = 3, timeoutMs
     result.costUsd = usage.costUsd
     result.tokens = usage.codexTokens
     result.stages = stagesFromTrace(traceText)
+    // A login that was gone or expired says nothing about the harness either.
+    const signedOut = signedOutIn(traceText)
+    if (signedOut && !state.paused) state.paused = signedOut
     if (state.paused) {
-      // A usage limit says nothing about the harness, so it is not scored.
+      // A usage limit or a signed-out login says nothing about the harness, so it is not scored.
       result.infra = true
       result.limited = true
-      result.error = `Paused by a usage limit: ${state.paused}`
+      result.error = `The run paused: ${state.paused}`
     }
     if (out) copyTree(runDir, path.join(out, 'run'), src => path.basename(src) === 'wt' || /[\\/]wt[\\/]/.test(src))
     // Score what the run built: its integration branch, even unshipped.

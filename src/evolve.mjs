@@ -552,7 +552,7 @@ export async function runCampaign(state, deps = {}) {
         if (r.infra && !r.limited) r = await runTask({ task, harnessRoot: wt, out: path.join(dir, 'candidates', c.id, 'tasks', id), budgetUsd: cfg.taskBudgetUsd, accounts: cfg.accounts })
         state.spent.usd += r.costUsd
         state.spent.tokens += r.tokens
-        if (r.limited) { save(); throw new Paused(`A usage limit paused the benchmark run of ${id}. ${r.error}`) }
+        if (r.limited) { save(); throw new Paused(`The benchmark run of ${id} paused, so the campaign pauses too. ${r.error}`) }
         runs.push(r)
       }
       // Repeated runs reduce noise: the majority decides success, the mean decides the fraction.
@@ -624,7 +624,7 @@ export async function runCampaign(state, deps = {}) {
             state.spent.usd += r.costUsd ?? 0
             state.spent.tokens += r.tokens ?? 0
           } catch (err) {
-            if (err.limited) { delete state.candidates[id]; state.gen--; save(); throw new Paused(`A usage limit stopped the improver: ${err.message}`) }
+            if (err.limited) { delete state.candidates[id]; state.gen--; save(); throw new Paused(`The improver could not run: ${err.message}`) }
             c.status = 'invalid'
             c.reason = `the improver failed: ${err.message.slice(0, 300)}`
             recordOutcome(c)

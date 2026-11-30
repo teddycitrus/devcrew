@@ -230,11 +230,14 @@ export function createCrew({ roster, raw, cfg = {}, trace, say = () => {}, now =
         limitErr = err
         down.set(acct.id, err.message)
         t.limited = err.message
-        recordLimit(acct.id, err.message, now())
+        // A signed-out login has no reset time to remember; the next run tries it again.
+        if (!err.signedOut) recordLimit(acct.id, err.message, now())
         const next = allowFallback(acct, role) ? candidates(role, req).filter(a => !tried.includes(a.id))[0] : null
-        trace?.log({ node: `${acct.id}-fallback`, at: req.node, account: acct.id, to: next?.id ?? null, reason: err.message })
+        trace?.log({ node: `${acct.id}-fallback`, at: req.node, account: acct.id, to: next?.id ?? null, reason: err.message, ...(err.signedOut ? { signedOut: true } : {}) })
         if (!next) throw err
-        say(`${acct.label} hit its usage limit, so ${next.label} takes its ${role} work for the rest of this run.`)
+        say(err.signedOut
+          ? `${acct.label} is signed out, so ${next.label} takes its ${role} work for the rest of this run. Sign ${acct.label} in again before the next run.`
+          : `${acct.label} hit its usage limit, so ${next.label} takes its ${role} work for the rest of this run.`)
       } finally {
         inflight.set(acct.id, (inflight.get(acct.id) ?? 1) - 1)
       }
