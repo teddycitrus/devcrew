@@ -268,3 +268,26 @@ test('nodes run on devcrew\'s own rules and the project\'s CLAUDE.md, not the gl
   assert.ok(nodeRules(path.join(dir, 'missing')).length > 0, 'a project with no CLAUDE.md still gets the rules')
   assert.equal(DEFAULTS.globalInstructions, 'skip')
 })
+
+test('a process timeout counts only awake time, so a machine that slept does not kill a working call', async () => {
+  const { awakeTimer, runProcess } = await import('../src/harness.mjs')
+  // A fake clock and interval: each tick advances the clock by what the test says.
+  let t = 0
+  let tick = null
+  let fired = 0
+  const fake = { now: () => t, setInterval: fn => { tick = fn; return 1 }, clearInterval: () => { tick = null } }
+  awakeTimer(45 * 60000, () => fired++, { tickMs: 10000, ...fake })
+  const step = ms => { t += ms; tick?.() }
+  for (let i = 0; i < 6 * 20; i++) step(10000) // 20 minutes awake
+  step(7 * 3600000) // the machine sleeps for seven hours
+  assert.equal(fired, 0, 'the sleep did not count')
+  for (let i = 0; i < 6 * 24; i++) step(10000) // 24 more minutes awake: 44 in all, plus one tick for the sleep
+  assert.equal(fired, 0)
+  for (let i = 0; i < 6; i++) step(10000)
+  assert.equal(fired, 1, 'it fires once 45 awake minutes have passed')
+  assert.equal(tick, null, 'and stops ticking')
+
+  // A short real timeout still kills a stuck process.
+  const r = await runProcess([process.execPath], ['-e', 'setTimeout(() => {}, 60000)'], { timeoutMs: 300 })
+  assert.equal(r.timedOut, true)
+})

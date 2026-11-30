@@ -37,6 +37,26 @@ function killTree(pid) {
   } catch { /* already gone */ }
 }
 
+// Calls onTimeout once timeoutMs of awake time has passed. A tick that comes far later than it should means
+// the machine slept, and that gap does not count, so a computer that sleeps overnight does not time out a
+// call that was working when it went to sleep (it used to fire the moment the machine woke). Returns a stop
+// function. The clock and interval functions can be replaced for testing.
+export function awakeTimer(timeoutMs, onTimeout, { tickMs = 10000, now = Date.now, setInterval: every = setInterval, clearInterval: stop = clearInterval } = {}) {
+  const interval = Math.max(10, Math.min(tickMs, timeoutMs))
+  // Only a gap longer than a minute and six ticks is sleep; a busy event loop never stalls that long.
+  const sleepGap = Math.max(interval * 6, 60000)
+  let awake = 0
+  let last = now()
+  const id = every(() => {
+    const t = now()
+    const gap = t - last
+    last = t
+    awake += gap > sleepGap ? interval : Math.max(0, gap)
+    if (awake >= timeoutMs) { stop(id); onTimeout() }
+  }, interval)
+  return () => stop(id)
+}
+
 export function runProcess([file, ...pre], args, { cwd, input, env, timeoutMs } = {}) {
   return new Promise(resolve => {
     let stdout = ''
@@ -49,12 +69,12 @@ export function runProcess([file, ...pre], args, { cwd, input, env, timeoutMs } 
       resolve({ code: -1, stdout, stderr: String(err), timedOut })
       return
     }
-    const timer = timeoutMs ? setTimeout(() => { timedOut = true; killTree(child.pid) }, timeoutMs) : null
+    const stopTimer = timeoutMs ? awakeTimer(timeoutMs, () => { timedOut = true; killTree(child.pid) }) : null
     child.stdout.setEncoding('utf8').on('data', d => { stdout += d })
     child.stderr.setEncoding('utf8').on('data', d => { stderr += d })
     child.on('error', err => { stderr += String(err) })
     child.on('close', code => {
-      if (timer) clearTimeout(timer)
+      stopTimer?.()
       resolve({ code: code ?? -1, stdout, stderr, timedOut })
     })
     child.stdin.on('error', () => {})
