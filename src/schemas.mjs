@@ -143,5 +143,8 @@ export const IMPROVE = obj({
   expected_fixes: strs,
   // The cost stages (src/bench.mjs STAGES) the change is meant to make cheaper; empty for a score change.
   target_stages: { type: 'array', items: { type: 'string', enum: ['plan', 'tests', 'build', 'unitReview', 'review', 'docs'] } },
+  // Search tasks where the change should show, for one that fixes something only some tasks hit; empty
+  // when it should show everywhere. Screening runs on them.
+  target_tasks: strs,
   risk: str,
 })

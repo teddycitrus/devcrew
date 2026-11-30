@@ -537,3 +537,20 @@ test('a win on named stages holds out on cheaper stages and the whole run over e
   assert.equal(E.stageWinHolds(child([0.83, 0.95], [1.05, 1.0]), parent, tasks, E.DEFAULTS), false, 'the named stage did not carry over')
   assert.equal(E.stageWinHolds(child([0.83, 1.02], [0.85, 1.01]), parent, tasks, E.DEFAULTS), false, 'not cheaper over every task')
 })
+
+test('a candidate that names target_tasks is screened on them, with one other task to check it breaks nothing', () => {
+  const ids = ['calc', 'csvsel', 'todomigrate', 'roman', 'wordfreq']
+  const tasks = [...ids.map(id => ({ id, split: 'search' })), { id: 'logsum', split: 'heldout' }]
+  const passAll = { results: Object.fromEntries(ids.map(id => [id, { success: true }])) }
+  assert.deepEqual(E.targetTasks({ intent: { target_tasks: ['todomigrate', 'logsum', 'ghost', 'todomigrate'] } }, tasks), ['todomigrate'], 'held-out and unknown ids are dropped')
+  for (let n = 1; n <= 6; n++) {
+    const batch = E.minibatchFor(passAll, tasks, 2, E.rng(7919 + n), ['todomigrate'])
+    assert.equal(batch[0], 'todomigrate')
+    assert.equal(batch.length, 2)
+    assert.ok(ids.includes(batch[1]) && batch[1] !== 'todomigrate', 'the other place is a search task the change is not about')
+  }
+  assert.deepEqual(E.minibatchFor(passAll, tasks, 2, E.rng(1), ['csvsel', 'todomigrate']).slice(0, 1), ['csvsel'], 'named tasks take all but one place')
+  assert.deepEqual(E.minibatchFor(passAll, tasks, 1, E.rng(1), ['todomigrate']), ['todomigrate'])
+  // Without targets nothing changes.
+  assert.deepEqual(E.minibatchFor(passAll, tasks, 2, E.rng(42)), E.minibatchFor(passAll, tasks, 2, E.rng(42), []))
+})

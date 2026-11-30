@@ -137,6 +137,8 @@ export function costRatios(child, other, tasks, cfg, split = 'search') {
 // One stage varies far less than a whole run, so a real cut there shows where the total cannot.
 const stageCostOf = (r, stages, cfg) => stages.reduce((s, k) => s + (r.stages?.cost?.[k] ?? 0) + ((r.stages?.tokens?.[k] ?? 0) / 1e6) * cfg.codexUsdPerMTok, 0)
 export const targetStages = c => [...new Set((c?.intent?.target_stages ?? []).filter(k => k in STAGES))]
+// The search tasks a candidate said its change shows on; unknown ids and held-out tasks are dropped.
+export const targetTasks = (c, tasks) => [...new Set((c?.intent?.target_tasks ?? []).filter(id => tasks.some(t => t.id === id && t.split === 'search')))]
 export function stageRatios(child, other, tasks, cfg, split = 'search', stages = targetStages(child)) {
   if (!stages.length) return []
   const out = []
@@ -238,10 +240,17 @@ export function verdictOf(t, intent, sChild, sParent, ratios = [], claimed = fal
   return predicted.size ? 'refuted' : 'uncertain'
 }
 
-// Stage one screens on a small batch: the parent's failures (where a change can show) plus one task it
-// passes (where a change can break something). With `rand`, the passing tasks are shuffled, so the
-// candidates of a parent that passes everything are not all screened on the same two tasks' noise.
-export function minibatchFor(parent, tasks, size, rand = null) {
+// Stage one screens on a small batch: the tasks the candidate named in target_tasks, then the parent's
+// failures (where a change can show), plus one task it passes (where a change can break something). With
+// `rand`, the passing tasks are shuffled, so the candidates of a parent that passes everything are not all
+// screened on the same two tasks' noise. Named tasks take at most all but one place, so a task the change
+// is not about always checks that it breaks nothing.
+export function minibatchFor(parent, tasks, size, rand = null, targets = []) {
+  if (targets.length) {
+    const named = targets.slice(0, Math.max(1, size - 1))
+    const rest = minibatchFor(parent, tasks.filter(t => !named.includes(t.id)), Math.max(1, size - named.length), rand)
+    return [...named, ...rest].slice(0, Math.max(1, size))
+  }
   const shuffle = ids => {
     if (!rand) return ids
     const out = [...ids]
@@ -486,7 +495,7 @@ Evidence:
 - .evolve/INDEX.md lists every earlier candidate: parent, kind, hypothesis, verdict, the tasks it fixed or broke, score and cost, and the hidden-check result of every task.
 - .evolve/candidates/<id>/ holds each candidate's intent.json, outcome.json, patch.diff and, under tasks/<task>/run/, the raw devcrew run of every benchmark task: trace.jsonl, report.md, state.json and one folder per node with its request and answer. Read the raw runs of the failing tasks before deciding. A summary loses the detail that explains a failure.
 - .evolve/real-runs/ holds reports of recent real devcrew runs, as extra evidence of how runs go wrong.
-- .evolve/earlier/<campaign>/<candidate>/ holds the intent, outcome and patch of candidates from earlier campaigns, summed up under "Earlier campaigns" in INDEX.md. Do not repeat one that was refuted; one left uncertain by a noisy screen may be worth trying again with target_stages.
+- .evolve/earlier/<campaign>/<candidate>/ holds the intent, outcome and patch of candidates from earlier campaigns, summed up under "Earlier campaigns" in INDEX.md. Do not repeat one that was refuted; one left uncertain by a noisy screen may be worth trying again with target_stages, or with target_tasks when it was screened on tasks its change cannot reach.
 
 Rules, enforced by code. A candidate that breaks one is discarded:
 - Change only files matching: ${TIERS[state.opts.tier].join(', ')}. The evaluator, the gate, the checks, the tests and the benchmark are fixed.
@@ -500,7 +509,7 @@ The improver's strategy follows. It is harness/proposer.md, and it is part of th
 
 ${strategy}
 
-Answer with: kind (capability or steering), hypothesis, evidence (files you read and what they showed), change (what you edited), expected_fixes (task ids from INDEX.md you expect to flip from fail to pass; may be empty), target_stages (for a cost change, the stages in "Where the cost went" you expect to cost less: plan, tests, build, unitReview, review or docs; they are compared task by task, which shows a cut of one stage that whole-run costs hide, while the whole run must still come out cheaper; empty for a score change), risk.`
+Answer with: kind (capability or steering), hypothesis, evidence (files you read and what they showed), change (what you edited), expected_fixes (task ids from INDEX.md you expect to flip from fail to pass; may be empty), target_stages (for a cost change, the stages in "Where the cost went" you expect to cost less: plan, tests, build, unitReview, review or docs; they are compared task by task, which shows a cut of one stage that whole-run costs hide, while the whole run must still come out cheaper; empty for a score change), target_tasks (search task ids where the change should show when it fixes something only some tasks hit, such as one repository shape; screening runs on them, so name them whenever a change cannot show on every task; empty otherwise), risk.`
 }
 
 function newState(opts, base, tasksDir) {
@@ -668,7 +677,8 @@ export async function runCampaign(state, deps = {}) {
       try {
         if (c.status === 'screening') {
           // Seeded by the campaign seed and the candidate, so a resume screens on the same batch.
-          const batch = minibatchFor(parent, tasks, cfg.minibatch, rng((cfg.seed ?? 1) * 7919 + Number(c.id.slice(1))))
+          const targets = targetTasks(c, tasks)
+          const batch = minibatchFor(parent, tasks, cfg.minibatch, rng((cfg.seed ?? 1) * 7919 + Number(c.id.slice(1))), targets)
           say(`  Screening ${c.id} on ${batch.join(', ')}.`)
           if (!(await evaluate(c, wt, batch))) break
           const sum = (x, ids) => ids.reduce((s, id) => s + (x.results[id]?.fraction ?? 0), 0)
@@ -680,10 +690,17 @@ export async function runCampaign(state, deps = {}) {
           const level = Math.abs(sum(c, batch) - sum(parent, batch)) < 1e-9
           const both = id => c.results[id] && parent.results[id]
           const named = targetStages(c)
-          const cheaper = level && ((cost(c, batch) < cost(parent, batch) * 0.9
-            && batch.every(id => both(id) && costOf(c.results[id], cfg) < costOf(parent.results[id], cfg)))
-            || (named.length > 0 && cost(c, batch) <= cost(parent, batch) * 1.1
-              && batch.every(id => both(id) && stageCostOf(parent.results[id], named, cfg) > 0
+          // A candidate that named tasks is judged for cost on those; the other batch task is a canary that
+          // must keep its score and come out no more than 25 percent dearer, the most one run's noise gives.
+          const judged = batch.filter(id => targets.includes(id))
+          const on = judged.length ? judged : batch
+          const canaryOk = batch.filter(id => !judged.includes(id)).every(id => both(id)
+            && (c.results[id].fraction ?? 0) >= (parent.results[id].fraction ?? 0) - 1e-9
+            && (!judged.length || costOf(c.results[id], cfg) <= costOf(parent.results[id], cfg) * 1.25))
+          const cheaper = level && canaryOk && ((cost(c, on) < cost(parent, on) * 0.9
+            && on.every(id => both(id) && costOf(c.results[id], cfg) < costOf(parent.results[id], cfg)))
+            || (named.length > 0 && cost(c, on) <= cost(parent, on) * 1.1
+              && on.every(id => both(id) && stageCostOf(parent.results[id], named, cfg) > 0
                 && stageCostOf(c.results[id], named, cfg) <= stageCostOf(parent.results[id], named, cfg) * 0.85)))
           if (!better && !cheaper) {
             c.status = 'rejected'
