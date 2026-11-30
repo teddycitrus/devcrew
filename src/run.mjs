@@ -7,7 +7,7 @@ import { validatePlan, schedule } from './graph.mjs'
 import { matches } from './glob.mjs'
 import { gate, envelope } from './gate.mjs'
 import { runChecks, scopeCheck, commitMessage, classifyRed, TEST_FILE } from './checks.mjs'
-import { git, gitTry, isRepoRoot, isClean, commitAll, changedFiles, excludeArtifacts } from './git.mjs'
+import { git, gitTry, isRepoRoot, isClean, commitAll, changedFiles, excludeArtifacts, ARTIFACTS } from './git.mjs'
 import { readConstraints, addConstraints, appendHistory, unitRollbacks, rollbackRateFor } from './memory.mjs'
 import { Trace, makeAgents, runProcess, resolveCli } from './harness.mjs'
 import { loadRoster, autoParallel, builderPool, ROLES } from './accounts.mjs'
@@ -30,6 +30,27 @@ async function pool(items, limit, fn) {
   })
   await Promise.all(lanes)
   return out
+}
+
+// Interpreter and tool caches, by the same list that keeps untracked ones out of every commit.
+const ARTIFACT_DIRS = ARTIFACTS.filter(p => p.endsWith('/')).map(p => p.slice(0, -1))
+const ARTIFACT_FILES = ARTIFACTS.filter(p => !p.endsWith('/'))
+  .map(p => new RegExp('^' + p.replace(/[.+^$(){}|\\]/g, '\\$&').replace(/\*/g, '.*') + '$', 'i'))
+export function isArtifact(file) {
+  const parts = String(file).replace(/\\/g, '/').split('/')
+  return parts.slice(0, -1).some(d => ARTIFACT_DIRS.includes(d)) || ARTIFACT_FILES.some(re => re.test(parts.at(-1)))
+}
+
+// A project can have such caches committed (a tracked __pycache__). Running the checks rewrites them, and
+// committing that is nobody's work: from the test writer it makes a cache file a protected check, and from
+// a unit it is a scope violation no worker can avoid, because the checks it must run rewrite the file. So
+// tracked artifacts go back to their committed bytes before the harness commits, unless `owns` covers
+// them (a unit may be asked to remove them).
+export async function commitWork(dir, message, owns = []) {
+  const dirty = (await gitTry(dir, '-c', 'core.quotepath=off', 'diff', '--name-only', '--diff-filter=MDT', 'HEAD')).stdout
+    .split(/\r?\n/).map(f => f.trim()).filter(f => f && isArtifact(f) && !matches(f, owns ?? []))
+  if (dirty.length) await gitTry(dir, 'checkout', 'HEAD', '--', ...dirty)
+  return commitAll(dir, message)
 }
 
 // Splits a review's findings by what they rest on. A finding with basis "beyond" (inputs and limits the
@@ -336,7 +357,7 @@ async function execute({ state, agents: injected, interactive, ask }) {
     // Protected files come only from the test writer's own commits, never from merged unit work.
     const writerCommit = async msg => {
       const base = await git(integ, 'rev-parse', 'HEAD')
-      await commitAll(integ, msg)
+      await commitWork(integ, msg)
       const files = await changedFiles(integ, base)
       // A run interrupted between the first commit and this save still has only test commits so far.
       state.testWriterFiles ??= Object.keys(state.units).length ? (state.protectedFiles ?? []) : await changedFiles(integ, state.beforeTests)
@@ -460,7 +481,7 @@ async function execute({ state, agents: injected, interactive, ask }) {
           if (out.account !== st.account) st.session = undefined
           st.account = out.account
           st.session = out.sessionId
-          await commitAll(st.wt, `unit ${u.id} attempt ${st.history.length + 1}`)
+          await commitWork(st.wt, `unit ${u.id} attempt ${st.history.length + 1}`, u.owns)
           st.pendingGate = out
           unitState[u.id] = st
           save()
@@ -539,7 +560,7 @@ async function execute({ state, agents: injected, interactive, ask }) {
       const saved = unitState[u.id]
       if (saved && fs.existsSync(saved.wt)) {
         await gitTry(saved.wt, 'merge', '--abort')
-        await commitAll(saved.wt, `unit ${u.id} interrupted attempt`)
+        await commitWork(saved.wt, `unit ${u.id} interrupted attempt`, u.owns)
         say(`  ${u.id}: resuming in its worktree after ${saved.history.length} attempt(s).`)
         return saved
       }
@@ -781,7 +802,7 @@ async function execute({ state, agents: injected, interactive, ask }) {
         // leaves it merged and flags it for you instead of pretending it will not ship.
         const flag = why => record(u, st, { status: 'merged', reason: `Merged, but its integration correction failed: ${why}`, correction: 'failed' })
         await gitTry(st.wt, 'merge', '--abort')
-        await commitAll(st.wt, `unit ${id} interrupted correction`)
+        await commitWork(st.wt, `unit ${id} interrupted correction`, u.owns)
         const sync = await gitTry(st.wt, 'merge', '-q', '--no-edit', state.branch)
         if (sync.code !== 0) {
           await gitTry(st.wt, 'merge', '--abort')
@@ -836,7 +857,7 @@ async function execute({ state, agents: injected, interactive, ask }) {
     stopIfPaused()
     // Learning edge: the derived rules land where the splitter reads them on the next run.
     const added = addConstraints(integ, learned.map(c => c.rule))
-    if (added.length) await commitAll(integ, 'updated devcrew constraints')
+    if (added.length) await commitWork(integ, 'updated devcrew constraints')
 
     // Report, then the one human step.
     const money = v => `$${(v ?? 0).toFixed(2)}`
