@@ -177,8 +177,26 @@ export function stageWinHolds(child, other, tasks, cfg) {
   const all = [...costRatios(child, other, tasks, cfg), ...held]
   return heldStage.length > 0 && geoMean(heldStage) < 1 && held.length > 0 && geoMean(held) <= 1.1 && all.length >= 4 && geoMean(all) < 1
 }
+// A fix that shows only on the tasks it named (target_tasks): each of them at most 0.75 of the other's
+// cost with no loss of score, both sides averaged over at least two runs there since one run of a task
+// with returns can swing by half, and the tasks it did not name level (geometric mean at most 1.05 over at
+// least four of them), so the cut is not paid for elsewhere.
+export const TARGET_RUNS = 2
+export function targetedWin(child, other, tasks, cfg) {
+  const targets = targetTasks(child, tasks)
+  if (!targets.length) return false
+  const onTargets = targets.every(id => {
+    const a = child.results?.[id], b = other.results?.[id]
+    if (!a || !b || a.infra || b.infra || hadFallback(a) || hadFallback(b)) return false
+    if ((a.n ?? 1) < TARGET_RUNS || (b.n ?? 1) < TARGET_RUNS || (a.fraction ?? 0) < (b.fraction ?? 0) - 1e-9) return false
+    const ca = costOf(a, cfg), cb = costOf(b, cfg)
+    return cb > 0 && ca <= cb * 0.75
+  })
+  const rest = costRatios(child, other, tasks, cfg).filter(r => !targets.includes(r.id))
+  return onTargets && rest.length >= 4 && geoMean(rest) <= 1.05
+}
 export const cheaperThan = (child, other, tasks, cfg) =>
-  reliablyCheaper(costRatios(child, other, tasks, cfg)) || cheaperWhereClaimed(child, other, tasks, cfg)
+  reliablyCheaper(costRatios(child, other, tasks, cfg)) || cheaperWhereClaimed(child, other, tasks, cfg) || targetedWin(child, other, tasks, cfg)
 
 // Candidates no other candidate beats on both score and cost, among those scored on the whole search split.
 export function frontier(state, tasks, cfg) {
@@ -238,6 +256,24 @@ export function verdictOf(t, intent, sChild, sParent, ratios = [], claimed = fal
   if (reliablyCheaper(ratios) || claimed) return 'cheaper'
   if (sChild && sParent && Math.abs(sChild.score - sParent.score) > 0.05) return sChild.score > sParent.score ? 'supported' : 'refuted'
   return predicted.size ? 'refuted' : 'uncertain'
+}
+
+// A task's result from several runs: the majority decides success, the means decide fraction and cost,
+// and a fallback in any run confounds it. `have` is an earlier merged result to add to, or null.
+export function mergeRuns(have, runs, split) {
+  const n0 = have ? (have.n ?? 1) : 0
+  const n = n0 + runs.length
+  const wins = (have ? (have.wins ?? (have.success ? n0 : 0)) : 0) + runs.filter(r => r.success).length
+  const mean = key => ((have ? (have[key] ?? 0) * n0 : 0) + runs.reduce((s, r) => s + (r[key] ?? 0), 0)) / n
+  const last = runs[runs.length - 1] ?? have
+  return {
+    ...last, split: split ?? have?.split ?? last.split, n, wins, success: wins * 2 > n,
+    fraction: mean('fraction'), costUsd: mean('costUsd'), tokens: mean('tokens'),
+    fallbacks: {
+      count: (have?.fallbacks?.count ?? 0) + runs.reduce((s, r) => s + (r.fallbacks?.count ?? 0), 0),
+      nodes: [...new Set([...(have?.fallbacks?.nodes ?? []), ...runs.flatMap(r => r.fallbacks?.nodes ?? [])])],
+    },
+  }
 }
 
 // Stage one screens on a small batch: the tasks the candidate named in target_tasks, then the parent's
@@ -574,18 +610,31 @@ export async function runCampaign(state, deps = {}) {
         if (r.limited) { save(); throw new Paused(`The benchmark run of ${id} paused, so the campaign pauses too. ${r.error}`) }
         runs.push(r)
       }
-      // Repeated runs reduce noise: the majority decides success, the mean decides the fraction.
-      const base = runs[runs.length - 1]
-      c.results[id] = {
-        ...base, split: task.split, success: runs.filter(r => r.success).length * 2 > runs.length,
-        fraction: runs.reduce((s, r) => s + r.fraction, 0) / runs.length,
-        costUsd: runs.reduce((s, r) => s + r.costUsd, 0) / runs.length, tokens: runs.reduce((s, r) => s + r.tokens, 0) / runs.length,
-        // A fallback in any repeat confounds the vote.
-        fallbacks: { count: runs.reduce((s, r) => s + (r.fallbacks?.count ?? 0), 0), nodes: [...new Set(runs.flatMap(r => r.fallbacks?.nodes ?? []))] },
-      }
+      c.results[id] = mergeRuns(null, runs, task.split)
       say(`    ${c.results[id].infra ? 'infra failure' : c.results[id].success ? 'pass' : 'fail'}: ${c.results[id].checks.filter(k => k.ok).length}/${task.checks.length} hidden checks, $${c.results[id].costUsd.toFixed(2)}`)
       save()
     }
+    return true
+  }
+  // More runs of one task, merged into its result, until it has `total` (target tasks need two a side).
+  const addRuns = async (c, wt, id, total) => {
+    const have = c.results[id]
+    if (!have || have.infra || (have.n ?? 1) >= total) return true
+    const task = tasks.find(t => t.id === id)
+    const runs = []
+    for (let k = have.n ?? 1; k < total; k++) {
+      if (over()) return false
+      say(`  ${c.id} on ${id} (run ${k + 1}, a named task)...`)
+      const r = await runTask({ task, harnessRoot: wt, out: path.join(dir, 'candidates', c.id, 'tasks', `${id}-run${k + 1}`), budgetUsd: cfg.taskBudgetUsd, accounts: cfg.accounts })
+      state.spent.usd += r.costUsd
+      state.spent.tokens += r.tokens
+      if (r.limited) { save(); throw new Paused(`The benchmark run of ${id} paused, so the campaign pauses too. ${r.error}`) }
+      if (r.infra) return false
+      runs.push(r)
+    }
+    c.results[id] = mergeRuns(have, runs, task.split)
+    say(`    ${id}: $${c.results[id].costUsd.toFixed(2)} per run over ${c.results[id].n} runs`)
+    save()
     return true
   }
   const recordOutcome = c => {
@@ -594,7 +643,7 @@ export async function runCampaign(state, deps = {}) {
       summary: summarize(c, tasks, cfg), targetStages: targetStages(c),
       // Cost over the parent's per paired task, whole run and named stages, and their geometric means.
       ...(c.costRatios ? { costRatios: c.costRatios, costRatio: geoMean(c.costRatios) } : {}),
-      ...(c.stageRatios?.length ? { stageRatios: c.stageRatios, stageRatio: geoMean(c.stageRatios) } : {}), results: Object.fromEntries(Object.entries(c.results).map(([k, r]) => [k, { success: r.success, fraction: r.fraction, checks: r.checks, costUsd: r.costUsd, tokens: r.tokens, status: r.status, review: r.review, infra: r.infra, runFailed: r.runFailed ?? false, failedNode: r.failedNode ?? null, accounts: r.accounts ?? {}, fallbacks: r.fallbacks ?? { count: 0, nodes: [] }, stages: r.stages ?? null }])),
+      ...(c.stageRatios?.length ? { stageRatios: c.stageRatios, stageRatio: geoMean(c.stageRatios) } : {}), results: Object.fromEntries(Object.entries(c.results).map(([k, r]) => [k, { success: r.success, fraction: r.fraction, runs: r.n ?? 1, checks: r.checks, costUsd: r.costUsd, tokens: r.tokens, status: r.status, review: r.review, infra: r.infra, runFailed: r.runFailed ?? false, failedNode: r.failedNode ?? null, accounts: r.accounts ?? {}, fallbacks: r.fallbacks ?? { count: 0, nodes: [] }, stages: r.stages ?? null }])),
     })
     writeText(path.join(dir, 'INDEX.md'), indexMarkdown(state, tasks, cfg))
     save()
@@ -716,10 +765,20 @@ export async function runCampaign(state, deps = {}) {
         }
         say(`  ${c.id} passed screening; scoring it on the rest of the search split.`)
         const done = await evaluate(c, wt, tasks.filter(t => t.split === 'search').map(t => t.id))
+        const named = targetTasks(c, tasks)
+        if (done && named.length) {
+          for (const id of named) await addRuns(c, wt, id, TARGET_RUNS)
+          const root = state.candidates.c0000
+          if (named.some(id => (root.results[id]?.n ?? 1) < TARGET_RUNS)) {
+            const rootWt = path.join(wtRoot, 'c0000')
+            await checkout(state.root, rootWt, root.commit)
+            try { for (const id of named) await addRuns(root, rootWt, id, TARGET_RUNS) } finally { await gitTry(state.root, 'worktree', 'remove', '--force', rootWt) }
+          }
+        }
         c.transitions = transitions(c, parent)
         c.costRatios = costRatios(c, parent, tasks, cfg)
         c.stageRatios = stageRatios(c, parent, tasks, cfg)
-        c.verdict = verdictOf(c.transitions, c.intent, summarize(c, tasks, cfg), summarize(parent, tasks, cfg), c.costRatios, cheaperWhereClaimed(c, parent, tasks, cfg))
+        c.verdict = verdictOf(c.transitions, c.intent, summarize(c, tasks, cfg), summarize(parent, tasks, cfg), c.costRatios, cheaperWhereClaimed(c, parent, tasks, cfg) || targetedWin(c, state.candidates.c0000, tasks, cfg))
         c.status = 'evaluated'
         if (!done) c.reason = 'the budget ran out before every search task was scored'
         recordOutcome(c)
@@ -754,7 +813,8 @@ export async function runCampaign(state, deps = {}) {
     const base = state.candidates.c0000
     const byTotal = reliablyCheaper(costRatios(bestC, base, tasks, cfg))
     const byStage = !byTotal && cheaperWhereClaimed(bestC, base, tasks, cfg)
-    const costWin = sb && s0 && !scoreWin && (byTotal || byStage)
+    const byTarget = !byTotal && !byStage && targetedWin(bestC, base, tasks, cfg)
+    const costWin = sb && s0 && !scoreWin && (byTotal || byStage || byTarget)
     const heldRatios = costRatios(bestC, base, tasks, cfg, 'heldout')
     const heldStage = stageRatios(bestC, base, tasks, cfg, 'heldout')
     const allRatios = [...costRatios(bestC, base, tasks, cfg), ...heldRatios]
@@ -763,7 +823,10 @@ export async function runCampaign(state, deps = {}) {
     // out with the whole run cheaper over every task (stageWinHolds).
     state.promotable = Boolean(state.best !== 'c0000' && (scoreWin || costWin)
       && (!heldout.length || (hb?.complete && h0?.complete && hb.score >= h0.score - 1e-9
-        && (!costWin || (byStage ? stageWinHolds(bestC, base, tasks, cfg) : heldRatios.length && geoMean(heldRatios) < 1)))))
+        && (!costWin || (byStage ? stageWinHolds(bestC, base, tasks, cfg)
+          // A targeted fix names search tasks, so held out it need only not cost more beyond noise.
+          : byTarget ? heldRatios.length > 0 && geoMean(heldRatios) <= 1.1
+          : heldRatios.length && geoMean(heldRatios) < 1)))))
     state.status = 'finished'
     save()
     writeText(path.join(dir, 'INDEX.md'), indexMarkdown(state, tasks, cfg))

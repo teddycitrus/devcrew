@@ -554,3 +554,55 @@ test('a candidate that names target_tasks is screened on them, with one other ta
   // Without targets nothing changes.
   assert.deepEqual(E.minibatchFor(passAll, tasks, 2, E.rng(42)), E.minibatchFor(passAll, tasks, 2, E.rng(42), []))
 })
+
+test('a fix named for one task is screened there, run twice a side there, and promoted when the rest stay level', { timeout: 240000 }, async () => {
+  const bench = tmpDir('devcrew-target-bench')
+  const ids = ['pyrepo', 'nodeA', 'nodeB', 'nodeC', 'nodeD', 'nodeE']
+  for (const [id, split] of [...ids.map(id => [id, 'search']), ['held', 'heldout']]) {
+    write(bench, `${id}/task.json`, JSON.stringify({ id, group: id, split, brief: `build ${id}`, checks: [{ name: `${id} works`, command: 'exit 0' }] }))
+    write(bench, `${id}/hidden/hidden_test_${id}.py`, `assert compute_${id}(21) == 42, 'expected forty two for ${id}'\n`)
+  }
+  // Every task passes. The fix makes pyrepo cost 0.4 instead of 1; `elsewhere` is what it does to the others.
+  const runner = (calls, elsewhere) => async ({ task, harnessRoot, out }) => {
+    calls.push(`${path.basename(harnessRoot)}:${task.id}`)
+    const fixed = /restore tracked caches/.test(JSON.parse(fs.readFileSync(path.join(harnessRoot, 'harness', 'steering.json'), 'utf8')).unit ?? '')
+    fs.mkdirSync(path.join(out, 'run'), { recursive: true })
+    const costUsd = !fixed ? 1 : task.id === 'pyrepo' ? 0.4 : elsewhere
+    return { taskId: task.id, success: true, fraction: 1, checks: [{ name: `${task.id} works`, ok: true }], costUsd, tokens: 0, ms: 5, status: 'awaiting-approval', review: 'pass', infra: false, accounts: {}, fallbacks: { count: 0, nodes: [] }, stages: { cost: { plan: 0.2, build: costUsd - 0.2 }, tokens: {} } }
+  }
+  const improver = async ({ wt }) => {
+    write(wt, 'harness/steering.json', JSON.stringify({ unit: 'restore tracked caches before committing' }))
+    return { answer: { kind: 'steering', hypothesis: 'Tracked caches cost pyrepo extra attempts.', evidence: ['.evolve/INDEX.md'], change: 'steering', expected_fixes: [], target_stages: [], target_tasks: ['pyrepo'], risk: 'low' }, costUsd: 0.1 }
+  }
+  const calls = []
+  const logs = []
+  const state = await E.startCampaign({ root: fakeRepo(), tasks: bench, generations: 1, budgetUsd: 100, realRuns: 0, freshBaseline: true, deps: { propose: improver, runTask: runner(calls, 1), say: l => logs.push(l) } })
+  assert.ok(logs.some(l => /Screening c0001 on pyrepo, node/.test(l)), logs.join('\n'))
+  assert.equal(calls.filter(c => c === 'c0001:pyrepo').length, 2, 'the candidate ran its named task twice')
+  assert.equal(calls.filter(c => c === 'c0000:pyrepo').length, 2, 'and so did the starting harness')
+  assert.equal(state.candidates.c0000.results.pyrepo.n, 2)
+  assert.equal(state.candidates.c0001.verdict, 'cheaper')
+  assert.equal(state.best, 'c0001')
+  assert.equal(state.promotable, true)
+
+  // The same fix paid for with 20 percent on every other task is not a win.
+  const dear = await E.startCampaign({ root: fakeRepo(), tasks: bench, generations: 1, budgetUsd: 100, realRuns: 0, freshBaseline: true, deps: { propose: improver, runTask: runner([], 1.2), say: () => {} } })
+  assert.equal(dear.promotable, false)
+})
+
+test('runs of one task merge by majority and mean, and a named task needs two runs a side and a clear cut', () => {
+  const r = (success, costUsd) => ({ success, fraction: success ? 1 : 0, costUsd, tokens: 0, fallbacks: { count: 0, nodes: [] } })
+  const one = E.mergeRuns(null, [r(true, 7)], 'search')
+  assert.deepEqual([one.n, one.wins, one.success, one.costUsd], [1, 1, true, 7])
+  const two = E.mergeRuns(one, [r(true, 3)])
+  assert.deepEqual([two.n, two.success, two.costUsd, two.split], [2, true, 5, 'search'])
+  assert.equal(E.mergeRuns(one, [r(false, 3)]).success, false, 'a tie is not a pass')
+  const tasks = ['t', 'a', 'b', 'c', 'd'].map(id => ({ id, split: 'search' }))
+  const res = (t, n, rest = 1) => ({ results: Object.fromEntries(tasks.map(x => [x.id, { ...r(true, x.id === 't' ? t : rest), n: x.id === 't' ? n : 1 }])) })
+  const named = c => ({ ...c, intent: { target_tasks: ['t'] } })
+  assert.equal(E.targetedWin(named(res(3, 2)), res(5, 2), tasks, E.DEFAULTS), true)
+  assert.equal(E.targetedWin(named(res(3, 1)), res(5, 2), tasks, E.DEFAULTS), false, 'one run is not enough')
+  assert.equal(E.targetedWin(named(res(4, 2)), res(5, 2), tasks, E.DEFAULTS), false, '0.8 is within noise')
+  assert.equal(E.targetedWin(named(res(3, 2, 1.1)), res(5, 2), tasks, E.DEFAULTS), false, 'the rest got dearer')
+  assert.equal(E.targetedWin(res(3, 2), res(5, 2), tasks, E.DEFAULTS), false, 'nothing named')
+})
