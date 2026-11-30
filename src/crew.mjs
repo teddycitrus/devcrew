@@ -140,9 +140,12 @@ export function createCrew({ roster, raw, cfg = {}, trace, say = () => {}, now =
   // The integration review runs only after every deterministic check is green and judges by running
   // commands, so on a Claude account it takes the main model where the plan would give it the top one.
   // A model pinned on the account or for the reviewer still wins; other providers are unchanged.
+  // Split and replan also take the main model: they cut an already written spec into units whose
+  // ownership the gate checks, so the top model's rate buys little there. The spec keeps the top model.
+  const MAIN_KINDS = new Set(['review', 'split', 'replan'])
   const pickModel = (acct, role, req) => {
     const m = modelFor(acct, role, { tierOf, usage: modelUsage(), now: now() })
-    if (acct.provider !== 'claude' || kindOf(req.node) !== 'review' || acct.model || acct.models?.reviewer || acct.models?.heavy) return m
+    if (acct.provider !== 'claude' || !MAIN_KINDS.has(kindOf(req.node)) || acct.model || acct.models?.[role] || acct.models?.heavy) return m
     const ladder = ladderFor(acct)
     const refused = new Set(modelUsage()[acct.id]?.unavailableModels ?? [])
     return ladder && m === ladder.top && !refused.has(ladder.main) ? ladder.main : m
