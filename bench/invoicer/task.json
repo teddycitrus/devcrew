@@ -1,0 +1,13 @@
+{
+  "id": "invoicer",
+  "group": "seeded-audit",
+  "split": "search",
+  "budgetUsd": 8,
+  "brief": "This repository is an existing Node.js invoicing CLI (read README.md and src/ first). Customers report that some invoices, reports and CSV exports come out wrong, but nobody has said exactly which. README.md is the specification: find every place where the code does not do what README.md says, in the arithmetic, the money formatting, the report and the CSV output, and make it do exactly that, without changing the commands, the exit codes or the exported functions' names and arguments. Behavior README.md describes that already works must keep working. Add tests for each fix to the existing test suite. No dependencies.",
+  "checks": [
+    { "name": "invoicer documented basics still work", "command": "node hidden_test_invoicer.js basics" },
+    { "name": "invoicer arithmetic and money formatting", "command": "node hidden_test_invoicer.js arithmetic" },
+    { "name": "invoicer report filters and order", "command": "node hidden_test_invoicer.js report" },
+    { "name": "invoicer csv quoting", "command": "node hidden_test_invoicer.js csv" }
+  ]
+}
