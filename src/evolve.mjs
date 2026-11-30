@@ -165,6 +165,16 @@ export function cheaperWhereClaimed(child, other, tasks, cfg, split = 'search') 
   const totals = costRatios(child, other, tasks, cfg, split)
   return reliablyCheaper(stageRatios(child, other, tasks, cfg, split)) && totals.length >= 4 && geoMean(totals) < 1
 }
+// A win on named stages holds out when: the named stages are cheaper on the held-out tasks too, since they
+// are the claim and the part a held-out split tests; the whole run is not clearly dearer there (at most 10
+// percent, the screening allowance, since four whole runs are mostly noise); and the whole run is cheaper over
+// the search and held-out tasks together, the most evidence there is that the cut is not paid for elsewhere.
+export function stageWinHolds(child, other, tasks, cfg) {
+  const held = costRatios(child, other, tasks, cfg, 'heldout')
+  const heldStage = stageRatios(child, other, tasks, cfg, 'heldout')
+  const all = [...costRatios(child, other, tasks, cfg), ...held]
+  return heldStage.length > 0 && geoMean(heldStage) < 1 && held.length > 0 && geoMean(held) <= 1.1 && all.length >= 4 && geoMean(all) < 1
+}
 export const cheaperThan = (child, other, tasks, cfg) =>
   reliablyCheaper(costRatios(child, other, tasks, cfg)) || cheaperWhereClaimed(child, other, tasks, cfg)
 
@@ -730,11 +740,13 @@ export async function runCampaign(state, deps = {}) {
     const costWin = sb && s0 && !scoreWin && (byTotal || byStage)
     const heldRatios = costRatios(bestC, base, tasks, cfg, 'heldout')
     const heldStage = stageRatios(bestC, base, tasks, cfg, 'heldout')
-    state.heldout = { best: hb, baseline: h0, costRatio: heldRatios.length ? geoMean(heldRatios) : null, ...(byStage ? { stageRatio: heldStage.length ? geoMean(heldStage) : null } : {}) }
-    // A cost win shows held out as a lower whole-run cost; one won on named stages also as cheaper stages.
+    const allRatios = [...costRatios(bestC, base, tasks, cfg), ...heldRatios]
+    state.heldout = { best: hb, baseline: h0, costRatio: heldRatios.length ? geoMean(heldRatios) : null, ...(byStage ? { stageRatio: heldStage.length ? geoMean(heldStage) : null, allRatio: allRatios.length ? geoMean(allRatios) : null } : {}) }
+    // A cost win shows held out as a lower whole-run cost; one won on named stages as cheaper stages held
+    // out with the whole run cheaper over every task (stageWinHolds).
     state.promotable = Boolean(state.best !== 'c0000' && (scoreWin || costWin)
       && (!heldout.length || (hb?.complete && h0?.complete && hb.score >= h0.score - 1e-9
-        && (!costWin || (heldRatios.length && geoMean(heldRatios) < 1 && (!byStage || (heldStage.length && geoMean(heldStage) < 1)))))))
+        && (!costWin || (byStage ? stageWinHolds(bestC, base, tasks, cfg) : heldRatios.length && geoMean(heldRatios) < 1)))))
     state.status = 'finished'
     save()
     writeText(path.join(dir, 'INDEX.md'), indexMarkdown(state, tasks, cfg))
@@ -769,7 +781,7 @@ export function reportMarkdown(state, tasks, cfg) {
     '',
     `Starting harness: search ${f(summarize(state.candidates.c0000, tasks, cfg))}; held-out ${f(state.heldout?.baseline)}.`,
     `Best (${state.best}, ${cfg.mode} mode): search ${f(summarize(best, tasks, cfg))}; held-out ${f(state.heldout?.best)}.`,
-    ...(state.heldout?.costRatio != null ? [`Held-out cost over the starting harness, geometric mean per task: ${state.heldout.costRatio.toFixed(2)}${state.heldout.stageRatio != null ? `; in the stages it named, ${state.heldout.stageRatio.toFixed(2)}` : ''}.`] : []),
+    ...(state.heldout?.costRatio != null ? [`Held-out cost over the starting harness, geometric mean per task: ${state.heldout.costRatio.toFixed(2)}${state.heldout.stageRatio != null ? `; in the stages it named, ${state.heldout.stageRatio.toFixed(2)}` : ''}${state.heldout.allRatio != null ? `. Whole-run cost over every task, search and held out: ${state.heldout.allRatio.toFixed(2)}` : ''}.`] : []),
     lineage.length ? `Lineage: ${lineage.map(id => `${id} (${state.candidates[id].intent?.kind}: ${String(state.candidates[id].intent?.hypothesis ?? '').slice(0, 140)})`).join(' -> ')}` : 'No candidate beat the starting harness.',
     '',
     state.promotable

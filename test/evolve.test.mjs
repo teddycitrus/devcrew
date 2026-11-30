@@ -517,3 +517,23 @@ test('evolve: a new campaign reuses an earlier candidate\'s scores only when not
   assert.equal(third.candidates.c0000.reusedFrom, undefined)
   assert.ok(later.some(c => c.includes('c0000')), 'it was scored again')
 })
+
+test('a win on named stages holds out on cheaper stages and the whole run over every task, not on four noisy runs alone', () => {
+  const ids = (n, split) => Array.from({ length: n }, (_, i) => ({ id: `${split}${i}`, split }))
+  const tasks = [...ids(9, 'search'), ...ids(4, 'heldout')]
+  const run = (plan, rest) => ({ success: true, fraction: 1, costUsd: plan + rest, tokens: 0, checks: [], stages: { cost: { plan, build: rest }, tokens: {} } })
+  const parent = { results: Object.fromEntries(tasks.map(t => [t.id, run(0.6, 1.4)])) }
+  // Each task's child run: the plan stage at `plan` times the parent's, the whole run at `total` times.
+  const child = (search, held) => ({
+    intent: { target_stages: ['plan'] },
+    results: Object.fromEntries(tasks.map(t => {
+      const [plan, total] = t.split === 'search' ? search : held
+      return [t.id, run(0.6 * plan, 2 * total - 0.6 * plan)]
+    })),
+  })
+  // The third campaign's c0002: plan 0.83 and whole run 0.95 on search, plan 0.85 and whole run 1.01 held out.
+  assert.equal(E.stageWinHolds(child([0.83, 0.95], [0.85, 1.01]), parent, tasks, E.DEFAULTS), true)
+  assert.equal(E.stageWinHolds(child([0.83, 0.95], [0.85, 1.15]), parent, tasks, E.DEFAULTS), false, 'clearly dearer held out')
+  assert.equal(E.stageWinHolds(child([0.83, 0.95], [1.05, 1.0]), parent, tasks, E.DEFAULTS), false, 'the named stage did not carry over')
+  assert.equal(E.stageWinHolds(child([0.83, 1.02], [0.85, 1.01]), parent, tasks, E.DEFAULTS), false, 'not cheaper over every task')
+})
