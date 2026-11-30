@@ -270,13 +270,16 @@ test('a command account runs any CLI, and an answer that misses the schema is se
   // An expired login fails every retry the same way, so it takes the account out instead of failing the node.
   fs.writeFileSync(script, 'console.error("Failed to authenticate: OAuth session expired and could not be refreshed."); process.exit(1)')
   await assert.rejects(agents.command({ node: 'spec', stageDir: dir, cwd: dir, prompt: 'p', schema: WORKER, account: 'local', command: [process.execPath, script] }), e => e.limited === true && e.signedOut === true && /local is signed out at spec/.test(e.message))
+  // A reply about login code that misses the schema is an ordinary failure, not a lost login.
+  fs.writeFileSync(script, 'console.log("Done. Requests without a session now get 401 Unauthorized and the page says Not logged in.")')
+  await assert.rejects(agents.command({ node: 'unit:auth', stageDir: dir, cwd: dir, prompt: 'p', schema: WORKER, account: 'local', command: [process.execPath, script] }), e => e.limited === false && !e.signedOut)
 })
 
 test('signed-out messages from the CLIs are told apart from ordinary failures', async () => {
   const { SIGNED_OUT } = await import('../src/harness.mjs')
   for (const m of ['Failed to authenticate: OAuth session expired and could not be refreshed.', 'Invalid API key · Please run /login', 'Not logged in. Please run devin auth login', 'error: 401 Unauthorized', 'API Error: 401 {"type":"error","error":{"type":"authentication_error","message":"OAuth token has expired."}}'])
     assert.ok(SIGNED_OUT.test(m), m)
-  for (const m of ['no JSON object in the answer', 'npm test failed: 3 failing', 'timed out after 25 minutes', 'Cannot find module ./auth.js', 'tests for the login form fail'])
+  for (const m of ['no JSON object in the answer', 'npm test failed: 3 failing', 'timed out after 25 minutes', 'Cannot find module ./auth.js', 'tests for the login form fail', 'The handler now returns unauthorized for a bad token', 'Shows "please log into continue" when the user is not logged inside'])
     assert.ok(!SIGNED_OUT.test(m), m)
 })
 

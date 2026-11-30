@@ -96,7 +96,9 @@ export function nodeRules(cwd, { withProject = true } = {}) {
 export const USAGE_LIMIT = /usage limit|rate[ _-]?limit|limit reached|hit your ([\w-]+ ){0,3}limit|out of (extra )?usage/i
 // The CLI's login is gone or expired. Like a limit it says nothing about the work, and every retry fails
 // the same way until you sign in again, so the account is out of the run instead of failing the node.
-export const SIGNED_OUT = /failed to authenticate|oauth (session|token)[^.]{0,40}expired|session expired and could not be refreshed|not (logged|signed) in|please (run [`'"]?\S*\s*)?(log|sign) ?in|invalid (api|x-api)[ -]key|authentication_error|unauthori[sz]ed|re-?authenticate|login (has )?expired/i
+// It is only tested on the CLI's own error output, never on a reply the model wrote, since a task about
+// login code can say "unauthorized" in an ordinary answer.
+export const SIGNED_OUT = /failed to authenticate|oauth (session|token)[^.]{0,40}expired|session expired and could not be refreshed|not (logged|signed) in\b|please (run [`'"]?\S*\s*)?(log|sign) ?in\b|invalid (api|x-api)[ -]key|authentication_error|\b401\b[^\n]{0,30}unauthori[sz]ed|unauthori[sz]ed[^\n]{0,30}\b401\b|login (has )?expired/i
 const signedOut = (who, node, why) => `${who} is signed out at ${node}, so it is out of this run until you sign in again: ${why}`
 
 // `kind` says why a call failed without a limit: denied (a tool call was refused), invalid (no usable
@@ -268,7 +270,9 @@ export function makeAgents({ cfg, trace }) {
       const who = account
       const why = tail(`${result?.result ?? ''} ${result?.error ?? ''} ${r.stderr}`.trim(), 300)
       if (USAGE_LIMIT.test(why)) throw new AgentError(`${who} hit its usage limit at ${node}: ${why}`, stageDir, { costUsd: spent, claudeTokens: spentTokens, limited: true, windows })
-      if (SIGNED_OUT.test(why)) throw new AgentError(signedOut(who, node, why), stageDir, { costUsd: spent, claudeTokens: spentTokens, limited: true, signedOut: true, windows })
+      // An ordinary result's text is the model's reply; only an error result or stderr can be the login.
+      const loginWhy = result && !result.is_error ? `${result.error ?? ''} ${r.stderr}` : why
+      if (SIGNED_OUT.test(loginWhy)) throw new AgentError(signedOut(who, node, tail(loginWhy.trim(), 300)), stageDir, { costUsd: spent, claudeTokens: spentTokens, limited: true, signedOut: true, windows })
       // The login does not offer this model: the crew retries the account on its default model.
       if (model && (result?.api_error_status === 404 || MODEL_UNAVAILABLE.test(why))) {
         throw new AgentError(`${who} cannot use model ${model} at ${node}: ${why}`, stageDir, { costUsd: spent, claudeTokens: spentTokens, kind: 'model', modelUnavailable: true, windows })
@@ -307,7 +311,9 @@ export function makeAgents({ cfg, trace }) {
       if (USAGE_LIMIT.test(why) || /out of credits|insufficient credits|quota (exceeded|reached)/i.test(why)) {
         throw new AgentError(`${account} hit its usage limit at ${node}: ${why}`, stageDir, { limited: true })
       }
-      if (SIGNED_OUT.test(why)) throw new AgentError(signedOut(account, node, why), stageDir, { limited: true, signedOut: true })
+      // Output from a run that exited cleanly is the model's reply, so then only stderr can be the login.
+      const loginWhy = r.code === 0 ? tail(r.stderr.trim(), 300) : why
+      if (SIGNED_OUT.test(loginWhy)) throw new AgentError(signedOut(account, node, loginWhy), stageDir, { limited: true, signedOut: true })
       // A refused tool call is refused again on retry, so it goes straight back to the crew.
       if (attempt === 2 || (denials.length && answer == null)) {
         const detail = denials.length && answer == null ? denials.slice(0, 3).join('; ') : problems.length ? problems.slice(0, 3).join('; ') : why

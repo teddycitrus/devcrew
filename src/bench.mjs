@@ -179,7 +179,10 @@ export function signedOutIn(traceText) {
     let e
     try { e = JSON.parse(line) } catch { continue }
     const text = `${e?.error ?? ''} ${e?.reason ?? ''}`
-    if ((e?.event === 'error' || /-(fallback|out)$/.test(e?.node ?? '')) && SIGNED_OUT.test(text)) return `${e.account ?? 'an account'} is signed out: ${text.trim().slice(0, 200)}`
+    if (!(e?.event === 'error' || /-(fallback|out)$/.test(e?.node ?? ''))) continue
+    // The harness said so, or a CLI exited with an error that reads like a lost login. A failure with a
+    // clean exit carries the model's own reply, which may talk about logins without being about one.
+    if (e.signedOut || /is signed out at/.test(text) || (/\(exit [1-9]/.test(text) && SIGNED_OUT.test(text))) return `${e.account ?? 'an account'} is signed out: ${text.trim().slice(0, 200)}`
   }
   return null
 }

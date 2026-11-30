@@ -106,7 +106,8 @@ test('bench: a run whose login had expired is read from its trace, so it is neve
     line({ node: '01-spec', event: 'error', error: 'max failed at spec (exit 1): Failed to authenticate: OAuth session expired and could not be refreshed.' }),
   ].join('\n')
   assert.match(B.signedOutIn(expired), /^max is signed out: .*OAuth session expired/)
-  const ordinary = [line({ node: 'max-fallback', at: 'unit:core', account: 'max', kind: 'exit', reason: 'no JSON object' }), line({ node: 'unit:core', event: 'error', error: 'tests for the login form fail' }), 'not json'].join('\n')
+  const ordinary = [line({ node: 'max-fallback', at: 'unit:core', account: 'max', kind: 'exit', reason: 'no JSON object' }), line({ node: 'unit:core', event: 'error', error: 'tests for the login form fail' }),
+    line({ node: 'max-fallback', at: 'unit:auth', account: 'max', kind: 'exit', reason: 'max failed at unit:auth (exit 0): Done. Requests now get 401 Unauthorized; failed to authenticate users are sent to /login.' }), 'not json'].join('\n')
   assert.equal(B.signedOutIn(ordinary), null)
   assert.equal(B.signedOutIn(''), null)
 })
