@@ -8,7 +8,8 @@ import { readJson, readText } from './util.mjs'
 // (building, tests), a mid plan runs its main model on heavy roles, and light roles (outsider,
 // learner) get the cheaper everyday model, so premium usage goes where it matters. An account close
 // to its usage limit steps down one rung; a model the login turned down is skipped. The crew moves a
-// Claude account's integration review from the top model to the main one (src/crew.mjs pickModel).
+// Claude account's integration review, split and replan from the top model to the main one
+// (src/crew.mjs pickModel).
 
 const JUDGMENT = new Set(['architect', 'reviewer', 'improver'])
 const LIGHT = new Set(['outsider', 'learner'])

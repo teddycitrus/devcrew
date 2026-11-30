@@ -321,4 +321,12 @@ test('a Claude account runs the integration review on its main model, unless a m
   const pinned = { ...r, accounts: [A.normalize({ id: 'max', provider: 'claude', plan: 'max', models: { reviewer: ladder.top } })] }
   await createCrew({ roster: pinned, raw }).ask({ node: 'review', stageDir: home, cwd: home, prompt: 'p' })
   assert.equal(models['max:review'], ladder.top, 'a model pinned for the reviewer wins')
+
+  // Split and replan cut a written spec into units, so they take the main model too; the spec does not.
+  for (const node of ['split', 'replan']) await crew.ask({ node, stageDir: home, cwd: home, prompt: 'p' })
+  assert.equal(models['max:split'], ladder.main)
+  assert.equal(models['max:replan'], ladder.main)
+  const architectPinned = { ...r, accounts: [A.normalize({ id: 'max', provider: 'claude', plan: 'max', models: { architect: ladder.top } })] }
+  await createCrew({ roster: architectPinned, raw }).ask({ node: 'split', stageDir: home, cwd: home, prompt: 'p' })
+  assert.equal(models['max:split'], ladder.top, 'a model pinned for the architect wins')
 })
