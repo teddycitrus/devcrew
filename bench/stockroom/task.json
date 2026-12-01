@@ -1,0 +1,13 @@
+{
+  "id": "stockroom",
+  "group": "seeded-symptom",
+  "split": "search",
+  "budgetUsd": 8,
+  "brief": "This repository is an existing Python stock-keeping CLI for a warehouse (read README.md and the stockroom package first). Warehouse staff report three problems. After a stocktake, the on-hand numbers sometimes disagree with the shelves, mostly at sites whose scanners record local time. Orders get refused for insufficient stock on products that the report shows as available. And when customers return part of a shipment of a product sold in packs, the stock comes out wrong. README.md describes how the tool must behave. Find the causes of these problems and fix them wherever they affect the tool's results, without changing the journal format, the commands, the output formats or the exit codes; behavior README.md describes that already works must keep working. Add regression tests to the existing suite. Standard library only.",
+  "checks": [
+    { "name": "stockroom documented behavior still works", "command": "python hidden_test_stockroom.py basics" },
+    { "name": "stockroom time order across offsets", "command": "python hidden_test_stockroom.py order" },
+    { "name": "stockroom reservation expiry", "command": "python hidden_test_stockroom.py reservations" },
+    { "name": "stockroom returns in their own unit", "command": "python hidden_test_stockroom.py returns" }
+  ]
+}
