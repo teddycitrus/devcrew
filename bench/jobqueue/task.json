@@ -1,0 +1,14 @@
+{
+  "id": "jobqueue",
+  "group": "seeded-async",
+  "split": "search",
+  "budgetUsd": 8,
+  "brief": "This repository is an existing Node.js job queue (read README.md and src/queue.js first). Add four features without changing what already works, document them in README.md, and test them through the injected clock. 1. Retries: add(fn, { retries, backoffMs }), defaults 0 and 100. When an attempt throws or rejects and retries remain, the job tries again backoffMs * 2^(n-1) milliseconds after the failure on the queue's clock, where n is the retry number (1 for the first retry). While it waits it is not running and holds no concurrency slot. Once the wait is over it starts again as soon as a slot is free and the rate limit allows, ahead of every job that has not started yet. The promise settles only with the final outcome: the value of the first attempt that succeeds, or the error of the last attempt. 2. Keys: add(fn, { key }). Jobs with the same key never overlap, and each starts only after the job added before it with that key has settled for good, retries and their waits included. A job held back by its key does not hold back later jobs with another key or none: the queue starts the earliest-added job that may start. 3. Rate limit: createQueue({ perSecond }). At most perSecond attempts, retries included, start in any 1000 ms of the clock: an attempt may start at time t only if fewer than perSecond attempts started after t - 1000. When the limit is what holds the next attempt back, the queue starts it at the first moment the limit allows, waiting with the clock's setTimeout. perSecond, when given, must be a positive integer, or createQueue throws a RangeError; without it there is no limit. 4. queue.onIdle() returns a promise that resolves once no job is waiting to start, running or waiting to retry, and resolves without waiting if the queue is idle already; a job that failed for good still counts as settled. queue.size counts jobs and retries waiting to start (not those still in a retry wait); queue.running counts attempts in progress. Keep CommonJS and no dependencies.",
+  "checks": [
+    { "name": "jobqueue existing behavior", "command": "node hidden_test_jobqueue.js basics" },
+    { "name": "jobqueue retries and backoff", "command": "node hidden_test_jobqueue.js retries" },
+    { "name": "jobqueue keys", "command": "node hidden_test_jobqueue.js keys" },
+    { "name": "jobqueue rate limit", "command": "node hidden_test_jobqueue.js rate" },
+    { "name": "jobqueue idle", "command": "node hidden_test_jobqueue.js idle" }
+  ]
+}

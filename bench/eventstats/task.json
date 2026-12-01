@@ -1,0 +1,12 @@
+{
+  "id": "eventstats",
+  "group": "seeded-perf",
+  "split": "heldout",
+  "budgetUsd": 8,
+  "brief": "This repository is an existing Python CLI that prints statistics from request logs (read README.md and stats.py first). On real exports it is far too slow: both commands must finish a 400,000-line file from 20,000 users in under 10 seconds on an ordinary laptop. Make them fast. Its output is consumed by other scripts, so for every file the current version accepts, the new version must print exactly what the current one prints, to stdout and stderr, with the same exit code; treat the current code's behavior as the specification, including the odd cases. Also add an optional --since TS argument after the file (python stats.py summary <file> --since TS): TS is a Unix time in whole seconds, requests before TS are left out of the statistics and are not counted as skipped, and a missing or malformed TS is bad usage, which exits 2 and prints usage: stats.py summary|sessions <file> [--since TS] to stderr. Update README.md and the existing tests. Standard library only.",
+  "checks": [
+    { "name": "eventstats output unchanged", "command": "python hidden_test_eventstats.py regression" },
+    { "name": "eventstats fast on large files", "command": "python hidden_test_eventstats.py scale" },
+    { "name": "eventstats since filter", "command": "python hidden_test_eventstats.py since" }
+  ]
+}
