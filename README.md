@@ -925,7 +925,9 @@ Access maps onto each provider:
 | none | `--sandbox read-only` | `--tools ""` | `--permission-mode auto` | `args.none` |
 | web | `--sandbox read-only` | `--tools WebSearch,WebFetch` | `--permission-mode auto` | `args.web` |
 | read | `--sandbox read-only` | `--tools Read,Glob,Grep` | `--permission-mode auto` | `args.read` |
-| write | `--sandbox workspace-write` | all tools, `--permission-mode acceptEdits`, allow and deny rules from the checks | `--permission-mode smart` | `args.write` |
+| write | `--sandbox workspace-write` | `--tools Read,Glob,Grep,Edit,Write,Bash` (plus PowerShell on Windows) for tests, units and review, all tools for the improver; `--permission-mode acceptEdits`, allow and deny rules from the checks | `--permission-mode smart` | `args.write` |
+
+The short write list is from campaign evo-20261202-081425-3761: the CLI's default set (subagent, skill, scheduling, workflow and web tools with their listings) made every writing session open at about 37k tokens, and the short list opens at about 16k. It passed all 13 search tasks at 0.81 of the starting harness's cost, cheaper on 12.
 
 ### Environment variables
 
