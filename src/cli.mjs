@@ -8,7 +8,7 @@ import { spendReport } from './spend.mjs'
 import { loadRoster, describeRoster, refreshCodexWindows, loadUsage, detectAccounts, mergeDetected, accountsFile, MAX_ACCOUNTS, defaultSpec, setEnabled, keepOnly, setOrder } from './accounts.mjs'
 import { measuredStrengths } from './measure.mjs'
 import { isWindows, readJson, say, writeJson } from './util.mjs'
-import { startCampaign, resumeCampaign, campaigns, loadCampaign, promote, dropCampaign, reportMarkdown, DEFAULTS as EVOLVE, REPO_ROOT } from './evolve.mjs'
+import { startCampaign, resumeCampaign, waitAndResume, campaigns, loadCampaign, promote, dropCampaign, reportMarkdown, DEFAULTS as EVOLVE, REPO_ROOT } from './evolve.mjs'
 import { loadTasks, runTask } from './bench.mjs'
 import { keepAwake } from './awake.mjs'
 
@@ -45,8 +45,12 @@ devcrew budget clear <key> [--folder <dir>]
                                        claudeUsd, codexTokens, usd, tokens, usagePercent, usagePoints.
 devcrew evolve [--generations <n>] [--budget-usd <n>] [--tier overlay|code] [--mode lite|balanced|heavy]
                [--minibatch <n>] [--repeats <n>] [--tasks <dir>] [--accounts <id,id>] [--promote]
-                                       Improve devcrew's own harness against the benchmark.
-devcrew evolve resume <campaign>       Continue a paused or interrupted campaign.
+               [--wait-hours <n>]
+                                       Improve devcrew's own harness against the benchmark. With
+                                       --wait-hours, a pause for a usage window that resets within
+                                       that many hours waits for the reset and goes on.
+devcrew evolve resume <campaign> [--wait-hours <n>]
+                                       Continue a paused or interrupted campaign.
 devcrew evolve status [<campaign>]     List campaigns, or show one campaign's report.
 devcrew evolve promote <campaign> [<candidate>]
                                        Apply the best (or a named) candidate to devcrew.
@@ -80,6 +84,7 @@ function parse(argv) {
     else if (a === '--split') out.split = argv[++i]
     else if (a === '--task') out.task = argv[++i]
     else if (a === '--seed') out.seed = Number(argv[++i])
+    else if (a === '--wait-hours') out.waitHours = Number(argv[++i])
     else if (a === '-h' || a === '--help') out.help = true
     else out._.push(a)
   }
@@ -214,7 +219,8 @@ Saved ${merged.accounts.length} account(s) to ${file}.
 }
 
 async function evolve([sub, id, candidate], args) {
-  if (sub === 'resume') return resumeCampaign(id ?? needId())
+  const waiting = state => (args.waitHours > 0 ? waitAndResume(state, { waitHours: args.waitHours }) : state)
+  if (sub === 'resume') return waiting(await resumeCampaign(id ?? needId()))
   if (sub === 'promote') return promote(id ?? needId(), candidate)
   if (sub === 'drop') return dropCampaign(id ?? needId())
   if (sub === 'status') {
@@ -228,10 +234,10 @@ async function evolve([sub, id, candidate], args) {
   }
   if (sub) throw new Error(`Unknown evolve command ${sub}. See devcrew -h.`)
   function needId() { throw new Error('Name the campaign. See devcrew evolve status.') }
-  return startCampaign({
+  return waiting(await startCampaign({
     generations: args.generations, budgetUsd: args.budgetUsd, codexTokens: args.budgetTokens, tier: args.tier, mode: args.mode,
     minibatch: args.minibatch, repeats: args.repeats, tasks: args.tasks, promote: args.promote, seed: args.seed, accounts: args.accounts,
-  })
+  }))
 }
 
 async function bench(args) {

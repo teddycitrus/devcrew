@@ -844,6 +844,7 @@ roman (search)...
 | `--accounts` (`-Accounts`) | your `roles.builder` list, else every enabled account | Accounts benchmark runs may use, comma-separated. Builders get the whole list, every other role its first account, so a campaign does not spend your test, review and outsider accounts |
 | `--seed` | 1 | Seed for parent selection |
 | `--promote` (`-Promote`) | off | Promote the pick when it qualifies |
+| `--wait-hours` | off | When a usage window pauses the campaign and resets within this many hours, wait for the reset and go on, so a campaign runs unattended through 5-hour windows. A lost login or a later reset (a weekly window, an account's `maxUsagePercent`) stays a pause. Also on `evolve resume` |
 
 Flags without a PowerShell name pass through `dc` as written: `dc evolve -Generations 6 --minibatch 3 --repeats 2 -Accounts max,devin`.
 

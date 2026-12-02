@@ -606,3 +606,39 @@ test('runs of one task merge by majority and mean, and a named task needs two ru
   assert.equal(E.targetedWin(named(res(3, 2, 1.1)), res(5, 2), tasks, E.DEFAULTS), false, 'the rest got dearer')
   assert.equal(E.targetedWin(res(3, 2), res(5, 2), tasks, E.DEFAULTS), false, 'nothing named')
 })
+
+test('a campaign paused on a usage window waits for the reset and resumes, but not past its wait or for a lost login', async () => {
+  const t0 = new Date('2026-12-02T10:00:00Z')
+  const at = h => new Date(t0.getTime() + h * 36e5).toISOString()
+  const max = { id: 'max', provider: 'claude' }
+  // Nearly out of the 5-hour window, weekly fine: free when the 5-hour window resets.
+  const fiveHour = { max: { windows: { five_hour: { used: 0.98, resetsAt: at(2) }, seven_day: { used: 0.5, resetsAt: at(90) } } } }
+  assert.equal(E.usageReturnsAt({ usage: fiveHour, accounts: [max], now: t0 }).toISOString(), at(2))
+  // An account's own ceiling counts, and a remembered limit later than the window wins.
+  const capped = { max: { limitedUntil: at(3), windows: { seven_day: { used: 0.86, resetsAt: at(90) } } } }
+  assert.equal(E.usageReturnsAt({ usage: capped, accounts: [{ ...max, maxUsagePercent: 85 }], now: t0 }).toISOString(), at(90))
+  assert.equal(E.usageReturnsAt({ usage: capped, accounts: [max], now: t0 }).toISOString(), at(3))
+  assert.equal(E.usageReturnsAt({ usage: { max: { windows: { five_hour: { used: 0.4, resetsAt: at(1) } } } }, accounts: [max], now: t0 }), null)
+
+  let clock = t0.getTime()
+  const slept = []
+  const resumed = []
+  const deps = (usage, after) => ({
+    waitHours: 6, now: () => new Date(clock), sleep: async ms => { slept.push(ms); clock += ms }, say: () => {},
+    usage: () => usage, accounts: () => [max], resume: async id => { resumed.push(id); return after() },
+  })
+  const paused = { id: 'evo-x', status: 'paused', paused: 'The benchmark run of calc paused. max is nearly out of usage', opts: {} }
+  let out = await E.waitAndResume(paused, deps(fiveHour, () => ({ id: 'evo-x', status: 'finished' })))
+  assert.equal(out.status, 'finished')
+  assert.deepEqual(resumed, ['evo-x'])
+  assert.ok(clock >= new Date(at(2)).getTime(), 'resumed only after the reset')
+  assert.ok(slept.every(ms => ms <= 60000), 'waits in short steps against the wall clock')
+
+  clock = t0.getTime(); resumed.length = 0
+  const weekly = { max: { windows: { seven_day: { used: 0.99, resetsAt: at(90) } } } }
+  out = await E.waitAndResume(paused, deps(weekly, () => assert.fail('must not resume')))
+  assert.equal(out.status, 'paused', 'a weekly reset is past the wait')
+  out = await E.waitAndResume({ ...paused, paused: 'max is signed out at spec' }, deps(fiveHour, () => assert.fail('must not resume')))
+  assert.equal(out.status, 'paused')
+  assert.equal(clock, t0.getTime())
+})

@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { loadConfig } from './config.mjs'
-import { loadRoster } from './accounts.mjs'
+import { loadRoster, loadUsage, NEARLY_OUT } from './accounts.mjs'
 import { createCrew } from './crew.mjs'
 import { Trace, makeAgents, runProcess, resolveCli } from './harness.mjs'
 import { loadOverlay, TUNABLE, STEERABLE } from './overlay.mjs'
@@ -953,6 +953,49 @@ export async function resumeCampaign(id, deps) {
   state.status = 'running'
   delete state.paused
   return runCampaign(state, deps)
+}
+
+// When the accounts a paused campaign runs on should have usage again: per account, the latest of its
+// remembered limit and the reset of every window at or past the level that takes it out of a benchmark
+// run (nearly out, or its own maxUsagePercent). null when nothing known holds them, a signed-out login
+// for one, since waiting will not help.
+export function usageReturnsAt({ usage, accounts, now = new Date() }) {
+  let latest = null
+  for (const a of accounts) {
+    const u = usage?.[a.id] ?? {}
+    const times = []
+    if (u.limitedUntil && new Date(u.limitedUntil) > now) times.push(new Date(u.limitedUntil).getTime())
+    const at = Math.min(NEARLY_OUT, Number.isFinite(a.maxUsagePercent) ? a.maxUsagePercent / 100 : 1)
+    for (const [name, w] of Object.entries(u.windows ?? {})) {
+      if (/overage/.test(name) || !Number.isFinite(w?.used) || !w.resetsAt) continue
+      const r = new Date(w.resetsAt)
+      if (r > now && w.used >= at) times.push(r.getTime())
+    }
+    if (times.length && (!latest || Math.max(...times) > latest)) latest = Math.max(...times)
+  }
+  return latest ? new Date(latest) : null
+}
+
+// --wait-hours: a campaign paused on a usage window sleeps until the window resets and goes on, so it
+// can run unattended through the 5-hour windows. A pause nothing known will lift, or one that lifts
+// later than the wait allows (a weekly window, say), stays a pause.
+export async function waitAndResume(state, {
+  waitHours, now = () => new Date(), sleep = ms => new Promise(r => setTimeout(r, ms)), resume = id => resumeCampaign(id),
+  usage = loadUsage, accounts = () => evalRoster(loadRoster({}), state.opts?.accounts).accounts, say = print,
+} = {}) {
+  for (let round = 0; state?.status === 'paused' && round < 50; round++) {
+    if (/signed out/i.test(state.paused ?? '')) { say('A login is signed out, so the campaign stays paused until you sign in again.'); return state }
+    const at = usageReturnsAt({ usage: usage(), accounts: accounts(), now: now() })
+    if (!at) { say('No known usage reset lifts this pause, so the campaign stays paused.'); return state }
+    // A couple of minutes past the reset, so the provider has rolled the window over.
+    const end = at.getTime() + 2 * 60000
+    if (end - now().getTime() > waitHours * 36e5) { say(`Usage returns about ${at.toLocaleString()}, past the ${waitHours}-hour wait, so the campaign stays paused.`); return state }
+    say(`Waiting until about ${new Date(end).toLocaleString()} for usage to reset, then resuming ${state.id}.`)
+    // Steps against the wall clock, so time the machine spends asleep counts toward the wait.
+    while (now().getTime() < end) await sleep(Math.min(60000, end - now().getTime()))
+    state = await resume(state.id)
+  }
+  return state
 }
 
 export function campaigns() {
