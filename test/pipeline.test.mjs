@@ -33,7 +33,7 @@ const CLI_STRICT = "const { double } = require('./double.js')\nconst n = Number(
 
 // opts: brokenTest, doubleWrongTimes, strayEdit, reviewFindsOnce, crashReview, cost, gaps, limitCli,
 // limitUnitReview, cliBreaksOnCorrection, doubleAlwaysWrong, reviewFindsTestGap, reviewFindsNew, limitFix,
-// ownsTestConfig, missingDep, unitFixture, codexLimitFrom, proLimitFrom, hardFinding, foreignTest
+// ownsTestConfig, missingDep, unitFixture, codexLimitFrom, proLimitFrom, hardFinding, foreignTest, missingEdge
 function fakeAgents(calls, opts = {}) {
   const count = {}
   const n = key => (count[key] = (count[key] ?? 0) + 1)
@@ -67,7 +67,12 @@ function fakeAgents(calls, opts = {}) {
       if (node === 'split') {
         const bad = n('split') === 1
         return codexOut({
-          units: [
+          units: opts.missingEdge && !bad ? [
+            // The splitter forgot that the cli needs double: they run in parallel, the cli first.
+            unit('cli', { lane: 'wide', lens: 'command line contract' }),
+            unit('double', { lens: 'arithmetic' }),
+            unit('migrate', { lane: 'hard', lens: 'data', owns: ['db/schema.sql'], checks: [{ name: 'm', command: 'exit 1' }] }),
+          ] : [
             unit('double', { lens: 'arithmetic' }),
             unit('cli', { lane: 'wide', lens: 'command line contract', ...(opts.ownsTestConfig ? { owns: ['src/cli.js', 'requirements-test.txt'] } : opts.unitFixture ? { owns: ['src/cli.js', 'test/fixtures/input.json'] } : {}), depends_on: [{ unit: 'double', consumes: bad ? '' : 'double(n) exported from src/double.js' }] }),
             unit('migrate', { lane: 'hard', lens: 'data', owns: ['db/schema.sql'], checks: [{ name: 'm', command: 'exit 1' }] }),
@@ -195,7 +200,8 @@ function fakeAgents(calls, opts = {}) {
         if (opts.strayEdit && k === 1) write(cwd, 'README.md', 'stray edit outside scope\n')
         if (opts.strayEdit && k === 2) fs.rmSync(path.join(cwd, 'README.md'), { force: true })
         write(cwd, 'src/cli.js', opts.cliBreaksOnCorrection && k > 1 ? 'syntax error here(\n' : opts.reviewFindsOnce && k < 3 ? CLI_PLAIN : CLI_STRICT)
-        return claudeOut({ summary: 'cli', handoff: 'src/cli.js', check_dispute: '' }, `sess-cli-${k}`)
+        const dispute = opts.missingEdge ? 'test/cli.test.js fails because src/double.js is missing here; the double unit writes it' : ''
+        return claudeOut({ summary: 'cli', handoff: 'src/cli.js', check_dispute: dispute }, `sess-cli-${k}`)
       }
       if (node.startsWith('unit:fix-')) {
         if (opts.limitFix) throw new AgentError('Max hit its usage limit: You have hit your usage limit.', cwd, { costUsd: 0.02, limited: true })
@@ -243,6 +249,23 @@ const pausingProject = () => {
   for (const a of [['init', '-q'], ['add', '-A'], ['commit', '-q', '-m', 'config']]) execFileSync('git', a, { cwd: project })
   return project
 }
+
+test('a unit held for a check that needed a parallel unit\'s work merges once that unit has', { timeout: 300000 }, async () => {
+  const project = freshProject()
+  const calls = []
+  const agents = fakeAgents(calls, { missingEdge: true })
+  const state = await newRun({ project, brief: 'Build a doubling CLI', agents })
+  const trace = fs.readFileSync(path.join(home, 'runs', state.runId, 'trace.jsonl'), 'utf8')
+  assert.match(trace, /"node":"graph:cli","status":"held","reason":"[^"]*disputes a check/)
+  assert.match(trace, /"node":"recheck:cli","decision":"merge"/)
+  assert.equal(state.units.double.status, 'merged')
+  assert.equal(state.units.cli.status, 'merged')
+  assert.match(state.units.cli.reason, /Held for a disputed check, then merged/)
+  assert.ok(calls.includes('codex:unit-review:cli'), 'the wide cli unit is reviewed before it stays merged')
+  assert.ok(!calls.some(c => /unit:fix-/.test(c)), 'no fix unit rebuilds the held work')
+  assert.equal(state.review, 'pass')
+  assert.match(gitIn(project)('show', `${state.branch}:src/cli.js`), /usage: cli <int>/)
+})
 
 test('a unit test that needs a file a later unit writes goes back to the test writer before work starts', { timeout: 300000 }, async () => {
   const project = freshProject()

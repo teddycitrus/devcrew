@@ -542,7 +542,7 @@ async function execute({ state, agents: injected, interactive, ask }) {
           return { status: 'held', reason: verdict.reason, infra: Boolean(verdict.infra) }
         }
         if (out.answer.check_dispute?.trim() && n >= 2) {
-          return { status: 'held', reason: `Max disputes a check: ${out.answer.check_dispute}` }
+          return { status: 'held', reason: `${out.accountLabel ?? 'The builder'} disputes a check: ${out.answer.check_dispute}` }
         }
         const env = envelope({
           unit: u.id, reason: verdict.reason, evidence: verdict.evidence,
@@ -634,10 +634,9 @@ async function execute({ state, agents: injected, interactive, ask }) {
     }
 
     say(`${builders.map(a => a.label).join(', ') || 'No account'} ${builders.length > 1 ? 'are' : 'is'} building. Units with no edge between them run in parallel.`)
-    const initial = Object.fromEntries(Object.entries(state.units).map(([id, u]) => [id, u.status]))
-    await schedule(state.graph ?? plan.units, runUnit, {
+    const runGraph = () => schedule(state.graph ?? plan.units, runUnit, {
       concurrency: cfg.maxParallel,
-      initial,
+      initial: Object.fromEntries(Object.entries(state.units).map(([id, u]) => [id, u.status])),
       canStart: () => {
         if (state.paused) return 'paused by a usage limit'
         const b = budgetNow()
@@ -655,6 +654,62 @@ async function execute({ state, agents: injected, interactive, ask }) {
         }
       },
     })
+
+    // A unit held because it disputes a check was often judged on work other units had not merged
+    // yet (run 20261130-170050-8311 held a finished queue unit for the README unit's tests, then paid
+    // a fix unit to rebuild it). Once the graph is done, its branch is tried on the integrated build:
+    // it stays merged only if its diff is in scope, every one of its checks is green there, and the
+    // lane's gate passes on that evidence (a wide unit is reviewed). Units it blocked then run.
+    const recoverDisputed = async () => {
+      const recovered = []
+      const fenced = [...protectedFiles, ...known.filter(k => k.lane === 'hard').flatMap(k => k.owns ?? [])]
+      for (const u of known) {
+        const rec = state.units[u.id]
+        const st = unitState[u.id]
+        if (rec?.status !== 'held' || u.lane === 'hard' || rec.recheckedOnIntegration || !/disputes a check/.test(rec.reason ?? '')) continue
+        if (!st?.branch || !st.wt || !fs.existsSync(st.wt) || state.paused || budgetNow().over) continue
+        rec.recheckedOnIntegration = true
+        save()
+        const scope = await scopeCheck(st.wt, st.base, u.owns, fenced)
+        if (scope.violations.length) continue
+        const head = await git(integ, 'rev-parse', 'HEAD')
+        if (!(await mergeUnit(u, st)).ok) continue
+        const checks = await runChecks(integ, u.checks, checkOpts)
+        // Judged as one attempt on this evidence: the earlier attempts' failures were the disputed check.
+        const lines = diffLines(await git(st.wt, 'diff', '--numstat', st.base, 'HEAD'))
+        const trajectory = summarize([{ green: checks.every(c => c.ok), diffLines: lines, outside: 0 }], { maxDiffLines: cfg.maxDiffLines })
+        const evidence = { lane: u.lane, checks, scope, trajectory, rollbackRate: rollbackRateFor(u, rollbackStats).rate }
+        let verdict = gate(evidence)
+        if (verdict.decision === 'review') {
+          try {
+            const diff = tail(await git(integ, 'diff', head, 'HEAD'), 60000)
+            const r = await node(`recheck-${u.id}-review`, dir => call({
+              node: `unit-review:${u.id}`, stageDir: dir, cwd: integ,
+              prompt: P.unitReview({ unit: u, diff, checks }),
+              schema: S.UNIT_REVIEW, effort: cfg.effort.unitReview, avoid: [st.account].filter(Boolean),
+            }), { cache: false })
+            verdict = gate({ ...evidence, review: r.answer })
+          } catch (err) {
+            if (err.limited) pause(err)
+            verdict = { decision: 'hold', reason: err.message }
+          }
+        }
+        trace.log({ node: `recheck:${u.id}`, decision: verdict.decision, checks: checks.map(c => ({ command: c.command, ok: c.ok })) })
+        if (verdict.decision === 'merge') {
+          Object.assign(rec, { status: 'merged', reason: `Held for a disputed check, then merged once the rest of the graph had: on the integrated build every check is green. ${verdict.reason}` })
+          state.handoffs[u.id] ??= ''
+          say(`  ${u.id}: merged on the integrated build. Its checks are green there.`)
+          recovered.push(u.id)
+        } else {
+          await git(integ, 'reset', '-q', '--hard', head)
+          say(`  ${u.id}: still held. On the integrated build: ${verdict.reason ?? 'not green'}.`)
+        }
+        save()
+      }
+      return recovered
+    }
+    await runGraph()
+    while (!state.paused && (await recoverDisputed()).length) await runGraph()
 
     stopIfPaused()
 
