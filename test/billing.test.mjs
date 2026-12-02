@@ -76,3 +76,15 @@ test('a Claude call that starts billing paid extra usage is stopped at once, and
     delete process.env.FAKE_EXTRA_USAGE
   }
 })
+
+test('extra usage is read from isUsingOverage or an overage-limit event, with the plan window as the reset', async () => {
+  const { claudeOverage, USING_EXTRA } = await import('../src/limits.mjs')
+  const ev = info => JSON.stringify({ type: 'rate_limit_event', rate_limit_info: info })
+  const plan = ev({ status: 'allowed_warning', resetsAt: 1796000000, rateLimitType: 'seven_day', utilization: 0.8, overageStatus: 'allowed', isUsingOverage: false, overageEnabled: true })
+  assert.deepEqual(claudeOverage(plan), { enabled: true, using: false, resetsAt: new Date(1796000000e3).toISOString() })
+  assert.equal(USING_EXTRA.test(plan), false, 'extra usage turned on but unused is not a stop')
+  const typed = ev({ status: 'allowed', resetsAt: 1798000000, rateLimitType: 'overage', utilization: 0.01 })
+  assert.equal(USING_EXTRA.test(typed), true)
+  assert.deepEqual(claudeOverage(`${plan}\n${typed}`), { enabled: true, using: true, resetsAt: new Date(1796000000e3).toISOString() }, 'the billing period reset is not the plan window')
+  assert.equal(claudeOverage('{"type":"result"}'), null)
+})

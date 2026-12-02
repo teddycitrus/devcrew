@@ -41,16 +41,22 @@ export function codexWindows(rateLimits) {
 
 // Whether the Claude login has paid extra usage turned on, and whether this call is drawing on it.
 // Past a plan's window, a login with extra usage keeps answering and bills the card on file instead of
-// stopping, so devcrew watches for it. resetsAt is when the exhausted plan window resets.
-export const USING_EXTRA = /"isUsingOverage"\s*:\s*true/
+// stopping, so devcrew watches for it: isUsingOverage, or an event about the overage limit itself. resetsAt
+// is when the exhausted plan window resets; an overage event's own reset is the billing period's.
+export const USING_EXTRA = /"isUsingOverage"\s*:\s*true|"rateLimitType"\s*:\s*"overage"/
 export function claudeOverage(streamText) {
   let out = null
   for (const line of String(streamText ?? '').split(/\r?\n/)) {
     if (!line.includes('rate_limit_event')) continue
     let info
     try { info = JSON.parse(line)?.rate_limit_info } catch { continue }
-    if (!info || (info.overageEnabled == null && info.isUsingOverage == null)) continue
-    out = { enabled: Boolean(info.overageEnabled), using: info.isUsingOverage === true || Boolean(out?.using), resetsAt: iso(info.resetsAt) ?? out?.resetsAt ?? null }
+    if (!info || (info.overageEnabled == null && info.isUsingOverage == null && info.rateLimitType !== 'overage')) continue
+    const overageEvent = info.rateLimitType === 'overage'
+    out = {
+      enabled: Boolean(info.overageEnabled) || overageEvent || Boolean(out?.enabled),
+      using: info.isUsingOverage === true || overageEvent || Boolean(out?.using),
+      resetsAt: (overageEvent ? null : iso(info.resetsAt)) ?? out?.resetsAt ?? null,
+    }
   }
   return out
 }
