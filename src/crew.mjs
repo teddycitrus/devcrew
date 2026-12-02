@@ -3,8 +3,18 @@ import { modelFor, ladderFor, usedShare } from './models.mjs'
 import { measuredStrengths } from './measure.mjs'
 import { windowRise } from './budget.mjs'
 import { allowRules, denyRules } from './checks.mjs'
+import { isWindows } from './util.mjs'
 
 export { NODE_ROLES }
+
+// The built-in tools a writing run node gets (tests and their repairs, units, the integration review).
+// The CLI's full default set also loads the subagent, skill, scheduling, workflow and web tools with
+// their listings, which node-rules.md rules out and no run node calls. That is about 20,000 tokens in
+// every such session: it opens at about 37,000 tokens with the default set and about 17,000 with this
+// list, and the opening is written to the cache again whenever the session's prefix is not warm, which
+// is every session of a run started more than an hour after the last. The improver keeps the default set.
+const WRITE_TOOLS = ['Read', 'Glob', 'Grep', 'Edit', 'Write', 'Bash', ...(isWindows ? ['PowerShell'] : [])].join(',')
+const RUN_WRITERS = new Set(['tests', 'tests-fix', 'tests-revise', 'unit', 'review'])
 
 // The crew turns a role request into a call on one account. It picks the best account for the role
 // that still has usage, spreads builders across accounts, keeps a unit on the account that started
@@ -179,7 +189,7 @@ export function createCrew({ roster, raw, cfg = {}, trace, say = () => {}, now =
       const allowed = access === 'write' ? allowRules(req.checks ?? []) : []
       return {
         ...base, configDir: acct.configDir, resume: resumable ? req.resume : undefined,
-        tools: { none: '', web: 'WebSearch,WebFetch', read: 'Read,Glob,Grep', write: undefined }[access],
+        tools: { none: '', web: 'WebSearch,WebFetch', read: 'Read,Glob,Grep', write: RUN_WRITERS.has(kindOf(req.node)) ? WRITE_TOOLS : undefined }[access],
         permissionMode: access === 'write' ? 'acceptEdits' : undefined,
         allowedTools: allowed, disallowedTools: denyRules(allowed),
       }
