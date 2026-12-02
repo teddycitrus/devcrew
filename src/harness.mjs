@@ -271,6 +271,9 @@ export function makeAgents({ cfg, trace }) {
     if (cfg.globalInstructions !== 'keep') {
       // Hides every CLAUDE.md, the project's too, so nodeRules passes the project's back in.
       env.CLAUDE_CODE_DISABLE_CLAUDE_MDS = '1'
+      // Personal skills and commands too: their listing is about 5k tokens of every session's opening,
+      // and a node has no use for them.
+      args.push('--disable-slash-commands')
       const rulesFile = path.join(stageDir, 'rules.md')
       writeText(rulesFile, nodeRules(cwd))
       args.push('--append-system-prompt-file', rulesFile)

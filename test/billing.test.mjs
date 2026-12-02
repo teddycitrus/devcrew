@@ -12,6 +12,7 @@ const fake = `const fs = require('fs'), path = require('path')
 const name = path.basename(process.argv[1]).replace(/\\.js$/, '')
 const keys = Object.keys(process.env).filter(k => /KEY|TOKEN|SHELL_NOTE/i.test(k)).map(k => k.toUpperCase()).sort()
 fs.writeFileSync(path.join(${JSON.stringify(seen)}, name + '.json'), JSON.stringify(keys))
+fs.writeFileSync(path.join(${JSON.stringify(seen)}, name + '-args.json'), JSON.stringify(process.argv.slice(2)))
 if (process.env.FAKE_EXTRA_USAGE === '1') {
   const info = (using, utilization) => ({ status: 'allowed', resetsAt: Math.floor(Date.now() / 1000) + 7200, rateLimitType: 'seven_day', utilization, overageStatus: 'allowed', isUsingOverage: using, overageEnabled: true })
   console.log(JSON.stringify({ type: 'rate_limit_event', rate_limit_info: info(false, 0.99) }))
@@ -87,4 +88,16 @@ test('extra usage is read from isUsingOverage or an overage-limit event, with th
   assert.equal(USING_EXTRA.test(typed), true)
   assert.deepEqual(claudeOverage(`${plan}\n${typed}`), { enabled: true, using: true, resetsAt: new Date(1796000000e3).toISOString() }, 'the billing period reset is not the plan window')
   assert.equal(claudeOverage('{"type":"result"}'), null)
+})
+
+test('Claude nodes run without personal skills and commands unless global instructions are kept', async () => {
+  const { makeAgents, Trace } = await import('../src/harness.mjs')
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), 'devcrew-work-'))
+  const argsOf = async cfg => {
+    const stage = fs.mkdtempSync(path.join(work, 's-'))
+    await makeAgents({ cfg, trace: new Trace(work) }).claude({ node: 'unit:a', stageDir: stage, account: 'max', cwd: work, prompt: 'hi' })
+    return JSON.parse(fs.readFileSync(path.join(seen, 'claude-args.json'), 'utf8'))
+  }
+  assert.ok((await argsOf({})).includes('--disable-slash-commands'))
+  assert.ok(!(await argsOf({ globalInstructions: 'keep' })).includes('--disable-slash-commands'))
 })
