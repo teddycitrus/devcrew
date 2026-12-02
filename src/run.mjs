@@ -3,7 +3,7 @@ import path from 'node:path'
 import * as P from './prompts.mjs'
 import * as S from './schemas.mjs'
 import { loadConfig } from './config.mjs'
-import { validatePlan, schedule } from './graph.mjs'
+import { validatePlan, schedule, foreignReferences } from './graph.mjs'
 import { matches } from './glob.mjs'
 import { gate, envelope } from './gate.mjs'
 import { runChecks, scopeCheck, commitMessage, classifyRed, TEST_FILE } from './checks.mjs'
@@ -379,6 +379,11 @@ async function execute({ state, agents: injected, interactive, ask }) {
           if (verdict.wrong) problems.push({ unit: u.id, command: c.command, why: verdict.why, output: tail(c.output, 600) })
         }
       }
+      // A unit's test that needs a file only a later or parallel unit writes is red for the right
+      // reason now and stays red after the unit's own work, so it would hold that unit.
+      const inRepo = f => fs.existsSync(path.join(integ, f))
+      const contents = Object.fromEntries(protectedFiles.filter(inRepo).map(f => [f, readText(path.join(integ, f))]))
+      problems.push(...foreignReferences(plan.units, { testFiles: protectedFiles, contents, exists: inRepo }))
       trace.log({ node: `precheck-${fix + 1}`, problems: problems.map(p => `${p.command}: ${p.why}`) })
       state.testProblems = problems
       save()

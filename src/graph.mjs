@@ -24,6 +24,91 @@ export function ancestorsOf(units) {
   return memo
 }
 
+// Which test files a check command runs. A runner given no test file runs the whole suite.
+const RUNNER = /^\s*(?:(?:npm|pnpm|yarn)\s+(?:run\s+)?test\b|npx\s+(?:jest|vitest|mocha)\b|node\s+--test\b|(?:python3?|py)\s+-m\s+(?:unittest|pytest)\b|pytest\b|go\s+test\b|cargo\s+test\b)/i
+const FILTER = /\s(?:-k|-t|--grep|--test-name-pattern|-p|--pattern)\b/i
+const slash = p => String(p).replace(/\\/g, '/').replace(/^\.\//, '')
+const escape = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+
+export function namesFile(command, file) {
+  const f = slash(file)
+  const base = f.split('/').pop()
+  const forms = [f, base, f.replace(/\.py$/, '').replace(/\//g, '.')]
+  const cmd = slash(command)
+  return forms.some(x => new RegExp(`(^|[\\s'"=/])${escape(x)}($|[\\s'"])`, 'i').test(cmd))
+}
+
+export function testFilesRun(command, testFiles) {
+  const named = testFiles.filter(t => namesFile(command, t))
+  const runner = String(command ?? '').match(RUNNER)
+  if (named.length || !runner || FILTER.test(command)) return { whole: false, files: named }
+  // Any file or module argument (test/cart.test.js, tests.test_x) picks tests, even one outside
+  // the written test files. A bare folder (tests, test/) still runs everything under it.
+  const args = command.slice(runner[0].length).trim().split(/\s+/).filter(Boolean)
+  const rest = args.filter((a, i) => !a.startsWith('-') && a !== '--' && a !== 'discover' && !/^(-s|--start-directory|-t|--top-level-directory)$/.test(args[i - 1] ?? ''))
+  if (rest.some(a => /\.\w+$/.test(a) && !/[\\/]$/.test(a))) return { whole: false, files: named }
+  return { whole: true, files: [...testFiles] }
+}
+
+// A check that runs the whole suite also runs the test files that judge other units. If such a
+// unit does not finish first, the check fails for work this unit cannot do, and the unit is held
+// while its own work is fine (run 20261130-170050-8311: npm test in the queue unit ran the README
+// unit's tests).
+export function suiteConflicts(units, { testFiles = [], existing = [] } = {}) {
+  const errors = []
+  const anc = ancestorsOf([...existing, ...units])
+  for (const u of units.filter(x => x.lane !== 'hard')) {
+    const own = new Set(testFiles.filter(t => (u.checks ?? []).some(c => namesFile(c.command ?? '', t))))
+    for (const c of u.checks ?? []) {
+      if (!testFilesRun(c.command ?? '', testFiles).whole) continue
+      for (const v of units) {
+        if (v === u || anc.get(u.id)?.has(v.id)) continue
+        const theirs = testFiles.filter(t => !own.has(t) && (v.checks ?? []).some(vc => namesFile(vc.command ?? '', t)))
+        if (!theirs.length) continue
+        errors.push(`Unit ${u.id}: check "${c.command}" runs the whole test suite, which includes ${theirs.join(', ')}, the check of unit ${v.id}, and ${v.id} does not finish before ${u.id} starts. ${u.id} would be judged on work it cannot do. Make that check run only ${u.id}'s own test files, or make ${u.id} depend on ${v.id}.`)
+      }
+    }
+  }
+  return errors
+}
+
+// A test file that a unit's check runs but that refers to a file which does not exist yet and which
+// only a unit not finished before it creates can never pass for that unit (run 20261129-040504-2b87:
+// test_csvparse.py, run by the parser unit, asserted on csvsel.py, written by the unit after it).
+export function foreignReferences(units, { testFiles = [], contents = {}, exists = () => true } = {}) {
+  const problems = []
+  const anc = ancestorsOf(units)
+  const mentions = (text, path) => {
+    const p = slash(path)
+    const base = p.split('/').pop()
+    const stem = base.replace(/\.[^.]+$/, '')
+    if (new RegExp(`(^|[^\\w.-])${escape(base)}($|[^\\w-])`).test(text)) return true
+    if (/\.py$/.test(base) && new RegExp(`(^|\\n)\\s*(from|import)\\s+([\\w.]+\\.)?${escape(stem)}\\b`).test(text)) return true
+    if (/\.[cm]?[jt]sx?$/.test(base) && new RegExp(`['"\`][^'"\`\\n]*\\b${escape(stem)}(\\.[cm]?[jt]sx?)?['"\`]`).test(text) &&
+        new RegExp(`(require\\(|from\\s|import\\(|import\\s)\\s*['"\`][^'"\`\\n]*\\b${escape(stem)}(\\.[cm]?[jt]sx?)?['"\`]`).test(text)) return true
+    return false
+  }
+  for (const u of units.filter(x => x.lane !== 'hard')) {
+    for (const c of u.checks ?? []) {
+      for (const t of testFilesRun(c.command ?? '', testFiles).files) {
+        const text = contents[t]
+        if (typeof text !== 'string') continue
+        for (const v of units) {
+          if (v === u || anc.get(u.id)?.has(v.id)) continue
+          const needed = (v.owns ?? []).filter(p => !/[*?]/.test(p) && !(u.owns ?? []).includes(p) && !exists(p) && mentions(text, p))
+          if (!needed.length) continue
+          problems.push({
+            unit: u.id, command: c.command,
+            why: `${t}, which unit ${u.id}'s check runs, needs ${needed.join(', ')}, a file that does not exist yet and that unit ${v.id} writes; ${v.id} does not finish before ${u.id}, so this check can never pass for ${u.id}. Move the tests that need ${needed.join(', ')} into a test file that ${v.id}'s checks run`,
+            output: `${t} refers to ${needed.join(', ')}`,
+          })
+        }
+      }
+    }
+  }
+  return problems
+}
+
 export function findCycle(units) {
   const byId = new Map(units.map(u => [u.id, u]))
   const state = new Map()
@@ -92,6 +177,7 @@ export function validatePlan(units, { protectedFiles = [], existing = [] } = {})
   const cycle = findCycle(all)
   if (cycle) errors.push(`Dependency cycle: ${cycle.join(' -> ')}.`)
   if (!cycle) errors.push(...assessCut(units, { existing }))
+  if (!cycle) errors.push(...suiteConflicts(units, { testFiles: protectedFiles, existing }))
   if (!cycle) {
     const anc = ancestorsOf(all)
     for (let i = 0; i < all.length; i++) {

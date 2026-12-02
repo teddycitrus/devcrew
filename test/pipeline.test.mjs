@@ -33,7 +33,7 @@ const CLI_STRICT = "const { double } = require('./double.js')\nconst n = Number(
 
 // opts: brokenTest, doubleWrongTimes, strayEdit, reviewFindsOnce, crashReview, cost, gaps, limitCli,
 // limitUnitReview, cliBreaksOnCorrection, doubleAlwaysWrong, reviewFindsTestGap, reviewFindsNew, limitFix,
-// ownsTestConfig, missingDep, unitFixture, codexLimitFrom, proLimitFrom, hardFinding
+// ownsTestConfig, missingDep, unitFixture, codexLimitFrom, proLimitFrom, hardFinding, foreignTest
 function fakeAgents(calls, opts = {}) {
   const count = {}
   const n = key => (count[key] = (count[key] ?? 0) + 1)
@@ -76,7 +76,9 @@ function fakeAgents(calls, opts = {}) {
         })
       }
       if (node === 'tests') {
-        write(cwd, 'test/double.test.js', DOUBLE_TEST)
+        // foreignTest: the double unit's test also asserts on src/cli.js, which the cli unit writes after it.
+        write(cwd, 'test/double.test.js', opts.foreignTest ? `${DOUBLE_TEST}require('fs').statSync(require('path').join(__dirname, '../src/cli.js'))
+` : DOUBLE_TEST)
         if (opts.ownsTestConfig) write(cwd, 'requirements-test.txt', 'none\n')
         write(cwd, 'test/cli.test.js', opts.brokenTest ? "const assert = require('assert'\nassert.ok(\n" : opts.missingDep ? `require('leftpad')\n${CLI_TEST}` : CLI_TEST)
         return codexOut({ files: ['test/double.test.js', 'test/cli.test.js'], results: [], notes: '' })
@@ -87,6 +89,7 @@ function fakeAgents(calls, opts = {}) {
       }
       if (node === 'tests-fix') {
         write(cwd, 'test/cli.test.js', CLI_TEST)
+        write(cwd, 'test/double.test.js', DOUBLE_TEST)
         return codexOut({ files: ['test/cli.test.js'], results: [], notes: 'fixed syntax' })
       }
       if (node.startsWith('unit-review:')) {
@@ -240,6 +243,21 @@ const pausingProject = () => {
   for (const a of [['init', '-q'], ['add', '-A'], ['commit', '-q', '-m', 'config']]) execFileSync('git', a, { cwd: project })
   return project
 }
+
+test('a unit test that needs a file a later unit writes goes back to the test writer before work starts', { timeout: 300000 }, async () => {
+  const project = freshProject()
+  const calls = []
+  const agents = fakeAgents(calls, { foreignTest: true })
+  const state = await newRun({ project, brief: 'Build a doubling CLI', agents })
+  const trace = fs.readFileSync(path.join(home, 'runs', state.runId, 'trace.jsonl'), 'utf8')
+  assert.match(trace, /test\/double\.test\.js, which unit double's check runs, needs src\/cli\.js/)
+  assert.match(agents.prompts['tests-fix'], /needs src\/cli\.js, a file that does not exist yet and that unit cli writes/)
+  assert.ok(calls.indexOf('codex:tests-fix') > calls.indexOf('codex:tests'))
+  assert.ok(calls.indexOf('codex:tests-fix') < calls.indexOf('max:unit:double'))
+  assert.equal(state.units.double.status, 'merged')
+  assert.equal(state.units.double.attempts, 1, 'no attempt was spent on a check the unit could not pass')
+  assert.equal(state.units.cli.status, 'merged')
+})
 
 test('full run: wrong-reason checks, a gap question, returns, compaction, gates, learning, ship and rollback', { timeout: 300000 }, async () => {
   const project = freshProject()
