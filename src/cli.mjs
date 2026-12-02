@@ -10,6 +10,7 @@ import { measuredStrengths } from './measure.mjs'
 import { isWindows, readJson, say, writeJson } from './util.mjs'
 import { startCampaign, resumeCampaign, campaigns, loadCampaign, promote, dropCampaign, reportMarkdown, DEFAULTS as EVOLVE, REPO_ROOT } from './evolve.mjs'
 import { loadTasks, runTask } from './bench.mjs'
+import { keepAwake } from './awake.mjs'
 
 const HELP = `devcrew new [brief] [--folder <dir>] [budget flags]
                                        Build from one brief, then ask you to ship it. Budget flags,
@@ -302,7 +303,9 @@ async function main() {
   }
 }
 
+// Commands that run models for minutes or hours keep the computer from idling into sleep while they work.
+const release = ['new', 'resume', 'bench', 'evolve'].includes(process.argv[2]) ? keepAwake() : () => {}
 main().catch(err => {
   process.stderr.write(`${err.message}\n`)
   process.exitCode = 1
-})
+}).finally(release)

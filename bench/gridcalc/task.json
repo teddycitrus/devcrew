@@ -1,0 +1,49 @@
+{
+  "id": "gridcalc",
+  "group": "greenfield-spec",
+  "split": "search",
+  "budgetUsd": 10,
+  "brief": "Build gridcalc, the command-line spreadsheet that SPEC.md in this repository specifies (read all of SPEC.md first; it is the specification, and every rule in it is checked). Python 3, standard library only, run as python gridcalc.py from the repository root. Add tests.",
+  "checks": [
+    {
+      "name": "gridcalc sheet files and content",
+      "command": "python hidden_test_gridcalc.py cells"
+    },
+    {
+      "name": "gridcalc arithmetic and precedence",
+      "command": "python hidden_test_gridcalc.py arithmetic"
+    },
+    {
+      "name": "gridcalc comparisons and text",
+      "command": "python hidden_test_gridcalc.py compare_text"
+    },
+    {
+      "name": "gridcalc functions and ranges",
+      "command": "python hidden_test_gridcalc.py functions"
+    },
+    {
+      "name": "gridcalc logic functions",
+      "command": "python hidden_test_gridcalc.py logic"
+    },
+    {
+      "name": "gridcalc rounding and number display",
+      "command": "python hidden_test_gridcalc.py numbers"
+    },
+    {
+      "name": "gridcalc errors and syntax",
+      "command": "python hidden_test_gridcalc.py errors"
+    },
+    {
+      "name": "gridcalc cycles and deep chains",
+      "command": "python hidden_test_gridcalc.py cycles"
+    },
+    {
+      "name": "gridcalc command line",
+      "command": "python hidden_test_gridcalc.py cli"
+    },
+    {
+      "name": "gridcalc fill and file rewriting",
+      "command": "python hidden_test_gridcalc.py fill"
+    }
+  ]
+}
