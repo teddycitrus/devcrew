@@ -9,7 +9,7 @@ import { gate, envelope } from './gate.mjs'
 import { runChecks, scopeCheck, commitMessage, classifyRed, TEST_FILE } from './checks.mjs'
 import { git, gitTry, isRepoRoot, isClean, commitAll, changedFiles, excludeArtifacts, ARTIFACTS } from './git.mjs'
 import { readConstraints, addConstraints, appendHistory, unitRollbacks, rollbackRateFor } from './memory.mjs'
-import { Trace, makeAgents, runProcess, resolveCli } from './harness.mjs'
+import { Trace, makeAgents, runProcess, resolveCli, BILLING_KEYS } from './harness.mjs'
 import { loadRoster, autoParallel, builderPool, ROLES } from './accounts.mjs'
 import { createCrew } from './crew.mjs'
 import { overlay, steeringFor } from './overlay.mjs'
@@ -90,7 +90,7 @@ async function warnSharedLogin(roster) {
   if (claudes.length < 2) return
   const who = async a => {
     try {
-      const r = await runProcess(resolveCli('claude'), ['auth', 'status', '--json'], { env: a.configDir ? { CLAUDE_CONFIG_DIR: a.configDir } : {}, timeoutMs: 20000 })
+      const r = await runProcess(resolveCli('claude'), ['auth', 'status', '--json'], { env: a.configDir ? { CLAUDE_CONFIG_DIR: a.configDir } : {}, unset: BILLING_KEYS, timeoutMs: 20000 })
       return JSON.parse(r.stdout)
     } catch { return null }
   }

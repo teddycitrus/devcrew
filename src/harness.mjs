@@ -4,7 +4,7 @@ import { spawn, execFileSync } from 'node:child_process'
 import { ensureDir, isWindows, readText, tail, writeText } from './util.mjs'
 import { usageFromTrace } from './budget.mjs'
 import { subagentTokens, sessionWindows } from './codexUsage.mjs'
-import { claudeWindows } from './limits.mjs'
+import { claudeWindows, claudeOverage, untilText, USING_EXTRA } from './limits.mjs'
 import { MODEL_UNAVAILABLE } from './models.mjs'
 import { extractJson, validate } from './schemas.mjs'
 
@@ -57,25 +57,40 @@ export function awakeTimer(timeoutMs, onTimeout, { tickMs = 10000, now = Date.no
   return () => stop(id)
 }
 
-export function runProcess([file, ...pre], args, { cwd, input, env, timeoutMs } = {}) {
+// API keys that bill pay-as-you-go accounts. Claude Code prefers ANTHROPIC_API_KEY to its login and codex
+// exec reads CODEX_API_KEY, so a key left in the shell would quietly move a run off the plans it is meant to
+// use. Calls to logged-in CLIs drop them; checks and custom command agents keep the full environment.
+export const BILLING_KEYS = ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'OPENAI_API_KEY', 'CODEX_API_KEY']
+
+export function childEnv(env = {}, unset = []) {
+  const drop = new Set(unset.map(k => k.toUpperCase()))
+  return Object.fromEntries(Object.entries({ ...process.env, ...env }).filter(([k, v]) => v !== undefined && !drop.has(k.toUpperCase())))
+}
+
+// watch(stdout) returning true stops the process at once; the result then has stopped: true.
+export function runProcess([file, ...pre], args, { cwd, input, env, unset, timeoutMs, watch } = {}) {
   return new Promise(resolve => {
     let stdout = ''
     let stderr = ''
     let timedOut = false
+    let stopped = false
     let child
     try {
-      child = spawn(file, [...pre, ...args], { cwd, env: { ...process.env, ...env }, windowsHide: true, detached: !isWindows })
+      child = spawn(file, [...pre, ...args], { cwd, env: childEnv(env, unset), windowsHide: true, detached: !isWindows })
     } catch (err) {
       resolve({ code: -1, stdout, stderr: String(err), timedOut })
       return
     }
     const stopTimer = timeoutMs ? awakeTimer(timeoutMs, () => { timedOut = true; killTree(child.pid) }) : null
-    child.stdout.setEncoding('utf8').on('data', d => { stdout += d })
+    child.stdout.setEncoding('utf8').on('data', d => {
+      stdout += d
+      if (watch && !stopped && watch(stdout.slice(-(d.length + 4096)))) { stopped = true; killTree(child.pid) }
+    })
     child.stderr.setEncoding('utf8').on('data', d => { stderr += d })
     child.on('error', err => { stderr += String(err) })
     child.on('close', code => {
       stopTimer?.()
-      resolve({ code: code ?? -1, stdout, stderr, timedOut })
+      resolve({ code: code ?? -1, stdout, stderr, timedOut, stopped })
     })
     child.stdin.on('error', () => {})
     child.stdin.end(input ?? '')
@@ -124,7 +139,7 @@ const signedOut = (who, node, why) => `${who} is signed out at ${node}, so it is
 // `kind` says why a call failed without a limit: denied (a tool call was refused), invalid (no usable
 // answer), timeout or exit. The crew moves any of these to the next account for the node.
 export class AgentError extends Error {
-  constructor(message, stage, { tokens = 0, claudeTokens = 0, costUsd = 0, limited = false, signedOut = false, kind = null, denials = [], windows = null, modelUnavailable = false } = {}) {
+  constructor(message, stage, { tokens = 0, claudeTokens = 0, costUsd = 0, limited = false, signedOut = false, kind = null, denials = [], windows = null, modelUnavailable = false, extraUsage = null } = {}) {
     super(`${message} See ${stage}`)
     this.stage = stage
     this.tokens = tokens
@@ -138,6 +153,8 @@ export class AgentError extends Error {
     // Usage windows the provider reported during the call, and whether it turned the model down.
     this.windows = windows
     this.modelUnavailable = modelUnavailable
+    // { enabled, using } when the login reported paid extra usage.
+    this.extraUsage = extraUsage
   }
 }
 
@@ -209,7 +226,7 @@ export function makeAgents({ cfg, trace }) {
     for (let attempt = 1; attempt <= 2; attempt++) {
       const started = Date.now()
       try { fs.rmSync(answerFile, { force: true }) } catch { /* fine */ }
-      const r = await runProcess(resolveCli('codex'), args, { cwd, input: prompt, env, timeoutMs: timeoutMs ?? minutes(cfg.timeoutMinutes?.codex ?? 25) })
+      const r = await runProcess(resolveCli('codex'), args, { cwd, input: prompt, env, unset: BILLING_KEYS, timeoutMs: timeoutMs ?? minutes(cfg.timeoutMinutes?.codex ?? 25) })
       writeText(path.join(stageDir, 'events.jsonl'), r.stdout)
       writeText(path.join(stageDir, 'stderr.log'), r.stderr)
       const parsed = parseCodexEvents(r.stdout)
@@ -263,7 +280,10 @@ export function makeAgents({ cfg, trace }) {
     let spentTokens = 0
     for (let attempt = 1; attempt <= 2; attempt++) {
       const started = Date.now()
-      const r = await runProcess(resolveCli('claude'), args, { cwd, input: prompt, env, timeoutMs })
+      // Past its plan's window a login with extra usage turned on bills the card instead of stopping.
+      // Unless the config allows that, the first sign of it ends the call.
+      const watch = cfg.extraUsage === 'allow' ? undefined : text => USING_EXTRA.test(text)
+      const r = await runProcess(resolveCli('claude'), args, { cwd, input: prompt, env, unset: BILLING_KEYS, timeoutMs, watch })
       writeText(path.join(stageDir, 'result.json'), r.stdout)
       writeText(path.join(stageDir, 'stderr.log'), r.stderr)
       let result = null
@@ -274,16 +294,21 @@ export function makeAgents({ cfg, trace }) {
         } catch { /* keep looking */ }
       }
       const windows = claudeWindows(r.stdout)
+      const extraUsage = claudeOverage(r.stdout)
       const answer = result && !result.is_error ? (schema ? result.structured_output : result.result) : null
       const cost = result?.total_cost_usd ?? 0
       const u = result?.usage ?? {}
       const toks = (u.input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0) + (u.output_tokens ?? 0)
       const denials = (result?.permission_denials ?? []).map(d => `${d.tool_name}: ${JSON.stringify(d.tool_input ?? {}).slice(0, 200)}`)
       const ranOn = Object.keys(result?.modelUsage ?? {})[0] ?? model ?? null
-      trace.log({ node, agent: account, attempt, ok: answer != null, ms: Date.now() - started, costUsd: cost, claudeTokens: toks, turns: result?.num_turns, denials, model: ranOn, timedOut: r.timedOut, ...(windows ? { windows } : {}) })
+      trace.log({ node, agent: account, attempt, ok: answer != null && !r.stopped, ms: Date.now() - started, costUsd: cost, claudeTokens: toks, turns: result?.num_turns, denials, model: ranOn, timedOut: r.timedOut, ...(windows ? { windows } : {}), ...(r.stopped ? { stoppedForExtraUsage: true } : {}) })
+      if (r.stopped) {
+        const when = extraUsage?.resetsAt ? ` ${untilText(extraUsage.resetsAt)}` : ''
+        throw new AgentError(`${account} reached the end of its plan's usage and began billing paid extra usage at ${node}, so devcrew stopped the call. It takes no work until its window resets${when}. Set "extraUsage": "allow" in the config to let runs spend extra usage.`, stageDir, { costUsd: spent + cost, claudeTokens: spentTokens + toks, limited: true, windows, extraUsage })
+      }
       if (answer != null) {
         writeText(path.join(stageDir, 'handoff.txt'), typeof answer === 'string' ? answer : JSON.stringify(answer, null, 2))
-        return { answer, sessionId: result.session_id, costUsd: spent + cost, claudeTokens: spentTokens + toks, turns: result.num_turns ?? 0, denials, windows, model: ranOn }
+        return { answer, sessionId: result.session_id, costUsd: spent + cost, claudeTokens: spentTokens + toks, turns: result.num_turns ?? 0, denials, windows, model: ranOn, extraUsage }
       }
       spent += cost
       spentTokens += toks
@@ -305,7 +330,7 @@ export function makeAgents({ cfg, trace }) {
 
   // CLIs without a JSON-schema flag answer in text. The prompt carries the schema, the harness pulls the
   // last JSON object out of the output and checks it against the schema, and one retry gets the problems.
-  async function textAgent({ who, program, args, node, stageDir, cwd, prompt, schema, account, timeoutMs, promptFile }) {
+  async function textAgent({ who, program, args, node, stageDir, cwd, prompt, schema, account, timeoutMs, promptFile, unset }) {
     if (cfg.globalInstructions !== 'keep') prompt = `${nodeRules(cwd)}\n\nThese rules take precedence over any AGENTS.md or personal rules file.\n\n${prompt}`
     const answerRule = schema
       ? `\n\nAnswer with only one JSON object, no prose and no code fences, matching this JSON schema:\n${JSON.stringify(schema)}`
@@ -315,7 +340,7 @@ export function makeAgents({ cfg, trace }) {
       writeText(path.join(stageDir, 'request.txt'), request)
       writeText(promptFile, request)
       const started = Date.now()
-      const r = await runProcess(program, args, { cwd, env: OFFLINE_ENV, timeoutMs: timeoutMs ?? minutes(40) })
+      const r = await runProcess(program, args, { cwd, env: OFFLINE_ENV, unset, timeoutMs: timeoutMs ?? minutes(40) })
       writeText(path.join(stageDir, 'stdout.log'), r.stdout)
       writeText(path.join(stageDir, 'stderr.log'), r.stderr)
       const denials = (r.stderr.match(/rejected a tool call[^\r\n]*/gi) ?? []).map(d => `${who}: ${d}`)
@@ -349,7 +374,7 @@ export function makeAgents({ cfg, trace }) {
     const promptFile = path.join(stageDir, 'prompt.txt')
     const args = ['-p', '--prompt-file', promptFile, '--permission-mode', access === 'write' ? 'smart' : 'auto', '--respect-workspace-trust', 'false']
     if (model) args.push('--model', model)
-    return textAgent({ who: 'Devin', program: resolveCli('devin'), args, node, stageDir, cwd, prompt, schema, account, timeoutMs, promptFile })
+    return textAgent({ who: 'Devin', program: resolveCli('devin'), args, node, stageDir, cwd, prompt, schema, account, timeoutMs, promptFile, unset: BILLING_KEYS })
   }
 
   // Any other agent CLI: "command" is the program and its arguments, with {prompt_file}, {cwd} and

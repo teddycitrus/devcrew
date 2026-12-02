@@ -1,4 +1,4 @@
-import { PROVIDERS, NODE_ROLES, rank, rolePool, builderPool, score, loadUsage, refreshCodexWindows, recordLimit, clearLimit, recordWindows, markModelUnavailable, tierOf, NEARLY_OUT } from './accounts.mjs'
+import { PROVIDERS, NODE_ROLES, rank, rolePool, builderPool, score, loadUsage, refreshCodexWindows, recordLimit, clearLimit, recordWindows, recordExtraUsage, billsExtra, markModelUnavailable, tierOf, NEARLY_OUT } from './accounts.mjs'
 import { modelFor, ladderFor, usedShare } from './models.mjs'
 import { measuredStrengths } from './measure.mjs'
 import { windowRise } from './budget.mjs'
@@ -72,7 +72,18 @@ export function createCrew({ roster, raw, cfg = {}, trace, say = () => {}, now =
     tally.get(a.id).limited = why
     trace?.log({ node: `${a.id}-out`, account: a.id, reason: why })
   }
+  // Spending real money is never a fallback: an account that would bill extra usage is out of the run.
+  const checkExtra = a => {
+    const why = billsExtra(usage[a.id], cfg, now())
+    if (!why || down.has(a.id)) return false
+    down.set(a.id, why)
+    tally.get(a.id).limited = why
+    trace?.log({ node: `${a.id}-extra-usage`, account: a.id, reason: why })
+    say(`${a.label} is ${why}, so it takes no more work in this run.`)
+    return true
+  }
   for (const a of roster.accounts) {
+    if (checkExtra(a)) continue
     const until = usage[a.id]?.limitedUntil
     if (until && new Date(until) > now()) cooling.set(a.id, `limited in an earlier run until about ${new Date(until).toLocaleString()}`)
     else if (nearlyOut(a.id)) (steady ? outOfRun(a, nearlyOut(a.id)) : cooling.set(a.id, nearlyOut(a.id)))
@@ -80,10 +91,15 @@ export function createCrew({ roster, raw, cfg = {}, trace, say = () => {}, now =
   }
   const opts = () => ({ usage: steady ? modelUsage() : usage, now: now(), measured })
   // Keep the in-memory view and usage.json in step with what the providers report.
-  const noteWindows = (acct, windows) => {
+  const noteWindows = (acct, windows, extra) => {
+    if (extra && usage[acct.id]?.extraUsage !== extra.enabled) {
+      usage[acct.id] = { ...(usage[acct.id] ?? {}), extraUsage: extra.enabled }
+      recordExtraUsage(acct.id, extra.enabled)
+    }
     if (!windows) return
     usage[acct.id] = { ...(usage[acct.id] ?? {}), windows }
     recordWindows(acct.id, windows, now())
+    if (checkExtra(acct)) return
     // The first report from an account with no earlier snapshot is its baseline for this run.
     if (!start[acct.id] || !Object.keys(start[acct.id]).length) start[acct.id] = live(windows)
     checkBudget(acct)
@@ -194,7 +210,7 @@ export function createCrew({ roster, raw, cfg = {}, trace, say = () => {}, now =
         const r = await raw[acct.provider](args)
         if (cooling.delete(acct.id)) clearLimit(acct.id)
         failedAt.get(kindOf(req.node))?.delete(acct.id)
-        noteWindows(acct, r.windows)
+        noteWindows(acct, r.windows, r.extraUsage)
         if (r.model ?? args.model) t.models.add(r.model ?? args.model)
         t.costUsd += r.costUsd ?? 0
         t.tokens += r.tokens ?? 0
@@ -206,7 +222,7 @@ export function createCrew({ roster, raw, cfg = {}, trace, say = () => {}, now =
         t.tokens += err.tokens ?? 0
         t.claudeTokens += err.claudeTokens ?? 0
         trace?.usage({ node: req.node, account: acct.id, costUsd: err.costUsd ?? 0, tokens: err.tokens ?? 0, claudeTokens: err.claudeTokens ?? 0 })
-        noteWindows(acct, err.windows)
+        noteWindows(acct, err.windows, err.extraUsage)
         // The login turned the model down: remember it and try the same account on its next model.
         if (err.modelUnavailable && args.model) {
           markModelUnavailable(acct.id, args.model)

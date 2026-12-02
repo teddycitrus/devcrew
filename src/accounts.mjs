@@ -224,6 +224,35 @@ export function markModelUnavailable(accountId, model) {
   writeJson(usageFile(), usage)
 }
 
+// Whether a login has paid extra usage turned on, as its last call reported.
+export function recordExtraUsage(accountId, enabled) {
+  const usage = loadUsage()
+  if (usage[accountId]?.extraUsage === enabled) return
+  usage[accountId] = { ...(usage[accountId] ?? {}), extraUsage: enabled }
+  writeJson(usageFile(), usage)
+}
+
+// The plan's own windows only; extra usage windows say nothing about how much of the plan is left.
+export function planShare(entry, now = new Date()) {
+  const live = Object.entries(entry?.windows ?? {}).filter(([name, w]) => !/overage/.test(name) && Number.isFinite(w?.used) && (!w.resetsAt || new Date(w.resetsAt) > now))
+  return live.length ? Math.max(...live.map(([, w]) => w.used)) : null
+}
+
+// A login with extra usage on bills real money for every call past its plan, so near the end of a window
+// it is out, not just last in line. An earlier stop for extra usage holds until the window resets.
+export const EXTRA_USAGE_AT = 0.99
+export function billsExtra(entry, cfg = {}, now = new Date()) {
+  if (cfg.extraUsage === 'allow' || !entry) return null
+  if (entry.limitedUntil && new Date(entry.limitedUntil) > now && /paid extra usage/.test(entry.last ?? '')) {
+    return `stopped earlier for billing paid extra usage, out until about ${new Date(entry.limitedUntil).toLocaleString()}`
+  }
+  const used = planShare(entry, now)
+  if (entry.extraUsage && used != null && used >= EXTRA_USAGE_AT) {
+    return `at ${Math.round(used * 100)} percent of its plan's usage with paid extra usage on, so a call now could bill the card`
+  }
+  return null
+}
+
 export function clearLimit(accountId) {
   const usage = loadUsage()
   if (usage[accountId]?.limitedUntil) { delete usage[accountId].limitedUntil; writeJson(usageFile(), usage) }

@@ -456,3 +456,50 @@ test('crew: a signed-out account is out of the run with no reset time saved, and
   const lone = createCrew({ roster: solo, raw: recorder({ signedOut: ['max'] }).raw, say: () => {} })
   await assert.rejects(lone.ask({ node: 'spec', stageDir: home, cwd: home, prompt: 'p', schema: {} }), e => e.limited === true && /signed out/.test(e.message))
 })
+
+test('crew: a login that would bill paid extra usage is out of the run, never a fallback', async () => {
+  const solo = roster([{ id: 'max', provider: 'claude', plan: 'max' }])
+  const soon = new Date(Date.now() + 864e5).toISOString()
+  const seed = entry => fs.writeFileSync(path.join(home, 'usage.json'), JSON.stringify({ max: entry }))
+  const ask = crew => crew.ask({ node: 'spec', stageDir: home, cwd: home, prompt: 'p', schema: {} })
+
+  // At the end of its plan with extra usage on: no call is made and the run pauses.
+  seed({ extraUsage: true, windows: { seven_day: { used: 0.995, resetsAt: soon }, seven_day_overage_included: { used: 0.1, resetsAt: soon } } })
+  let rec = recorder()
+  const said = []
+  await assert.rejects(ask(createCrew({ roster: solo, raw: rec.raw, say: m => said.push(m) })), e => e.limited === true && /extra usage/.test(e.message))
+  assert.equal(rec.calls.length, 0)
+  assert.match(said[0], /paid extra usage on/)
+
+  // Without extra usage the same account is only nearly out, and is still used when nothing else can be.
+  seed({ extraUsage: false, windows: { seven_day: { used: 0.995, resetsAt: soon } } })
+  rec = recorder()
+  await ask(createCrew({ roster: solo, raw: rec.raw }))
+  assert.equal(rec.calls.length, 1)
+
+  // A config that allows extra usage keeps it in.
+  seed({ extraUsage: true, windows: { seven_day: { used: 0.995, resetsAt: soon } } })
+  rec = recorder()
+  await ask(createCrew({ roster: solo, raw: rec.raw, cfg: { extraUsage: 'allow' } }))
+  assert.equal(rec.calls.length, 1)
+
+  // A call that reports extra usage on and the plan spent takes the account out before the next call.
+  fs.rmSync(path.join(home, 'usage.json'), { force: true })
+  let n = 0
+  const raw = { claude: async () => { n++; return { answer: { ok: true }, costUsd: 0.01, windows: { five_hour: { used: 0.992, resetsAt: soon } }, extraUsage: { enabled: true, using: false } } } }
+  const crew = createCrew({ roster: solo, raw, say: () => {} })
+  await ask(crew)
+  await assert.rejects(ask(crew), e => e.limited === true)
+  assert.equal(n, 1)
+  assert.equal(A.loadUsage().max.extraUsage, true, 'remembered for the next run')
+
+  // A call stopped for extra usage holds the account out until its window resets, in this run and the next.
+  fs.rmSync(path.join(home, 'usage.json'), { force: true })
+  const stopped = { claude: async a => { throw new AgentError(`max reached the end of its plan's usage and began billing paid extra usage at ${a.node}, so devcrew stopped the call. It takes no work until its window resets in 5 hours 0 minutes.`, a.stageDir, { limited: true, extraUsage: { enabled: true, using: true } }) } }
+  await assert.rejects(ask(createCrew({ roster: solo, raw: stopped, say: () => {} })), e => e.limited === true)
+  const until = new Date(A.loadUsage().max.limitedUntil) - Date.now()
+  assert.ok(until > 4.9 * 36e5 && until < 5.1 * 36e5, 'reset read from the message')
+  rec = recorder()
+  await assert.rejects(ask(createCrew({ roster: solo, raw: rec.raw, say: () => {} })), e => e.limited === true)
+  assert.equal(rec.calls.length, 0, 'not tried last like an ordinary remembered limit: not tried at all')
+})

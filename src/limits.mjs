@@ -39,6 +39,28 @@ export function codexWindows(rateLimits) {
   return Object.keys(out).length ? out : null
 }
 
+// Whether the Claude login has paid extra usage turned on, and whether this call is drawing on it.
+// Past a plan's window, a login with extra usage keeps answering and bills the card on file instead of
+// stopping, so devcrew watches for it. resetsAt is when the exhausted plan window resets.
+export const USING_EXTRA = /"isUsingOverage"\s*:\s*true/
+export function claudeOverage(streamText) {
+  let out = null
+  for (const line of String(streamText ?? '').split(/\r?\n/)) {
+    if (!line.includes('rate_limit_event')) continue
+    let info
+    try { info = JSON.parse(line)?.rate_limit_info } catch { continue }
+    if (!info || (info.overageEnabled == null && info.isUsingOverage == null)) continue
+    out = { enabled: Boolean(info.overageEnabled), using: info.isUsingOverage === true || Boolean(out?.using), resetsAt: iso(info.resetsAt) ?? out?.resetsAt ?? null }
+  }
+  return out
+}
+
+// "in 3 hours 20 minutes", which resetTime reads back as the time a limit lifts.
+export function untilText(resetsAt, now = new Date()) {
+  const mins = Math.max(1, Math.round((new Date(resetsAt) - now) / 6e4))
+  return `in ${Math.floor(mins / 60)} hours ${mins % 60} minutes`
+}
+
 // The last rate_limits object in a Codex session file's text.
 export function lastCodexRateLimits(text) {
   const at = String(text ?? '').lastIndexOf('"rate_limits":{')
