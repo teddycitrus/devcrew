@@ -85,7 +85,9 @@ function fakeAgents(calls, opts = {}) {
         write(cwd, 'test/double.test.js', opts.foreignTest ? `${DOUBLE_TEST}require('fs').statSync(require('path').join(__dirname, '../src/cli.js'))
 ` : DOUBLE_TEST)
         if (opts.ownsTestConfig) write(cwd, 'requirements-test.txt', 'none\n')
-        write(cwd, 'test/cli.test.js', opts.brokenTest ? "const assert = require('assert'\nassert.ok(\n" : opts.missingDep ? `require('leftpad')\n${CLI_TEST}` : CLI_TEST)
+        // contradictoryTest: the cli test wants '12\n' and then asserts the same output has no newline.
+        const contradiction = "assert.ok(!execFileSync(process.execPath, ['src/cli.js', '6'], { encoding: 'utf8' }).includes('\\n'), 'output has a newline')\n"
+        write(cwd, 'test/cli.test.js', opts.brokenTest ? "const assert = require('assert'\nassert.ok(\n" : opts.missingDep ? `require('leftpad')\n${CLI_TEST}` : opts.contradictoryTest ? `${CLI_TEST}${contradiction}` : CLI_TEST)
         return codexOut({ files: ['test/double.test.js', 'test/cli.test.js'], results: [], notes: '' })
       }
       if (node === 'tests-revise') {
@@ -200,7 +202,8 @@ function fakeAgents(calls, opts = {}) {
         if (opts.strayEdit && k === 1) write(cwd, 'README.md', 'stray edit outside scope\n')
         if (opts.strayEdit && k === 2) fs.rmSync(path.join(cwd, 'README.md'), { force: true })
         write(cwd, 'src/cli.js', opts.cliBreaksOnCorrection && k > 1 ? 'syntax error here(\n' : opts.reviewFindsOnce && k < 3 ? CLI_PLAIN : CLI_STRICT)
-        const dispute = opts.missingEdge ? 'test/cli.test.js fails because src/double.js is missing here; the double unit writes it' : ''
+        const dispute = opts.missingEdge ? 'test/cli.test.js fails because src/double.js is missing here; the double unit writes it'
+          : opts.contradictoryTest ? 'test/cli.test.js wants the output 12 and a newline, then asserts the same output has no newline' : ''
         return claudeOut({ summary: 'cli', handoff: 'src/cli.js', check_dispute: dispute }, `sess-cli-${k}`)
       }
       if (node.startsWith('unit:fix-')) {
@@ -265,6 +268,23 @@ test('a unit held for a check that needed a parallel unit\'s work merges once th
   assert.ok(!calls.some(c => /unit:fix-/.test(c)), 'no fix unit rebuilds the held work')
   assert.equal(state.review, 'pass')
   assert.match(gitIn(project)('show', `${state.branch}:src/cli.js`), /usage: cli <int>/)
+})
+
+test('a check that contradicts itself goes from the disputing builder to the test writer, and the held work then merges', { timeout: 300000 }, async () => {
+  const project = freshProject()
+  const calls = []
+  const agents = fakeAgents(calls, { contradictoryTest: true })
+  const state = await newRun({ project, brief: 'Build a doubling CLI', agents })
+  const trace = fs.readFileSync(path.join(home, 'runs', state.runId, 'trace.jsonl'), 'utf8')
+  assert.match(trace, /"node":"graph:cli","status":"held","reason":"[^"]*disputes a check/)
+  assert.match(trace, /"node":"tests-dispute","units":\["cli"\],"changed":true/)
+  assert.match(agents.prompts['tests-revise'], /unit cli \(build cli\)[\s\S]*dispute: test\/cli\.test\.js wants the output 12 and a newline/)
+  assert.match(agents.prompts['tests-revise'], /Never weaken a check the request supports/)
+  assert.equal(state.units.cli.status, 'merged')
+  assert.match(state.units.cli.reason, /Held for a disputed check, then merged/)
+  assert.ok(!calls.some(c => /unit:fix-/.test(c)), 'no fix unit rebuilds the held work')
+  assert.equal(state.review, 'pass')
+  assert.doesNotMatch(gitIn(project)('show', `${state.branch}:test/cli.test.js`), /output has a newline/)
 })
 
 test('a unit test that needs a file a later unit writes goes back to the test writer before work starts', { timeout: 300000 }, async () => {

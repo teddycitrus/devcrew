@@ -254,6 +254,34 @@ ${SHELL}
 Run each check again and return the files you changed, each outcome, and notes.`
 }
 
+export function testsDispute({ disputes, brief, specOut, criteria, plan, protectedFiles }) {
+  return `A builder could not get a check you wrote to pass and says the check itself is wrong. Workers may not change tests, so the dispute comes to you, the node that wrote them. The builder's work has been tried on the fully merged build and the check still fails there.
+
+${disputes.map(d => `- unit ${d.unit} (${d.goal})\n  checks: ${d.checks.join(' ; ')}\n  dispute: ${d.dispute}`).join('\n')}
+
+Judge each dispute against the request, not against the builder's convenience. Run the check, read the test and the code, and decide:
+- The check is wrong (it contradicts itself, contradicts the request or the acceptance criteria, or asserts something no correct implementation can do): fix that test so it checks what the request says. Change nothing else.
+- The check is right and the code is wrong: leave the test exactly as it is, and say why in your notes.
+
+Never weaken a check the request supports to make the code pass.
+
+Original request:
+${brief}
+
+Refined brief:
+${specOut.main_prompt}
+
+Acceptance criteria:
+${list(criteria)}
+
+Change only test files and test configuration. Do not change implementation files. Do not install packages. Test files:
+${list([...new Set([...plan.test_files, ...protectedFiles])])}
+
+${SHELL}
+
+Return the files you changed (none if every check stands), each check command's outcome, and notes.`
+}
+
 export function testsRevise({ findings, plan, protectedFiles }) {
   return `The integration review of the merged build found gaps in the checks you wrote. Workers may not change tests, so these come back to you, the node that wrote them:
 

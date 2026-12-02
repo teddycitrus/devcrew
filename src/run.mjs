@@ -711,6 +711,39 @@ async function execute({ state, agents: injected, interactive, ask }) {
     await runGraph()
     while (!state.paused && (await recoverDisputed()).length) await runGraph()
 
+    // A dispute still open on the integrated build is about the check, not about the other units. It goes
+    // to the test writer, who may change tests and judges it against the request. If a check changes, the
+    // held unit's branch gets one more try on the new checks. Run 20261202-080819-f4d2 held its only unit
+    // on a test that wanted a lone CR in the output and also asserted no output holds a CR, and failed.
+    const openDisputes = known.filter(u => {
+      const rec = state.units[u.id]
+      return rec?.status === 'held' && u.lane !== 'hard' && rec.recheckedOnIntegration && !rec.disputeToWriter && /disputes a check/.test(rec.reason ?? '')
+    })
+    if (openDisputes.length && !state.paused && !budgetNow().over) {
+      say(`Returning ${openDisputes.length} disputed check(s) to the test writer.`)
+      for (const u of openDisputes) state.units[u.id].disputeToWriter = true
+      save()
+      const before = await git(integ, 'rev-parse', 'HEAD')
+      const disputes = openDisputes.map(u => ({ unit: u.id, goal: u.goal, checks: u.checks.map(c => c.command), dispute: state.units[u.id].reason.replace(/^.*?disputes a check: /, '') }))
+      try {
+        await node('05-tests-dispute', dir => call({
+          node: 'tests-revise', stageDir: dir, cwd: integ, prompt: P.testsDispute({ disputes, brief, specOut, criteria, plan, protectedFiles }),
+          schema: S.TESTS, effort: cfg.effort.tests, avoid: mainBuilders(),
+        }).then(r => r.answer), { cache: false })
+        protectedFiles = await writerCommit('revised disputed acceptance tests')
+      } catch (err) {
+        if (err.limited) pause(err)
+        else say(`  The test writer could not judge the disputes: ${err.message}`)
+      }
+      const changed = (await git(integ, 'rev-parse', 'HEAD')) !== before
+      trace.log({ node: 'tests-dispute', units: openDisputes.map(u => u.id), changed })
+      if (changed) {
+        for (const u of openDisputes) state.units[u.id].recheckedOnIntegration = false
+        save()
+        while (!state.paused && (await recoverDisputed()).length) await runGraph()
+      } else if (!state.paused) say('  The test writer kept the checks as they are.')
+    }
+
     stopIfPaused()
 
     // Integration: deterministic checks first, then the reviewer tests and reviews the merged build.
