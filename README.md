@@ -1,4 +1,105 @@
-# devcrew
+<a id="readme-top"></a>
+
+<!-- PROJECT SHIELDS -->
+<div align="center">
+
+[![Contributors][contributors-shield]][contributors-url]
+[![Forks][forks-shield]][forks-url]
+[![Stargazers][stars-shield]][stars-url]
+[![Issues][issues-shield]][issues-url]
+[![MIT License][license-shield]][license-url]
+
+</div>
+
+<!-- PROJECT LOGO -->
+<br />
+<div align="center">
+  <h3 align="center">devcrew</h3>
+
+  <p align="center">
+    Runs up to ten coding-agent accounts on one brief as a verified graph of units.
+    <br />
+    <a href="https://github.com/teddycitrus/devcrew"><strong>Explore the docs »</strong></a>
+    <br />
+    <br />
+    <a href="https://github.com/teddycitrus/devcrew/issues/new?labels=bug">Report Bug</a>
+    &middot;
+    <a href="https://github.com/teddycitrus/devcrew/issues/new?labels=enhancement">Request Feature</a>
+  </p>
+</div>
+
+<!-- TABLE OF CONTENTS -->
+<details>
+  <summary>Table of Contents</summary>
+  <ol>
+    <li>
+      <a href="#about-the-project">About The Project</a>
+      <ul>
+        <li><a href="#how-it-works">How It Works</a></li>
+        <li><a href="#built-with">Built With</a></li>
+      </ul>
+    </li>
+    <li><a href="#architecture">Architecture</a></li>
+    <li>
+      <a href="#getting-started">Getting Started</a>
+      <ul>
+        <li><a href="#prerequisites">Prerequisites</a></li>
+        <li><a href="#installation">Installation</a></li>
+        <li><a href="#first-run">First Run</a></li>
+      </ul>
+    </li>
+    <li>
+      <a href="#usage">Usage</a>
+      <ul>
+        <li><a href="#commands">Commands</a></li>
+        <li><a href="#run-and-unit-statuses">Run and Unit Statuses</a></li>
+        <li><a href="#writing-a-brief">Writing a Brief</a></li>
+        <li><a href="#what-happens-during-a-run">What Happens During a Run</a></li>
+        <li><a href="#lanes-and-what-you-do-by-hand">Lanes and What You Do by Hand</a></li>
+        <li><a href="#reading-the-report">Reading the Report</a></li>
+        <li><a href="#shipping-dropping-and-resuming">Shipping, Dropping and Resuming</a></li>
+        <li><a href="#manual-sessions">Manual Sessions</a></li>
+      </ul>
+    </li>
+    <li>
+      <a href="#accounts">Accounts</a>
+      <ul>
+        <li><a href="#detecting-your-logins">Detecting Your Logins</a></li>
+        <li><a href="#the-accounts-file">The Accounts File</a></li>
+        <li><a href="#how-roles-are-assigned">How Roles Are Assigned</a></li>
+        <li><a href="#models">Models</a></li>
+        <li><a href="#usage-windows">Usage Windows</a></li>
+        <li><a href="#other-clis">Other CLIs</a></li>
+      </ul>
+    </li>
+    <li>
+      <a href="#self-improvement">Self-Improvement</a>
+      <ul>
+        <li><a href="#one-generation">One Generation</a></li>
+        <li><a href="#choosing-and-promoting">Choosing and Promoting</a></li>
+        <li><a href="#the-benchmark">The Benchmark</a></li>
+        <li><a href="#options">Options</a></li>
+      </ul>
+    </li>
+    <li>
+      <a href="#configuration">Configuration</a>
+      <ul>
+        <li><a href="#nodes">Nodes</a></li>
+        <li><a href="#environment-variables">Environment Variables</a></li>
+      </ul>
+    </li>
+    <li><a href="#files-and-data">Files and Data</a></li>
+    <li><a href="#troubleshooting">Troubleshooting</a></li>
+    <li><a href="#limitations">Limitations</a></li>
+    <li><a href="#development">Development</a></li>
+    <li><a href="#contributing">Contributing</a></li>
+    <li><a href="#license">License</a></li>
+    <li><a href="#contact">Contact</a></li>
+  </ol>
+</details>
+
+<!-- ABOUT THE PROJECT -->
+## About The Project
 
 One brief in, one verified change out. devcrew runs up to ten coding-agent accounts (Codex, Claude, Devin, or any CLI you point it at) on a single brief as a graph of small units, and decides which account plans, tests, builds and reviews from what each provider is good at, the plan behind each login and how much usage it has left. Each unit loops until a program says its checks are green, a gate decides what merges by how hard a mistake would be to undo, failures go back to the one unit that caused them, and fixes become rules for the next run. You approve one thing: shipping.
 
@@ -6,22 +107,7 @@ One brief in, one verified change out. devcrew runs up to ten coding-agent accou
 dc new "a Python CLI double.py that prints twice an integer argument, exits 2 with a usage line on bad input"
 ```
 
-## Contents
-
-- [How it works](#how-it-works)
-- [Architecture](#architecture)
-- [Getting Started](#getting-started)
-- [Usage](#usage)
-- [Accounts](#accounts)
-- [Self-improvement](#self-improvement)
-- [Configuration](#configuration)
-- [Files and data](#files-and-data)
-- [Troubleshooting](#troubleshooting)
-- [Limitations](#limitations)
-- [Development](#development)
-- [License](#license)
-
-## How it works
+### How It Works
 
 - **Checks before code.** Every requirement becomes a command that exits 0 or not. Tests are written and committed before any worker starts, and each must fail first for the right reason (the feature is missing, not a broken test).
 - **Units, not one big prompt.** The splitter cuts the brief into units by blast radius. Units with no shared output run in parallel, each in its own git worktree.
@@ -46,6 +132,16 @@ dc new "a Python CLI double.py that prints twice an integer argument, exits 2 wi
 
 The default column is the crew devcrew uses when you have no accounts file. With one, each role goes to the account ranked best for it; see [Accounts](#accounts).
 
+### Built With
+
+* [![Node.js][Node.js-badge]][Node-url]
+* [![JavaScript][JavaScript-badge]][JavaScript-url]
+* [![PowerShell][PowerShell-badge]][PowerShell-url]
+* [![Git][Git-badge]][Git-url]
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+<!-- ARCHITECTURE -->
 ## Architecture
 
 ```mermaid
@@ -208,9 +304,12 @@ Hard limits, with the config key where one exists:
 | Limit hits that lower an account's score | up to 3 in the last 24 hours, 15 percent each | Fixed |
 | Project files listed to the architect | first 300 | Fixed |
 
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+<!-- GETTING STARTED -->
 ## Getting Started
 
-### Requirements
+### Prerequisites
 
 - Windows with PowerShell 5.1 or later (the main target), or any OS with Node for the plain `node` entry point
 - Node 20 or newer, and git
@@ -220,7 +319,7 @@ Hard limits, with the config key where one exists:
 
 devcrew has no npm dependencies.
 
-### Install
+### Installation
 
 ```powershell
 git clone https://github.com/teddycitrus/devcrew.git
@@ -249,7 +348,7 @@ node src/cli.mjs new --folder my-app "a Python CLI double.py that prints twice a
 
 The PowerShell flags map onto the node flags: `-Folder` is `--folder`, `-BudgetUsd` is `--budget-usd`, `-BudgetCodexTokens` is `--budget-codex-tokens`, `-BudgetTotalUsd` is `--budget-total-usd`, `-BudgetTokens` is `--budget-tokens`, `-BudgetUsagePercent` is `--budget-usage-percent`, `-BudgetUsagePoints` is `--budget-usage-points`, `-Days` is `--days`, `-Force` is `--force`, `-Write` is `--write`, `-Generations` is `--generations`, `-Tier` is `--tier`, `-EvolveMode` is `--mode`, `-Promote` is `--promote`, and `-Accounts a,b` is `--accounts a,b`. Flags with no PowerShell name (`--minibatch`, `--repeats`, `--seed`, `--tasks`, `--split`, `--task`) pass through `dc` as written, for example `dc evolve --repeats 2`.
 
-### First run
+### First Run
 
 ```powershell
 dc new -Folder C:\work\double "a Python CLI double.py that prints twice an integer argument, exits 2 with a usage line on bad input"
@@ -267,6 +366,9 @@ Codex is writing the spec.
 
 A run like this takes about 5 minutes. It ends with `Ship devcrew/<run> into master as "<message>"? [y/N]`. Say `y` to commit the result onto the branch the run started from, or `N` and decide later with `dc ship <run>` or `dc drop <run>`.
 
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+<!-- USAGE -->
 ## Usage
 
 ### Commands
@@ -337,7 +439,7 @@ Permission denials: none
 Estimated Claude spend: $0.6120. Codex tokens: 318402.
 ```
 
-### Run and unit statuses
+### Run and Unit Statuses
 
 | Run status | Means | Next step |
 | --- | --- | --- |
@@ -360,11 +462,11 @@ Estimated Claude spend: $0.6120. Codex tokens: 318402.
 
 A resume reopens `skipped`, `blocked` and `paused` units, and `held` or `failed` units whose agent call or review step crashed.
 
-### Where a run can start
+### Where a Run Can Start
 
 The project must be the root of a git repository with no uncommitted changes, or an empty folder (devcrew runs `git init` there). A repository with no commits gets an empty first commit. devcrew never touches your working copy during a run: all work happens on the branch `devcrew/<run>`, per-unit branches `devcrew/<run>-<unit>`, and worktrees under `%LOCALAPPDATA%\DevCrew\runs\<run>\wt`. The only change it makes to your repository's files is adding cache patterns to `.git/info/exclude`. Your branch changes only when you ship.
 
-### Writing a brief
+### Writing a Brief
 
 The brief is the only requirement source, so say what a program can check:
 
@@ -377,7 +479,7 @@ The brief is the only requirement source, so say what a program can check:
 Good: `a Python CLI double.py that prints twice an integer argument, exits 2 with a usage line on bad input`.
 Weak: `make a cool number app`. It will run, but more of the result rests on assumptions.
 
-### What happens during a run
+### What Happens During a Run
 
 devcrew first prints the crew (which account takes each role), any account that goes last because it hit a limit in an earlier run, and any harness overlay entry it ignored. With two or more Claude accounts it warns when two of them are signed in to the same login.
 
@@ -392,7 +494,7 @@ devcrew first prints the crew (which account takes each role), any account that 
 
 A run started without a terminal (from a script, CI or a background job) never asks: gaps become assumptions, a missing package means the test writer avoids it, and you ship with `dc ship <run>`.
 
-### Lanes and what you do by hand
+### Lanes and What You Do by Hand
 
 | Lane | Typical work | Merges when |
 | --- | --- | --- |
@@ -402,7 +504,7 @@ A run started without a terminal (from a script, CI or a background job) never a
 
 A held hard-lane unit is yours to do. Shipping takes the merged units only, so you can ship the rest and do the hard part by hand afterwards.
 
-### Reading the report
+### Reading the Report
 
 The report prints at the end of a run and is saved as `report.md` in the run folder. Its sections:
 
@@ -435,13 +537,13 @@ The review verdict is one of:
 
 Ship when the verdict is **pass**. On anything else, read the failed rows first: `dc ship` does not stop you.
 
-### Shipping, dropping and resuming
+### Shipping, Dropping and Resuming
 
 - `dc ship <run>` needs a run in `awaiting-approval`, and the project on its base branch (the branch the run started from) with no uncommitted changes. It squashes the merged units into one commit with the spec's message, or `added <units>, left <units> unshipped` when some units stayed out, records the shipped units for future rollback rates, and removes the run's branches and worktrees. It does not push.
 - `dc drop <run>` removes the run's branches and worktrees and records the drop in the project's history. The run folder, trace and report stay. Use it for runs you do not want.
 - `dc resume <run>` continues where the run stopped. Finished nodes are read back from disk, so nothing is paid for twice. Resuming a finished run only prints its report again, unless a larger budget reopens skipped work. A shipped or dropped run cannot be resumed.
 
-### Manual sessions
+### Manual Sessions
 
 ```powershell
 cd C:\work\my-app
@@ -451,11 +553,14 @@ dc hackathon
 
 `dc consulting` and `dc hackathon` open three PowerShell windows, one per CLI, each started with a role (`codex` with `developer_instructions`, `claude` and `claude2` with `--append-system-prompt`). They do not run the automatic pipeline; they are for working by hand with three agents. They always use the `codex`, `claude` and `claude2` commands, whatever your accounts file says, and stop if one is missing. The `claude2` window opens in `%LOCALAPPDATA%\DevCrew\research` rather than the project, so it never sees your source.
 
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+<!-- ACCOUNTS -->
 ## Accounts
 
 devcrew can use up to ten coding-agent logins at once, of any mix of providers. You list them once; every run ranks them per role and picks who plans, tests, builds, reviews and writes the outsider's documents.
 
-### Detecting your logins
+### Detecting Your Logins
 
 ```powershell
 dc accounts detect          # what is signed in on this machine
@@ -488,7 +593,7 @@ Run devcrew accounts detect --write to save these to C:\Users\you\AppData\Local\
 
 `-Write` merges into an existing file: an account matches by id, or by provider and folder, and only fields that are empty in your file are filled in. Then it prints the roster as `dc accounts` would.
 
-### The accounts file
+### The Accounts File
 
 The file is `%LOCALAPPDATA%\DevCrew\accounts.json` (`~/.devcrew/accounts.json` elsewhere, or `accounts.json` in `$DEVCREW_HOME`). The roster comes from the first of these that exists:
 
@@ -561,7 +666,7 @@ An account still inside a limit window shows `limited until about <time>` on its
 
 A role list skips accounts that are turned off, and a list left with none falls back to ranking by strength. A roster that fails these rules (an unknown provider or role, a duplicate id, a role naming an account the file does not have, more than ten enabled, none enabled) stops the run with a message naming the problem.
 
-### Choosing accounts for now
+### Choosing Accounts for Now
 
 `dc accounts` shows every account with its usage and resets, so you can see which plan is running low:
 
@@ -588,7 +693,7 @@ dc new -Use max "Add a --json flag" # one run on Max alone, the file unchanged
 
 Each command writes your accounts file (the default crew is written out first if you have none) and prints the new list. The settings keep the rest of each entry, so turning an account back on restores it as it was. At least one account stays on. A project whose `.devcrew/config.json` lists its own `accounts` ignores the file; the commands say so when run there. `-Use` is saved with the run, so a resume uses the same accounts unless you pass `-Use` again. Benchmark runs (`dc bench`, `dc evolve`) choose their accounts with `--accounts` instead.
 
-### How roles are assigned
+### How Roles Are Assigned
 
 Each provider starts with a strength per role, 0 to 10:
 
@@ -634,7 +739,7 @@ A second, from campaign evo-20261129-225615-e9c2: split and replan, which cut an
 
 An account with any usage window at 80 percent or more steps down one rung (most capable to main, main to everyday), and heavy roles never go below the everyday model. A model a login refuses (Claude answers `model_not_found`, Codex says the model is not supported or available) is saved in `usage.json`, the same account retries at once on its next model, and later runs skip it. With nothing left, the CLI's default runs. The report's Crew table lists the models each account ran, and `dc accounts` shows each pick in brackets. Benchmark runs choose by plan alone, so `dc evolve` compares harnesses and not how full your usage windows were. For the same reason a benchmark run never moves work off the accounts it was given: an account at 97 percent of a window is out of the run, no account outside a role's list covers it, and a role left with no account pauses the run, which pauses the campaign until the window resets.
 
-### Usage windows
+### Usage Windows
 
 Both main providers report how much of each usage window an account has used, so the crew knows before a limit hits:
 
@@ -645,7 +750,7 @@ Add `"maxUsagePercent": 90` to an account to keep devcrew from taking it past 90
 
 The numbers go to `usage.json` and lower an account's score past 75 percent, step its model down at 80 percent, and send it to the back of the line at 97 percent; when a call crosses that line during a run the crew says so and moves the next work elsewhere. A window that has reset no longer counts. A limit hit still works as before: the account is out for the run and its reset time is saved. A login that is gone or expired (`Failed to authenticate`, `OAuth session expired`, `Not logged in`, `401 Unauthorized` and the like) is treated the same way, except that no reset time is saved, so the next run tries the account again once you have signed in. A benchmark run never scores a run that failed this way: it pauses, and the campaign pauses with it, whatever the candidate's own harness made of the error, since the check reads the run's trace. Devin and command accounts report no windows, so only their limit hits count.
 
-### Measured strengths
+### Measured Strengths
 
 The provider strengths above are a starting point. devcrew also reads the traces of your 60 most recent real runs (benchmark runs are left out) and counts, for each account and role:
 
@@ -658,7 +763,7 @@ The provider strengths above are a starting point. devcrew also reads the traces
 
 Usage limits and refused models never count. Each account's rate starts as eight outcomes at the role's average, so a few runs move it little, and its multiplier is that rate over the role's average, between 0.7 and 1.3. It compares accounts with each other: an account alone in a role stays at 1. `dc accounts` lists every multiplier backed by at least three outcomes. `measuredStrengths: false` in a project's config turns it off.
 
-### Several logins of one provider
+### Several Logins of One Provider
 
 Each login needs its own config folder. Sign in once per folder:
 
@@ -683,7 +788,10 @@ A `command` account runs any agent CLI that can take its prompt from a file. `co
 
 `{prompt_file}` is `prompt.txt` in the node's run folder, and `{model}` is empty when the account sets no `model`. The access level each node asks for is in [Nodes](#nodes). Output that mentions a usage limit, `out of credits`, `insufficient credits` or `quota exceeded` counts as a usage limit; a stderr line with `rejected a tool call` counts as a refused tool call. A command account reports no cost or tokens. It has no allow or deny rules from devcrew; what it may run is up to that CLI's own permissions.
 
-## Self-improvement
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+<!-- SELF-IMPROVEMENT -->
+## Self-Improvement
 
 `dc evolve` improves devcrew's own harness. An improver agent changes the harness, devcrew runs the changed version on a benchmark of briefs, checks it never saw decide each run, and only changes that help survive. The improver's own strategy is part of what it may change, so the loop can also get better at improving.
 
@@ -699,7 +807,7 @@ dc bench                                     # score the current harness
 
 Run it from a clone you can commit to: candidates are branches of this repository, and promoting moves its checked-out branch.
 
-### Generation sequence
+### Generation Sequence
 
 ```mermaid
 sequenceDiagram
@@ -725,7 +833,7 @@ sequenceDiagram
     Note over E: after the last generation, floor + Pareto + mode pick,<br/>held-out check against the start, promote if it holds
 ```
 
-### What it may change
+### What It May Change
 
 | Tier | Files | Checked by |
 | --- | --- | --- |
@@ -761,7 +869,7 @@ Never changed by a candidate, whatever the tier: the evolve loop, the benchmark 
 }
 ```
 
-### One generation
+### One Generation
 
 A campaign first scores its starting harness on every search task. When an earlier finished campaign already scored a candidate on every task, with no run falling through to another account and every account its runs used still in the benchmark roster, and nothing a run can see differs between that candidate's commit and the new start, its scores and raw runs are reused instead. "Nothing a run can see" means every changed line is in the tests, the README, `harness/proposer.md` or `src/evolve.mjs`, or is a blank or `//` comment line in a module; any other change, `node-rules.md` and the benchmark included, scores the start again. After a promotion and a docs or test commit, the next campaign spends its whole budget on new candidates.
 
@@ -773,7 +881,7 @@ A campaign first scores its starting harness on every search task. When an earli
 6. **Score.** The rest of the search tasks run. Every task is a full devcrew run of the brief in a fresh temporary repository, with `DEVCREW_EVAL=1` and a 45 minute limit; afterwards the hidden checks are copied in and run against the run's integration branch, 5 minutes each. A task passes only if every hidden check is green and the run reached its report; a run that failed keeps half its check score and records the node that failed. A task run that fails for infrastructure reasons is retried once; one paused by a usage limit is not scored and pauses the campaign. Each benchmark run is dropped after scoring.
 7. **Record.** Each task is labeled fixed, regressed, confounded, still failing or still passing against the parent, and the hypothesis gets a verdict: supported, refuted, mixed, cheaper or uncertain. A single unpredicted flip is uncertain, because one run per task is noisy (raise `--repeats` to vote over several). Cost is noisier still: the same harness on the same task has cost $1.07 and $1.68, or $2.47 and $1.30, in two campaigns. So `cheaper` is judged per task, never on the mean: over tasks both candidates ran with the same outcome and no account fallback, there must be at least four, the child must be cheaper on all but one in five of them, and the geometric mean of its cost ratios must be 0.85 or lower. A whole run varies too much to show a real cut in one stage (one candidate cut the test stage by 40 percent on both screened tasks while review noise made one total dearer), so the improver names the stages it expects to cut in `target_stages` before it is scored. Those stages alone then go through the same per-task test, and the whole run must still be cheaper on the whole (geometric mean ratio below 1), so a cut in one stage cannot hide a rise in another. `outcome.json` keeps both sets of ratios. Each result keeps which account answered each node and any fallbacks from its trace. A node other than a build that answered on an account other than its role's first one counts as a fallback too, whatever moved it, so a run done partly on another account never passes as the harness's own result. A flip where either run fell through to another account is confounded: it counts as neither fixed nor regressed for the verdict.
 
-### Choosing and promoting
+### Choosing and Promoting
 
 - The Pareto frontier is every fully scored candidate no other candidate beats on both score (mean share of hidden checks passed) and cost (estimated dollars per task, Codex tokens priced at $1.50 per million).
 - Candidates scoring below the starting harness are dropped (the floor), and so is any candidate that only ties it on score without being cheaper per task by the same test as the `cheaper` verdict; a lower mean cost alone never qualifies. Among the rest, `--mode` picks the one closest to the ideal point with weights on score and cost: `heavy` 2 to 1 (the default), `balanced` 1 to 1, `lite` 1 to 2.
@@ -793,7 +901,7 @@ evo-20261128-061155-c9e9  finished   gen 2/2  best c0002  promoted c0002
 
 A campaign is `running`, `paused`, `failed`, `finished` or `dropped`. `dc evolve status <campaign>` prints the report of a finished one (starting harness and best candidate on search and held-out, the lineage, whether it is promotable) or one line for an unfinished one. Candidates in `INDEX.md` are `proposing`, `screening`, `evaluating`, `evaluated`, `rejected` (lost at screening) or `invalid` (discarded at validation, or the improver failed).
 
-### The benchmark
+### The Benchmark
 
 `bench/` holds eighteen tasks with no dependencies: thirteen for search (`slugify`, `wordfreq`, `roman`, `intervals`, `calc`, `ledger`, `csvsel`, `shopcodes`, `todomigrate`, `invoicer`, `jobqueue`, `stockroom`, `gridcalc`) and five held out (`tempconv`, `semver`, `wrap`, `logsum`, `eventstats`), in Python and Node, each in its own group so held-out tasks share nothing with search tasks. The first six are short single-function briefs. `calc` (an expression grammar with truncating division), `ledger` (a stateful CLI with exit codes and integer cents), `csvsel` (a CSV parser and a CLI over it, with byte-exact output) and `wrap` (greedy wrapping with paragraphs and split words) are harder and get a $5 cap each. Seven start from an existing codebase in `seed/` and change it, the way most real briefs do: `shopcodes` adds discount codes across a Node cart, receipt and CLI; `todomigrate` adds priorities and due dates to a Python to-do CLI with a new file format that must migrate old files without losing data, the seed's own test pins the list order the brief changes, and the seed tracks its `__pycache__` the way some real repositories do; `logsum` adds time, status and top-path reports to a Node log summarizer; `jobqueue` adds retries with backoff, per-key ordering, a start-rate limit and an idle promise to a Node job queue, checked against a fake clock for the exact moment each attempt starts; `eventstats` makes a quadratic Python statistics CLI handle 400,000 lines in under 10 seconds while printing exactly what it printed before (nearest-rank percentiles, case-sensitive status, the header rule), checked against the old code as an oracle, and adds a `--since` filter. `invoicer` is an audit instead: its README is an exact specification and the code breaks it in seven quiet places (rounding of negative halves, tax charged before the discount, the sign of small negative amounts, an exclusive report end date, the order of tied totals, and CSV quotes and line breaks), but the brief names none of them, so it fails a harness that fixes what it is told and does not check the rest. `stockroom` goes further: its brief gives only the symptoms staff report (stocktakes off at sites on local time, orders refused that the report shows as available, partial returns of pack products) for a Python stock CLI whose README is the specification. The causes sit in several modules: times compared as strings in both the sort and the `--at` cut-off, reservation expiry applied only in the report, and returns converted with the shipment's unit in both the ledger and the return limit. Fixing expiry exposes a further bug, an expired reservation named in `ship --ref` counted twice. Each partial fix still fails its check group. The current harness passes it, so it guards against a cheaper change that makes reviews less thorough rather than adding score signal. The same holds for `jobqueue` (passed after 4 build attempts and 2 returns), `eventstats` (passed first try) and `stockroom` (passed with 2 build attempts, $5.23). These seven get an $8 cap each, since review on a changed codebase costs more. `gridcalc` is the largest greenfield brief: a command-line spreadsheet from a two-page `SPEC.md` with a formula grammar, type coercion, error propagation, cycles, rounding on the shortest decimal, number display, and fill that rewrites references but not text literals, checked in ten groups (a 100,000-cell reference chain included). An independent implementation written from the spec alone passed all ten, so each check follows from the spec. The harness passed it too, in one unit and one build attempt for $7.51, so it guards cheaper harnesses (a lighter builder model, say) rather than adding score signal. It gets a $10 cap. Each of them has a hidden check that everything the seed did still works, and only that check passes on the untouched seed. Each has a precise brief, and hidden checks split into named groups for partial credit. Every hidden check passes against a reference solution written from its brief alone. Add a task by creating a folder:
 
@@ -850,7 +958,7 @@ Flags without a PowerShell name pass through `dc` as written: `dc evolve -Genera
 
 Fixed in code: per-task spend is capped at $3 (`budgetUsd` in a task overrides it), a patch may change at most 300 lines, the improver reads the five latest real-run reports and what the three latest finished campaigns tried (each candidate's change, verdict and per-task stage costs against its parent, under "Earlier campaigns" in its INDEX.md, with their intent, outcome and patch files), and Codex tokens are priced at $1.50 per million for cost comparisons.
 
-### Where the design comes from
+### Where the Design Comes From
 
 - [Meta-Harness](https://arxiv.org/abs/2603.28052): the proposer reads the full history of earlier harnesses, with raw traces on a filesystem, rather than summaries; a Pareto frontier over accuracy and cost; held-out evaluation only at the end.
 - [AutoSaddler](https://arxiv.org/abs/2608.23041): capability and steering patches, phased; a screening batch before a wider evaluation; fixed, regressed, still failing and still passing per task; patches that must be general.
@@ -860,6 +968,9 @@ Fixed in code: per-task spend is capped at $3 (`budgetUsd` in a task overrides i
 - [A Self-Improving Coding Agent](https://arxiv.org/abs/2504.15228): a coding agent that edits its own code, scored by a utility that counts cost and time as well as benchmark score.
 - [Darwin Godel Machine](https://arxiv.org/abs/2505.22954): an open archive of every candidate, and evaluation functions hidden from the agent, since visible ones were gamed.
 
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+<!-- CONFIGURATION -->
 ## Configuration
 
 Put overrides in `<project>/.devcrew/config.json`, or settings for every project in `<data root>\config.json` (`dc budget set` writes there). Every key is optional; nested objects merge with the defaults. Settings apply in this order, later ones winning: the defaults, the harness overlay in `harness/config.json`, your settings for every project, then the project's file. Benchmark runs skip your settings, so every candidate runs on the same ones. The budget flags on `dc new` override `budget` for that run, and the run keeps them on resume.
@@ -929,7 +1040,7 @@ Access maps onto each provider:
 
 The short write list is from campaign evo-20261202-081425-3761: the CLI's default set (subagent, skill, scheduling, workflow and web tools with their listings) made every writing session open at about 37k tokens, and the short list opens at about 16k. It passed all 13 search tasks at 0.81 of the starting harness's cost, cheaper on 12.
 
-### Environment variables
+### Environment Variables
 
 | Variable | Effect |
 | --- | --- |
@@ -943,7 +1054,10 @@ The short write list is from campaign evo-20261202-081425-3761: the CLI's defaul
 
 devcrew removes `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `OPENAI_API_KEY` and `CODEX_API_KEY` from Codex, Claude and Devin calls, and sets these for the agents it starts: `CLAUDE_CONFIG_DIR` and `CODEX_HOME` per account, `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1` for Claude unless `globalInstructions` is `"keep"`, and offline switches for package managers (`PIP_NO_INDEX`, `UV_OFFLINE`, `npm_config_offline`, `YARN_ENABLE_OFFLINE_MODE`, `BUN_CONFIG_OFFLINE`, `CARGO_NET_OFFLINE`, `GOPROXY=off`).
 
-## Files and data
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+<!-- FILES AND DATA -->
+## Files and Data
 
 The data root is `%LOCALAPPDATA%\DevCrew` on Windows, `~/.devcrew` elsewhere, or `$DEVCREW_HOME`.
 
@@ -965,6 +1079,9 @@ The data root is `%LOCALAPPDATA%\DevCrew` on Windows, `~/.devcrew` elsewhere, or
 
 Node folders in a run are named by step: `01-spec`, `02-acceptance`, `03-split-<n>`, `04-tests`, `04-scenarios`, `04-tests-fix-<n>`, `unit-<unit>-<attempt>` and `unit-<unit>-<attempt>-review`, `replan-<unit>`, `05-review-<round>`, `05-tests-revise-<round>`, `05-tests-dispute-<round>`, `06-walkthrough`, `06-learn`. Each holds `request.txt` and the provider's raw output: `events.jsonl`, `answer.json` and `schema.json` for Codex; `result.json` (Claude's stream-json output, which ends with the result) and `rules.md` for Claude; `prompt.txt` and `stdout.log` for Devin and command accounts; `handoff.txt` (the answer) for all but Codex; `stderr.log` for all. Finished steps a resume reuses (everything except unit attempts, reviews and test revisions) also have `output.json`.
 
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+<!-- TROUBLESHOOTING -->
 ## Troubleshooting
 
 | You see | Do this |
@@ -997,6 +1114,9 @@ Node folders in a run are named by step: `01-spec`, `02-acceptance`, `03-split-<
 
 `dc trace <run>` shows where time and money went, and every node's prompt and answer are in the run folder.
 
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+<!-- LIMITATIONS -->
 ## Limitations
 
 - `dc ship` ships a run whose review verdict is not pass; it does not ask. Check the verdict first.
@@ -1016,6 +1136,9 @@ Node folders in a run are named by step: `01-spec`, `02-acceptance`, `03-split-<
 - The Windows PowerShell path is the tested one. On macOS and Linux checks run under `sh -c` and the `node` entry point works, but they have seen less use.
 - Tested end to end on small projects (CLIs, a SQLite migration, a CSV converter), not yet on large existing codebases.
 
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+<!-- DEVELOPMENT -->
 ## Development
 
 ```powershell
@@ -1046,10 +1169,64 @@ npm test
 | `src/measure.mjs` | Measured strengths per account and role from the traces of your runs |
 | `src/budget.mjs`, `src/codexUsage.mjs` | Spend caps, Codex subagent metering and Codex usage windows from its session files |
 | `src/report.mjs` | `dc trace` summary |
+| `src/spend.mjs` | `dc usage`: spend per account across runs, real and benchmark apart, and usage windows now |
+| `src/awake.mjs` | Keeps the computer awake while a run, benchmark or campaign works |
 | `src/git.mjs`, `src/glob.mjs`, `src/config.mjs`, `src/util.mjs` | Git helpers and the cache excludes, ownership globs, defaults and devcrew 2 key mapping, data root and utilities |
 | `node-rules.md` | Rules every node gets (part of the overlay evolve may change) |
 | `harness/`, `bench/` | The evolve overlay and the benchmark |
 
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+<!-- CONTRIBUTING -->
+## Contributing
+
+Contributions are welcome. Fork the repo, create a feature branch, and open a pull request.
+
+```sh
+git checkout -b feature/your-feature
+git commit -m "Add your feature"
+git push origin feature/your-feature
+```
+
+Please run the tests first:
+
+```sh
+npm test
+```
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+<!-- LICENSE -->
 ## License
 
-MIT. Copyright teddycitrus.
+Distributed under the MIT License. Copyright teddycitrus. See `LICENSE` for more information.
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+<!-- CONTACT -->
+## Contact
+
+Project Link: [https://github.com/teddycitrus/devcrew](https://github.com/teddycitrus/devcrew)
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+<!-- MARKDOWN LINKS & BADGES -->
+[contributors-shield]: https://img.shields.io/github/contributors/teddycitrus/devcrew.svg?style=for-the-badge&cacheSeconds=60
+[contributors-url]: https://github.com/teddycitrus/devcrew/graphs/contributors
+[forks-shield]: https://img.shields.io/github/forks/teddycitrus/devcrew.svg?style=for-the-badge&cacheSeconds=60
+[forks-url]: https://github.com/teddycitrus/devcrew/network/members
+[stars-shield]: https://img.shields.io/github/stars/teddycitrus/devcrew.svg?style=for-the-badge&cacheSeconds=60
+[stars-url]: https://github.com/teddycitrus/devcrew/stargazers
+[issues-shield]: https://img.shields.io/github/issues/teddycitrus/devcrew.svg?style=for-the-badge&cacheSeconds=60
+[issues-url]: https://github.com/teddycitrus/devcrew/issues
+[license-shield]: https://img.shields.io/github/license/teddycitrus/devcrew.svg?style=for-the-badge&cacheSeconds=60
+[license-url]: https://github.com/teddycitrus/devcrew/blob/master/LICENSE
+
+[Node.js-badge]: https://img.shields.io/badge/Node.js-339933?style=for-the-badge&logo=nodedotjs&logoColor=white
+[Node-url]: https://nodejs.org/
+[JavaScript-badge]: https://img.shields.io/badge/JavaScript-F7DF1E?style=for-the-badge&logo=javascript&logoColor=black
+[JavaScript-url]: https://developer.mozilla.org/en-US/docs/Web/JavaScript
+[PowerShell-badge]: https://img.shields.io/badge/PowerShell-5391FE?style=for-the-badge&logo=powershell&logoColor=white
+[PowerShell-url]: https://learn.microsoft.com/en-us/powershell/
+[Git-badge]: https://img.shields.io/badge/Git-F05032?style=for-the-badge&logo=git&logoColor=white
+[Git-url]: https://git-scm.com/
