@@ -65,6 +65,14 @@ export function scopeFindings(review) {
   return { review: { ...review, verdict, findings: kept, optional_polish: polish }, demoted }
 }
 
+// The same rule for the review of one wide unit: a return with basis "beyond" is a pass with a note. Run
+// 20261130-145123-74cf returned finished work over an id of more than 4300 digits, which left the unit
+// held and cost a fix unit and two more review rounds.
+export function scopeUnitReview(review) {
+  if (review.verdict !== 'return' || review.basis !== 'beyond') return { review, polish: null }
+  return { review: { ...review, verdict: 'pass' }, polish: `${review.reason} (beyond the request)` }
+}
+
 export async function prepareProject(project) {
   ensureDir(project)
   if (!(await isRepoRoot(project))) {
@@ -372,9 +380,11 @@ async function execute({ state, agents: injected, interactive, ask }) {
     // Checks broken for another reason go back to the test writer (twice at most).
     for (let fix = 0; !state.testsChecked && !Object.keys(state.units).length; fix++) {
       const problems = []
+      const redNow = new Set()
       for (const u of plan.units.filter(x => x.lane !== 'hard')) {
         for (const c of await runChecks(integ, u.checks, checkOpts)) {
           if (c.ok) { say(`  Note: ${u.id}'s check "${c.command}" passes before any work, so it cannot fail it.`); continue }
+          redNow.add(c.command)
           const verdict = classifyRed(c, { testFiles: protectedFiles, owned: plan.units.flatMap(x => x.owns) })
           if (verdict.wrong) problems.push({ unit: u.id, command: c.command, why: verdict.why, output: tail(c.output, 600) })
         }
@@ -386,6 +396,7 @@ async function execute({ state, agents: injected, interactive, ask }) {
       problems.push(...foreignReferences(plan.units, { testFiles: protectedFiles, contents, exists: inRepo }))
       trace.log({ node: `precheck-${fix + 1}`, problems: problems.map(p => `${p.command}: ${p.why}`) })
       state.testProblems = problems
+      state.redBefore = [...redNow]
       save()
       if (!problems.length) break
       problems.forEach(p => say(`  ${p.command} fails for the wrong reason: ${p.why}.`))
@@ -412,6 +423,56 @@ async function execute({ state, agents: injected, interactive, ask }) {
     state.testsChecked = true
     save()
 
+    // The test writer may change checks after work has started, and a check its own author can empty is no
+    // gate. So every revision is checked in turn: on the tree as it was before any work, with the revised
+    // tests in place, each check that was red then must still be red. Returns the ones that now pass there.
+    const passWithoutWork = async () => {
+      if (!state.redBefore?.length) return []
+      const dir = path.join(wtRoot, '_before')
+      await gitTry(project, 'worktree', 'remove', '--force', dir)
+      await git(project, 'worktree', 'add', '-q', '--detach', dir, state.beforeTests)
+      try {
+        for (const f of new Set([...plan.test_files, ...state.testWriterFiles])) {
+          const from = path.join(integ, f)
+          if (!fs.existsSync(from)) { fs.rmSync(path.join(dir, f), { force: true }); continue }
+          if (!fs.statSync(from).isFile()) continue
+          ensureDir(path.dirname(path.join(dir, f)))
+          fs.copyFileSync(from, path.join(dir, f))
+        }
+        const seen = new Set()
+        const checks = plan.units.filter(u => u.lane !== 'hard').flatMap(u => u.checks)
+          .filter(c => state.redBefore.includes(c.command) && !seen.has(c.command) && seen.add(c.command))
+        return (await runChecks(dir, checks, checkOpts)).filter(c => c.ok).map(c => c.command)
+      } finally {
+        await gitTry(project, 'worktree', 'remove', '--force', dir)
+      }
+    }
+    // One revision of the checks by the test writer. It is undone when it leaves a check that passes with
+    // none of the work done; one that stands is listed in the report and named to the integration reviewer.
+    const reviseChecks = async ({ name, prompt, message, why }) => {
+      const before = await git(integ, 'rev-parse', 'HEAD')
+      const prior = { testWriterFiles: state.testWriterFiles, protectedFiles: state.protectedFiles }
+      const answer = await node(name, dir => call({
+        node: 'tests-revise', stageDir: dir, cwd: integ, prompt, schema: S.TESTS, effort: cfg.effort.tests, avoid: mainBuilders(),
+      }).then(r => r.answer), { cache: false })
+      protectedFiles = await writerCommit(message)
+      const notes = String(answer.notes ?? '').trim()
+      if ((await git(integ, 'rev-parse', 'HEAD')) === before) return { changed: false, notes }
+      const empty = await passWithoutWork()
+      if (empty.length) {
+        await git(integ, 'reset', '-q', '--hard', before)
+        Object.assign(state, prior)
+        protectedFiles = state.protectedFiles
+        trace.log({ node: 'revision-undone', at: name, passes: empty })
+        save()
+        say(`  The revision is undone: ${empty.join(', ')} would pass with none of the work done.`)
+        return { changed: false, undone: empty, notes }
+      }
+      ;(state.checkRevisions ??= []).push({ why, files: await changedFiles(integ, before), notes: notes.slice(0, 600) })
+      save()
+      return { changed: true, notes }
+    }
+
     // The unit graph. Each unit loops inside its own node; the gate decides; merges are code.
     state.known ??= [...plan.units]
     const known = state.known
@@ -429,6 +490,8 @@ async function execute({ state, agents: injected, interactive, ask }) {
     save()
     const unitState = state.unitStates
     const learnLog = state.learn
+    // True while a disputed check can still be settled (until the unit graph and its disputes are done).
+    let disputesOpen = true
 
     const record = (u, st, res) => {
       const prior = state.units[u.id] ?? {}
@@ -440,6 +503,16 @@ async function execute({ state, agents: injected, interactive, ask }) {
         costUsd: st?.history.reduce((s, a) => s + (a.costUsd ?? 0), 0) ?? 0,
       }
       save()
+    }
+
+    const scopedUnitReview = (u, answer) => {
+      const { review, polish } = scopeUnitReview(answer)
+      if (polish) {
+        state.unitPolish = [...new Set([...(state.unitPolish ?? []), `${u.id}: ${polish}`])]
+        trace.log({ node: `unit-review-scope:${u.id}`, demoted: answer.reason })
+        say(`  ${u.id}: the review's finding goes beyond the request and is listed as optional polish: ${answer.reason.slice(0, 200)}`)
+      }
+      return review
     }
 
     let mergeQueue = Promise.resolve()
@@ -515,7 +588,7 @@ async function execute({ state, agents: injected, interactive, ask }) {
               node: `unit-review:${u.id}`, stageDir: dir, cwd: st.wt, prompt: P.unitReview({ unit: u, diff, checks }),
               schema: S.UNIT_REVIEW, effort: cfg.effort.unitReview, avoid: [st.account].filter(Boolean),
             }), { cache: false })
-            verdict = gate({ ...evidence, review: r.answer })
+            verdict = gate({ ...evidence, review: scopedUnitReview(u, r.answer) })
           } catch (err) {
             if (err.limited) { st.history.pop(); unitState[u.id] = st; save(); return pause(err) }
             verdict = { decision: 'hold', infra: true, reason: `The review step failed, so the gate stays shut. ${err.message}` }
@@ -541,7 +614,11 @@ async function execute({ state, agents: injected, interactive, ask }) {
           say(`  ${u.id}: held for you. ${verdict.reason}`)
           return { status: 'held', reason: verdict.reason, infra: Boolean(verdict.infra) }
         }
-        if (out.answer.check_dispute?.trim() && n >= 2) {
+        // A disputed red check goes to a ruling on the first dispute: in all ten recorded cases up to
+        // 2026-12-02 the second attempt came back with the same red check. Each unit gets one ruling, and
+        // after it a dispute no longer stops the unit, so disputing is not a way out of the work.
+        const red = checks.some(c => !c.ok)
+        if (out.answer.check_dispute?.trim() && !st.ruled && (n >= 2 || (red && disputesOpen))) {
           return { status: 'held', reason: `${out.accountLabel ?? 'The builder'} disputes a check: ${out.answer.check_dispute}` }
         }
         const env = envelope({
@@ -688,7 +765,7 @@ async function execute({ state, agents: injected, interactive, ask }) {
               prompt: P.unitReview({ unit: u, diff, checks }),
               schema: S.UNIT_REVIEW, effort: cfg.effort.unitReview, avoid: [st.account].filter(Boolean),
             }), { cache: false })
-            verdict = gate({ ...evidence, review: r.answer })
+            verdict = gate({ ...evidence, review: scopedUnitReview(u, r.answer) })
           } catch (err) {
             if (err.limited) pause(err)
             verdict = { decision: 'hold', reason: err.message }
@@ -702,6 +779,7 @@ async function execute({ state, agents: injected, interactive, ask }) {
           recovered.push(u.id)
         } else {
           await git(integ, 'reset', '-q', '--hard', head)
+          rec.recheck = verdict.reason ?? 'not green'
           say(`  ${u.id}: still held. On the integrated build: ${verdict.reason ?? 'not green'}.`)
         }
         save()
@@ -715,34 +793,68 @@ async function execute({ state, agents: injected, interactive, ask }) {
     // to the test writer, who may change tests and judges it against the request. If a check changes, the
     // held unit's branch gets one more try on the new checks. Run 20261202-080819-f4d2 held its only unit
     // on a test that wanted a lone CR in the output and also asserted no output holds a CR, and failed.
-    const openDisputes = known.filter(u => {
+    // A unit still held after the ruling goes back to its builder with it, and must now meet the checks.
+    const findDisputes = () => known.filter(u => {
       const rec = state.units[u.id]
-      return rec?.status === 'held' && u.lane !== 'hard' && rec.recheckedOnIntegration && !rec.disputeToWriter && /disputes a check/.test(rec.reason ?? '')
+      return rec?.status === 'held' && u.lane !== 'hard' && rec.recheckedOnIntegration && !rec.disputeToWriter && !unitState[u.id]?.ruled && /disputes a check/.test(rec.reason ?? '')
     })
-    if (openDisputes.length && !state.paused && !budgetNow().over) {
+    const returnWithRuling = async (u, ruling) => {
+      const st = unitState[u.id]
+      if (!st?.wt || !fs.existsSync(st.wt)) return false
+      await commitWork(st.wt, `unit ${u.id} before the ruling`, u.owns)
+      if ((await gitTry(st.wt, 'merge', '-q', '--no-edit', state.branch)).code !== 0) {
+        await gitTry(st.wt, 'merge', '--abort')
+        return false
+      }
+      // The worktree now holds the merged build, so the unit's own work is its diff against that.
+      st.base = await git(integ, 'rev-parse', 'HEAD')
+      st.ruled = true
+      delete st.exhausted
+      st.envelopes.push(envelope({
+        unit: u.id,
+        reason: ruling.changed ? 'Your dispute was judged against the request and the checks were revised. Your work does not pass the revised checks yet.' : 'Your dispute was judged against the request and the checks stand as they are.',
+        evidence: [ruling.notes || 'The test writer gave no notes.', state.units[u.id]?.recheck ? `On the merged build: ${state.units[u.id].recheck}` : ''].filter(Boolean).join('\n'),
+        scope: `This ruling is final. Make the checks pass by changing only ${u.owns.join(', ')}.`,
+      }))
+      delete state.units[u.id]
+      save()
+      return true
+    }
+    for (let round = 1, openDisputes; (openDisputes = findDisputes()).length && !state.paused && !budgetNow().over; round++) {
       say(`Returning ${openDisputes.length} disputed check(s) to the test writer.`)
       for (const u of openDisputes) state.units[u.id].disputeToWriter = true
       save()
-      const before = await git(integ, 'rev-parse', 'HEAD')
       const disputes = openDisputes.map(u => ({ unit: u.id, goal: u.goal, checks: u.checks.map(c => c.command), dispute: state.units[u.id].reason.replace(/^.*?disputes a check: /, '') }))
+      let ruling = null
       try {
-        await node('05-tests-dispute', dir => call({
-          node: 'tests-revise', stageDir: dir, cwd: integ, prompt: P.testsDispute({ disputes, brief, specOut, criteria, plan, protectedFiles }),
-          schema: S.TESTS, effort: cfg.effort.tests, avoid: mainBuilders(),
-        }).then(r => r.answer), { cache: false })
-        protectedFiles = await writerCommit('revised disputed acceptance tests')
+        ruling = await reviseChecks({
+          name: round === 1 ? '05-tests-dispute' : `05-tests-ruling-${round}`, message: 'revised disputed acceptance tests',
+          prompt: P.testsDispute({ disputes, brief, specOut, criteria, plan, protectedFiles }),
+          why: `${openDisputes.map(u => u.id).join(', ')} disputed a check: ${disputes.map(d => d.dispute).join(' | ').slice(0, 400)}`,
+        })
       } catch (err) {
         if (err.limited) pause(err)
         else say(`  The test writer could not judge the disputes: ${err.message}`)
       }
-      const changed = (await git(integ, 'rev-parse', 'HEAD')) !== before
-      trace.log({ node: 'tests-dispute', units: openDisputes.map(u => u.id), changed })
+      const changed = Boolean(ruling?.changed)
+      trace.log({ node: 'tests-dispute', units: openDisputes.map(u => u.id), changed, kept: Boolean(ruling && !changed && !ruling.undone), ...(ruling?.undone ? { undone: ruling.undone } : {}) })
       if (changed) {
         for (const u of openDisputes) state.units[u.id].recheckedOnIntegration = false
         save()
         while (!state.paused && (await recoverDisputed()).length) await runGraph()
-      } else if (!state.paused) say('  The test writer kept the checks as they are.')
+      } else if (ruling?.undone) {
+        for (const u of openDisputes) state.units[u.id].reason += ` The test writer's revision was undone: ${ruling.undone.join(', ')} would have passed with none of the work done.`
+        save()
+      } else if (ruling) say('  The test writer kept the checks as they are.')
+      if (!ruling || ruling.undone || state.paused) continue
+      const back = []
+      for (const u of openDisputes.filter(x => state.units[x.id]?.status === 'held')) if (await returnWithRuling(u, ruling)) back.push(u.id)
+      if (!back.length) continue
+      say(`Returning ${back.join(', ')} to the builder with the ruling.`)
+      await runGraph()
+      while (!state.paused && (await recoverDisputed()).length) await runGraph()
     }
+    disputesOpen = false
 
     stopIfPaused()
 
@@ -780,13 +892,13 @@ async function execute({ state, agents: injected, interactive, ask }) {
       try {
         const r = await node(`05-review-${round}`, dir => call({
           node: 'review', stageDir: dir, cwd: scratch, effort: cfg.effort.review, avoid: builtBy,
-          prompt: P.review({ brief, specOut, criteria, scenarioList, units: merged(), checkResults: results, round }),
+          prompt: P.review({ brief, specOut, criteria, scenarioList, units: merged(), checkResults: results, round, revisions: state.checkRevisions ?? [] }),
           schema: S.REVIEW,
         }), { cache: false })
         review = r.answer
         commands = r.commands ?? []
         reviewer = r.accountLabel ?? reviewer
-        parsedCommands = r.provider === 'codex'
+        parsedCommands = r.provider === 'codex' || (r.provider === 'claude' && Array.isArray(r.commands))
       } finally {
         await gitTry(project, 'worktree', 'remove', '--force', scratch)
       }
@@ -799,8 +911,8 @@ async function execute({ state, agents: injected, interactive, ask }) {
         trace.log({ node: `review-scope-${round}`, demoted: scoped.demoted.map(f => f.reason), verdict: scoped.review.verdict })
       }
       review = scoped.review
-      // A pass needs a command that succeeded. Codex's own commands are parsed from its event log; other
-      // providers' are not, so their pass counts only on the harness's green checks.
+      // A pass needs a command that succeeded. Codex's and Claude's own commands are read from their event
+      // logs; other providers' are not, so their pass counts only on the harness's green checks.
       const evidenced = parsedCommands ? commands.some(c => c.exitCode === 0) : results.length > 0 && results.every(c => c.ok)
       if (review.verdict === 'pass' && !evidenced) {
         say(`  ${reviewer} said pass without a command that succeeded. That is not evidence, so it counts as blocked.`)
@@ -838,11 +950,11 @@ async function execute({ state, agents: injected, interactive, ask }) {
         if (budgetNow().over) { skip(`revising the checks (round ${round})`); return }
         say(`Returning ${list.length} finding(s) ${why} to the test writer.`)
         try {
-          await node(name, dir => call({
-            node: 'tests-revise', stageDir: dir, cwd: integ, prompt: P.testsRevise({ findings: list, plan, protectedFiles }),
-            schema: S.TESTS, effort: cfg.effort.tests, avoid: mainBuilders(),
-          }).then(r => r.answer), { cache: false })
-          protectedFiles = await writerCommit(`revised acceptance tests (round ${round})`)
+          const revision = await reviseChecks({
+            name, message: `revised acceptance tests (round ${round})`, prompt: P.testsRevise({ findings: list, plan, protectedFiles }),
+            why: `review round ${round}: ${list.map(f => f.reason).join(' | ').slice(0, 400)}`,
+          })
+          if (revision.undone) return
           progressed = true
           learnLog.findings.push(`${list.map(f => f.reason).join('; ')}\nACCEPTED  the test writer revised the checks`)
         } catch (err) {
@@ -1029,6 +1141,10 @@ async function execute({ state, agents: injected, interactive, ask }) {
       '',
       list((state.testProblems ?? []).map(p => `${p.command}: ${p.why}`)),
       '',
+      '## Checks changed after work started',
+      '',
+      list((state.checkRevisions ?? []).map(r => `${r.files.join(', ')} (${cell(r.why)})${r.notes ? `: ${cell(r.notes)}` : ''}`)),
+      '',
       '## Skipped',
       '',
       list(state.skipped),
@@ -1039,7 +1155,7 @@ async function execute({ state, agents: injected, interactive, ask }) {
       '',
       '## Optional polish',
       '',
-      list(review?.optional_polish ?? []),
+      list([...(review?.optional_polish ?? []), ...(state.unitPolish ?? [])]),
       '',
       '## New constraints',
       '',

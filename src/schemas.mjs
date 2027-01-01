@@ -64,6 +64,7 @@ export const UNIT_REVIEW = obj({
   reason: str,
   evidence: str,
   scope: str,
+  basis: { type: 'string', enum: [...FINDING_BASES, 'none'] },
 })
 
 export const REVIEW = obj({

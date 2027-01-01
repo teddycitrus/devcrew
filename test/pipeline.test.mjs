@@ -33,7 +33,8 @@ const CLI_STRICT = "const { double } = require('./double.js')\nconst n = Number(
 
 // opts: brokenTest, doubleWrongTimes, strayEdit, reviewFindsOnce, crashReview, cost, gaps, limitCli,
 // limitUnitReview, cliBreaksOnCorrection, doubleAlwaysWrong, reviewFindsTestGap, reviewFindsNew, limitFix,
-// ownsTestConfig, missingDep, unitFixture, codexLimitFrom, proLimitFrom, hardFinding, foreignTest, missingEdge
+// ownsTestConfig, missingDep, unitFixture, codexLimitFrom, proLimitFrom, hardFinding, foreignTest, missingEdge,
+// contradictoryTest, wrongDispute, writerKeeps, writerGuts, unitReviewBeyond, claudeReviewRan
 function fakeAgents(calls, opts = {}) {
   const count = {}
   const n = key => (count[key] = (count[key] ?? 0) + 1)
@@ -91,6 +92,11 @@ function fakeAgents(calls, opts = {}) {
         return codexOut({ files: ['test/double.test.js', 'test/cli.test.js'], results: [], notes: '' })
       }
       if (node === 'tests-revise') {
+        if (opts.writerKeeps) return codexOut({ files: [], results: [], notes: 'The request asks for 12 on 6, so the check stands.' })
+        if (opts.writerGuts) {
+          write(cwd, 'test/cli.test.js', "require('assert').ok(true)\n")
+          return codexOut({ files: ['test/cli.test.js'], results: [], notes: 'simplified the test' })
+        }
         write(cwd, 'test/cli.test.js', `${CLI_TEST}assert.throws(() => execFileSync(process.execPath, ['src/cli.js', 'abc'], { stdio: 'pipe' }), e => e.status === 2)\n`)
         return codexOut({ files: ['test/cli.test.js'], results: [], notes: 'covered bad input' })
       }
@@ -101,7 +107,8 @@ function fakeAgents(calls, opts = {}) {
       }
       if (node.startsWith('unit-review:')) {
         if (opts.limitUnitReview && n('limitReview') === 1) throw new AgentError('Codex hit its usage limit at unit-review: You have hit your usage limit.', cwd, { tokens: 10, limited: true })
-        return codexOut({ verdict: 'pass', reason: '', evidence: '', scope: '' })
+        if (opts.unitReviewBeyond) return codexOut({ verdict: 'return', reason: 'an argument of 5000 digits loses precision', evidence: 'src/cli.js:2', scope: 'src/cli.js', basis: 'beyond' })
+        return codexOut({ verdict: 'pass', reason: '', evidence: '', scope: '', basis: 'none' })
       }
       if (node === 'review') {
         if (opts.crashReview && n('crash') === 1) throw new Error('network down')
@@ -176,7 +183,7 @@ function fakeAgents(calls, opts = {}) {
       if (account === 'max' && /^(spec|split|tests|tests-fix|tests-revise|review|replan|unit-review:)/.test(node)) {
         prompts[`max-for-codex:${node}`] = { tools, allowedTools, disallowedTools }
         const r = await this.codexWork({ node, cwd, prompt })
-        return claudeOut(r.answer)
+        return { ...claudeOut(r.answer), ...(opts.claudeReviewRan && node === 'review' ? { commands: opts.claudeReviewRan } : {}) }
       }
       prompts[`${node}#${calls.length}`] = prompt
       if (node === 'acceptance') return claudeOut({ criteria: [{ id: 'a1', text: 'cli 6 prints 12', kind: 'requirement' }], journey: 'run it', tradeoff: 'none', gaps: opts.gaps ?? [] })
@@ -197,6 +204,10 @@ function fakeAgents(calls, opts = {}) {
         const k = n('cli')
         if (opts.cliRefusesFix && k > 1) {
           return claudeOut({ summary: 'I made no changes: the fix would break test/cli.test.js, which I may not edit.', handoff: 'src/cli.js', check_dispute: 'test/cli.test.js pins the current usage line' }, `sess-cli-${k}`)
+        }
+        if (opts.wrongDispute && k === 1) {
+          write(cwd, 'src/cli.js', "process.stdout.write('twelve\\n')\n")
+          return claudeOut({ summary: 'cli', handoff: 'src/cli.js', check_dispute: 'the test should accept the word twelve' }, 'sess-cli-1')
         }
         if (opts.unitFixture) write(cwd, 'test/fixtures/input.json', '[6]\n')
         if (opts.strayEdit && k === 1) write(cwd, 'README.md', 'stray edit outside scope\n')
@@ -264,6 +275,7 @@ test('a unit held for a check that needed a parallel unit\'s work merges once th
   assert.equal(state.units.double.status, 'merged')
   assert.equal(state.units.cli.status, 'merged')
   assert.match(state.units.cli.reason, /Held for a disputed check, then merged/)
+  assert.equal(calls.filter(c => /unit:cli/.test(c)).length, 1, 'a disputed red check costs one attempt, not two')
   assert.ok(calls.includes('codex:unit-review:cli'), 'the wide cli unit is reviewed before it stays merged')
   assert.ok(!calls.some(c => /unit:fix-/.test(c)), 'no fix unit rebuilds the held work')
   assert.equal(state.review, 'pass')
@@ -285,6 +297,53 @@ test('a check that contradicts itself goes from the disputing builder to the tes
   assert.ok(!calls.some(c => /unit:fix-/.test(c)), 'no fix unit rebuilds the held work')
   assert.equal(state.review, 'pass')
   assert.doesNotMatch(gitIn(project)('show', `${state.branch}:test/cli.test.js`), /output has a newline/)
+  assert.equal(calls.filter(c => /unit:cli/.test(c)).length, 1, 'the builder is not asked to try a broken check twice')
+  assert.match(agents.prompts.review, /Test files changed after work started[\s\S]*test\/cli\.test\.js/, 'the reviewer is told which checks moved')
+  assert.match(fs.readFileSync(path.join(home, 'runs', state.runId, 'report.md'), 'utf8'), /## Checks changed after work started\s+- test\/cli\.test\.js \(cli disputed a check/)
+})
+
+test('a dispute the test writer rejects goes back to the builder with the ruling, and the unit must then pass', { timeout: 300000 }, async () => {
+  const project = freshProject()
+  const calls = []
+  const agents = fakeAgents(calls, { wrongDispute: true, writerKeeps: true })
+  const state = await newRun({ project, brief: 'Build a doubling CLI', agents })
+  const trace = fs.readFileSync(path.join(home, 'runs', state.runId, 'trace.jsonl'), 'utf8')
+  assert.match(trace, /"node":"tests-dispute","units":\["cli"\],"changed":false,"kept":true/)
+  const second = Object.entries(agents.prompts).filter(([k]) => k.startsWith('unit:cli#')).at(-1)[1]
+  assert.match(second, /the checks stand as they are/)
+  assert.match(second, /The request asks for 12 on 6, so the check stands/)
+  assert.equal(state.units.cli.status, 'merged')
+  assert.equal(state.units.cli.attempts, 2)
+  assert.equal(state.checkRevisions, undefined, 'no check changed')
+  assert.equal(state.review, 'pass')
+})
+
+test('a revision that leaves a check passing with none of the work done is undone, and the unit waits for a person', { timeout: 300000 }, async () => {
+  const project = freshProject()
+  const calls = []
+  const agents = fakeAgents(calls, { contradictoryTest: true, writerGuts: true })
+  const state = await newRun({ project, brief: 'Build a doubling CLI', agents })
+  const trace = fs.readFileSync(path.join(home, 'runs', state.runId, 'trace.jsonl'), 'utf8')
+  assert.match(trace, /"node":"revision-undone","at":"05-tests-dispute","passes":\["node test\/cli\.test\.js"\]/)
+  assert.equal(state.units.cli.status, 'held')
+  assert.match(state.units.cli.reason, /revision was undone: node test\/cli\.test\.js would have passed with none of the work done/)
+  assert.match(gitIn(project)('show', `${state.branch}:test/cli.test.js`), /execFileSync/, 'the original check is back')
+  assert.equal(state.checkRevisions, undefined)
+})
+
+test('a unit review that returns work over input nobody asked about is a pass with a note', { timeout: 300000 }, async () => {
+  const project = freshProject()
+  const calls = []
+  const state = await newRun({ project, brief: 'Build a doubling CLI', agents: fakeAgents(calls, { unitReviewBeyond: true }) })
+  assert.equal(state.units.cli.status, 'merged')
+  assert.equal(state.units.cli.attempts, 1)
+  assert.match(fs.readFileSync(path.join(home, 'runs', state.runId, 'report.md'), 'utf8'), /## Optional polish[\s\S]*cli: an argument of 5000 digits loses precision \(beyond the request\)/)
+})
+
+test('a Claude reviewer that passes the build without running a command is not evidence', { timeout: 300000 }, async () => {
+  const roster = [[{ id: 'max', provider: 'claude', plan: 'max' }], { architect: ['max'], tester: ['max'], reviewer: ['max'], builder: ['max'], outsider: ['max'], learner: ['max'] }]
+  const ran = async commands => (await newRun({ project: crewProject(...roster), brief: 'Build a doubling CLI', agents: fakeAgents([], { claudeReviewRan: commands }) })).review
+  assert.deepEqual(await Promise.all([ran([]), ran([{ command: 'node src/cli.js 6', exitCode: 0 }])]), ['blocked', 'pass'])
 })
 
 test('a unit test that needs a file a later unit writes goes back to the test writer before work starts', { timeout: 300000 }, async () => {

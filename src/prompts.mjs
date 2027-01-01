@@ -308,6 +308,8 @@ export function unitReview({ unit, diff, checks }) {
 
 Look only for concrete defects the checks could miss: callers this breaks, a contract dependents rely on that changed, data loss, a security hole. Return pass unless you can name a defect with evidence. Optional polish is not a defect.
 
+A return has a basis: criterion or request (it breaks something the goal below states), constraint (it breaks an existing behavior or a contract dependents rely on), defect (a crash, wrong result, data loss or security hole on input the goal covers or a typical user would give), or beyond (everything else, such as numeric overflow, huge or adversarial inputs and formats the goal never mentions). The harness treats a return with basis beyond as a pass and lists it as optional polish. Use none when you pass.
+
 Unit ${unit.id}: ${unit.goal}
 It promised dependents: ${unit.handoff || '(nothing specific)'}
 
@@ -317,10 +319,10 @@ ${list(checks.map(c => c.command))}
 Diff:
 ${diff}
 
-Return verdict, reason, evidence (file and line, expected versus actual) and scope (the smallest change that fixes it). Use empty strings when you pass.`
+Return verdict, reason, evidence (file and line, expected versus actual), scope (the smallest change that fixes it) and basis. Use empty strings, and basis none, when you pass.`
 }
 
-export function review({ brief, specOut, criteria, scenarioList, units, checkResults, round }) {
+export function review({ brief, specOut, criteria, scenarioList, units, checkResults, round, revisions = [] }) {
   return `You are the integration reviewer and tester. All units are merged into the working directory, a scratch checkout you may modify freely; nothing you change here is kept.
 
 Inspect the files, then run real build, test and smoke commands yourself. Exercise the main user path, the edge cases and one failure path. Use the QA scenarios below. Record the actual commands and outcomes. Verify every claim yourself.
@@ -363,7 +365,10 @@ ${units.map(u => `- ${u.id} (${u.lane}): ${u.goal}; owns ${u.owns.join(', ')}`).
 
 Deterministic checks the harness just ran:
 ${checkResults.map(c => `- ${c.ok ? 'GREEN' : 'RED'} ${c.command}${c.ok ? '' : ` (exit ${c.code}): ${c.output.trim().split('\n').slice(-4).join(' | ')}`}`).join('\n')}
-
+${revisions.length ? `
+Test files changed after work started. Their green results say less than the others, so check the behavior they cover yourself against the original request:
+${revisions.map(r => `- ${r.files.join(', ')}`).join('\n')}
+` : ''}
 ${SHELL}`
 }
 

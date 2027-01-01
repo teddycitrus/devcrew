@@ -101,3 +101,13 @@ test('Claude nodes run without personal skills and commands unless global instru
   assert.ok((await argsOf({})).includes('--disable-slash-commands'))
   assert.ok(!(await argsOf({ globalInstructions: 'keep' })).includes('--disable-slash-commands'))
 })
+
+test('the commands a Claude call ran are read from its event stream, and a stream without events says nothing', async () => {
+  const { claudeCommands } = await import('../src/harness.mjs')
+  const use = (id, name, input) => JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', id, name, input }] } })
+  const done = (id, is_error) => JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: id, is_error }] } })
+  const stream = [use('a', 'Bash', { command: 'npm test' }), done('a', false), use('b', 'PowerShell', { command: 'node x.js' }), done('b', true), use('c', 'Read', { file_path: 'x.js' }), done('c', false), '{"type":"result"}'].join('\n')
+  assert.deepEqual(claudeCommands(stream), [{ command: 'npm test', exitCode: 0 }, { command: 'node x.js', exitCode: 1 }])
+  assert.deepEqual(claudeCommands(`${use('c', 'Read', { file_path: 'x.js' })}\n${done('c', false)}`), [], 'reading files is not running anything')
+  assert.equal(claudeCommands('{"type":"result","result":"pass"}'), undefined)
+})

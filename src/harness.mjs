@@ -206,6 +206,26 @@ function parseCodexEvents(text) {
   return { commands, tokens, threadId, error }
 }
 
+// The commands a Claude call ran, from its event stream, in the shape Codex's log gives: what it ran and
+// how that exited. Undefined when the output holds no events to read (the plain json format), which is not
+// the same as having run nothing.
+export function claudeCommands(text) {
+  const ran = new Map()
+  let events = false
+  for (const line of String(text ?? '').split(/\r?\n/)) {
+    if (!line.trim()) continue
+    let ev
+    try { ev = JSON.parse(line) } catch { continue }
+    if (ev?.type === 'assistant') events = true
+    if (!Array.isArray(ev?.message?.content)) continue
+    for (const c of ev.message.content) {
+      if (c?.type === 'tool_use' && /^(Bash|PowerShell)$/.test(c.name)) ran.set(c.id, { command: c.input?.command ?? '', exitCode: null })
+      else if (c?.type === 'tool_result' && ran.has(c.tool_use_id)) ran.get(c.tool_use_id).exitCode = c.is_error ? 1 : 0
+    }
+  }
+  return events ? [...ran.values()] : undefined
+}
+
 export function makeAgents({ cfg, trace }) {
   const minutes = m => m * 60 * 1000
 
@@ -311,7 +331,7 @@ export function makeAgents({ cfg, trace }) {
       }
       if (answer != null) {
         writeText(path.join(stageDir, 'handoff.txt'), typeof answer === 'string' ? answer : JSON.stringify(answer, null, 2))
-        return { answer, sessionId: result.session_id, costUsd: spent + cost, claudeTokens: spentTokens + toks, turns: result.num_turns ?? 0, denials, windows, model: ranOn, extraUsage }
+        return { answer, sessionId: result.session_id, costUsd: spent + cost, claudeTokens: spentTokens + toks, turns: result.num_turns ?? 0, denials, windows, model: ranOn, extraUsage, commands: claudeCommands(r.stdout) }
       }
       spent += cost
       spentTokens += toks
