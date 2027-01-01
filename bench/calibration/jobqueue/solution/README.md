@@ -20,7 +20,7 @@ await q.onIdle()
 
 ## queue.add(fn, options)
 
-Queues `fn`, a function that returns a value or a promise, and returns a promise for its result. Jobs start in the order they were added, as soon as fewer than `concurrency` are running. A job never starts synchronously inside `add`. `add` throws a `TypeError` when `fn` is not a function.
+Queues `fn`, a function that returns a value or a promise, and returns a promise for its result. Whenever fewer than `concurrency` are running and `perSecond` allows another start, the next job is a retry whose wait is over or, with none, the earliest added job that its `key` does not hold back. A job never starts synchronously inside `add`. `add` throws a `TypeError` when `fn` is not a function.
 
 | Option | Default | Meaning |
 |---|---|---|

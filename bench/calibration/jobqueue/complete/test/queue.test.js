@@ -160,6 +160,25 @@ test('a timer that fires early neither loses a retry nor starts it early', async
   assert.deepEqual(at, [0, 100])
 })
 
+test('a start is picked, checked against the limit and dated by one reading of the clock', async () => {
+  for (const perSecond of [1, 2]) {
+    const clock = fakeClock()
+    // The clock moves on to 1000, when A's wait ends, at the second reading after B is added.
+    let reads = -1
+    let last = 0
+    const now = () => (last = Math.max(clock.now(), reads >= 0 && ++reads > 1 ? 1000 : 0))
+    const q = createQueue({ perSecond, clock: { ...clock, now } })
+    const starts = []
+    q.add(() => { starts.push('A'); if (starts.length === 1) throw new Error('once') }, { retries: 1, backoffMs: 1000 })
+    await clock.advance(999)
+    reads = 0
+    q.add(() => starts.push(last < 1000 ? 'B before the wait ended' : 'B'))
+    await tick()
+    await clock.advance(5000)
+    assert.deepEqual(starts, perSecond === 1 ? ['A', 'A', 'B'] : ['A', 'B before the wait ended', 'A'])
+  }
+})
+
 test('the limit counts when attempts really start, even if code blocks after add', async () => {
   const clock = fakeClock()
   let skip = 0

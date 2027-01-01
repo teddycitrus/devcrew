@@ -106,8 +106,12 @@
       "about": "a job that has not started can go ahead of a retry that came due at the same moment as the rate limit",
       "edits": [
         {
-          "find": "    takeDue()\n    if (retries.length)",
-          "replace": "    if (retries.length)"
+          "find": "  function candidate(now) {\n    takeDue(now)\n",
+          "replace": "  function candidate() {\n"
+        },
+        {
+          "find": "const found = candidate(now)",
+          "replace": "const found = candidate()"
         },
         {
           "find": "  // Moves retries whose wait is over to the ready list. Another timer due at the same moment may fire\n  // first, and the retry still goes ahead of jobs that have not started.\n",

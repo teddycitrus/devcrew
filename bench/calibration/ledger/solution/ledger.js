@@ -13,7 +13,8 @@ class LedgerError extends Error {
 }
 const usage = message => new LedgerError(2, message)
 
-// Balances are BigInt cents, exact at any size. JSON has no such number, so the file holds them as digits.
+// Balances are BigInt cents, exact at any size. The file holds them as numbers, or as digits in a string once
+// a number would round them.
 function load() {
   let text
   try {
@@ -25,9 +26,11 @@ function load() {
   return new Map(Object.entries(JSON.parse(text)).map(([name, cents]) => [name, BigInt(cents)]))
 }
 
+const stored = cents => (cents <= Number.MAX_SAFE_INTEGER ? Number(cents) : String(cents))
+
 function save(accounts) {
   const temp = `${FILE}.${process.pid}.tmp`
-  fs.writeFileSync(temp, JSON.stringify(Object.fromEntries([...accounts].map(([name, cents]) => [name, String(cents)])), null, 2))
+  fs.writeFileSync(temp, JSON.stringify(Object.fromEntries([...accounts].map(([name, cents]) => [name, stored(cents)])), null, 2))
   fs.renameSync(temp, FILE)
 }
 

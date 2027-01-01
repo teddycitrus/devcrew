@@ -51,20 +51,23 @@ function createQueue({ concurrency = 1, clock = realClock, perSecond } = {}) {
 
   function startJobs() {
     while (running < concurrency) {
-      const found = candidate()
+      // One reading of the clock picks the job, checks the limit and dates the start. With more, a retry could
+      // come due in between and be overtaken.
+      const now = clock.now()
+      const found = candidate(now)
       if (!found) return
-      const wait = limitWait()
+      const wait = limitWait(now)
       if (wait > 0) {
         if (limitTimer === null) limitTimer = clock.setTimeout(() => { limitTimer = null; pump() }, wait)
         return
       }
-      attempt(found.list.splice(found.index, 1)[0])
+      attempt(found.list.splice(found.index, 1)[0], now)
     }
   }
 
   // The next job to start: a retry whose wait is over, or the oldest job its key does not hold back.
-  function candidate() {
-    takeDue()
+  function candidate(now) {
+    takeDue(now)
     if (retries.length) return { list: retries, index: 0 }
     const index = waiting.findIndex(mayStart)
     return index === -1 ? null : { list: waiting, index }
@@ -72,8 +75,7 @@ function createQueue({ concurrency = 1, clock = realClock, perSecond } = {}) {
 
   // Moves retries whose wait is over to the ready list. Another timer due at the same moment may fire
   // first, and the retry still goes ahead of jobs that have not started.
-  function takeDue() {
-    const now = clock.now()
+  function takeDue(now = clock.now()) {
     for (let i = 0; i < delayed.length;) {
       if (delayed[i].until <= now) retries.push(delayed.splice(i, 1)[0].job)
       else i++
@@ -81,15 +83,15 @@ function createQueue({ concurrency = 1, clock = realClock, perSecond } = {}) {
   }
 
   // Milliseconds until the rate limit lets another attempt start.
-  function limitWait() {
+  function limitWait(now) {
     if (perSecond === undefined || starts.length < perSecond) return 0
-    return Math.max(0, starts[0] + WINDOW_MS - clock.now())
+    return Math.max(0, starts[0] + WINDOW_MS - now)
   }
 
-  function attempt(job) {
+  function attempt(job, now) {
     running++
     if (perSecond !== undefined) {
-      starts.push(clock.now())
+      starts.push(now)
       if (starts.length > perSecond) starts.shift()
     }
     let result
