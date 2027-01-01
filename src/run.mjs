@@ -1128,7 +1128,7 @@ async function execute({ state, agents: injected, interactive, ask }) {
       return `| ${u.id} | ${u.lane} | ${s.status} | ${by} | ${s.attempts ?? 0} | ${s.diffLines ?? 0} | ${s.turns ?? 0} | ${money(s.costUsd)} | ${cell(s.reason)} |`
     })
     const crewTable = crew.tallies().filter(t => t.calls).map(t =>
-      `| ${t.label} | ${t.provider} | ${cell((t.models ?? []).join(', '))} | ${t.calls} | ${money(t.costUsd)} | ${t.provider === 'codex' ? t.tokens : t.claudeTokens || t.tokens} | ${cell(t.limited ? (/budget/.test(t.limited) ? 'reached its usage budget' : 'hit its usage limit') : '')} |`)
+      `| ${t.label} | ${t.provider} | ${cell((t.models ?? []).join(', '))} | ${t.calls} | ${money(t.costUsd)} | ${t.provider === 'codex' ? t.tokens : t.claudeTokens || t.tokens} | ${cell(t.limited ? (/budget/.test(t.limited) ? 'reached its usage budget' : /signed out/.test(t.limited) ? 'signed out; sign it in again' : 'hit its usage limit') : '')} |`)
     const spend = spendOf(trace, cfg.codexUsdPerMTok)
     const nowWin = crew.windowsNow()
     const rises = crew.windowRises()
@@ -1235,9 +1235,10 @@ async function execute({ state, agents: injected, interactive, ask }) {
 
     if (interactive && ask) {
       const answer = (await ask(`Ship ${state.branch} into ${base} as "${state.commitMessage}"? [y/N] `)).trim().toLowerCase()
-      if (answer === 'y' || answer === 'yes') return ship(runId)
+      // The answer comes after the warnings above, so it approves the run as it stands.
+      if (answer === 'y' || answer === 'yes') return ship(runId, { force: true })
     }
-    say(`To ship: devcrew ship ${runId}`)
+    say(`To ship: devcrew ship ${runId}${shipRefusal(runId, state) ? ' --force (read the report first)' : ''}`)
     say(`To discard: devcrew drop ${runId}`)
     return state
   } catch (err) {
@@ -1263,11 +1264,27 @@ async function cleanup(state) {
   for (const b of branches) await gitTry(state.project, 'branch', '-D', b)
 }
 
+// Why a run needs --force to ship, or null when its review passed and no integration correction failed.
+function shipRefusal(runId, state) {
+  const failed = Object.entries(state.units ?? {}).filter(([, u]) => u.correction === 'failed').map(([id]) => id)
+  if (state.review === 'pass' && !failed.length) return null
+  return [
+    `Run ${runId} was not shipped.`,
+    `Review verdict: ${state.review || 'missing'}.`,
+    ...(failed.length ? [`Failed integration corrections: ${failed.join(', ')}.`] : []),
+    `Read the report first. To ship anyway: devcrew ship ${runId} --force`,
+  ].join('\n')
+}
+
 // The single human approval: squash the merged build onto the base branch as one commit.
-export async function ship(runId) {
+// force skips only the review and correction guard.
+export async function ship(runId, { force = false } = {}) {
   const state = loadState(runId)
   if (state.status === 'shipped') throw new Error(`Run ${runId} already shipped as ${state.sha}.`)
   if (state.status !== 'awaiting-approval') throw new Error(`Run ${runId} is ${state.status}. Finish it with devcrew resume ${runId} first.`)
+  // This comes before any git call, because even git status can rewrite the index.
+  const refusal = force ? null : shipRefusal(runId, state)
+  if (refusal) throw new Error(refusal)
   const current = await git(state.project, 'rev-parse', '--abbrev-ref', 'HEAD')
   if (current !== state.base) throw new Error(`Check out ${state.base} first (you are on ${current}).`)
   if (!(await isClean(state.project))) throw new Error('The project has uncommitted changes. Commit or stash them first.')

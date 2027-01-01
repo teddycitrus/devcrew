@@ -25,7 +25,9 @@ devcrew resume <run> [--force] [budget flags]
                                        Continue a failed or interrupted run. A larger budget
                                        also reopens units and steps the old one skipped.
 devcrew trace <run>                    Show the path a run took: nodes, attempts, gates, cost.
-devcrew ship <run>                     Squash the run's merged work onto your branch.
+devcrew ship <run> [--force]           Squash the run's merged work onto your branch. Refuses unless
+                                       the review verdict is pass and no integration correction
+                                       failed; --force ships even then.
 devcrew drop <run>                     Discard the run's branches and worktrees.
 devcrew runs                           List recent runs.
 devcrew accounts [--folder <dir>]      Show the accounts a run would use and who takes each role.
@@ -324,7 +326,7 @@ async function main() {
   } else if (command === 'trace') {
     say(traceSummary(needRun()))
   } else if (command === 'ship') {
-    await ship(needRun())
+    await ship(needRun(), { force: Boolean(args.force) })
   } else if (command === 'drop') {
     await drop(needRun())
   } else if (command === 'runs') {

@@ -3,7 +3,9 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
+import { projectKey } from '../src/util.mjs'
 import { tmpDir } from './tmp.mjs'
 
 // End to end on real temporary git repositories. Only the model calls are faked; the graph,
@@ -154,10 +156,20 @@ function fakeAgents(calls, opts = {}) {
           })
         }
         if (opts.reviewFindsOnce && n('review') === 1) {
+          const findings = [{ unit: 'cli', reason: 'non-numeric input prints NaN', evidence: 'node src/cli.js abc printed NaN, expected exit 2', scope: 'src/cli.js only', files: ['src/cli.js'] }]
+          if (opts.correctDoubleAlongsideCli) {
+            findings.push({ unit: 'double', reason: 'name the exported function for stack traces', evidence: 'src/double.js exports an anonymous arrow', scope: 'src/double.js only', files: ['src/double.js'] })
+          }
           return codexOut({
             verdict: 'fix', checks: [{ command: 'node src/cli.js abc', outcome: 'printed NaN' }],
-            findings: [{ unit: 'cli', reason: 'non-numeric input prints NaN', evidence: 'node src/cli.js abc printed NaN, expected exit 2', scope: 'src/cli.js only', files: ['src/cli.js'] }],
+            findings,
             optional_polish: [], user_facing_summary: '',
+          })
+        }
+        if (opts.blockReview) {
+          return codexOut({
+            verdict: 'blocked', checks: [], findings: [],
+            optional_polish: [], user_facing_summary: 'Review could not finish.',
           })
         }
         return codexOut({
@@ -199,7 +211,10 @@ function fakeAgents(calls, opts = {}) {
       if (node === 'unit:double') {
         const k = n('double')
         const factor = opts.doubleAlwaysWrong ? 3 : k <= (opts.doubleWrongTimes ?? 0) ? 2 + k : 2
-        write(cwd, 'src/double.js', `exports.double = n => n * ${factor}\n`)
+        const source = opts.correctDoubleAlongsideCli && k > 1
+          ? `exports.double = function double(n) { return n * ${factor} }\n`
+          : `exports.double = n => n * ${factor}\n`
+        write(cwd, 'src/double.js', source)
         write(cwd, 'test/__pycache__/double.cpython-314.pyc', 'cache')
         return claudeOut({ summary: 'double', handoff: 'double(n) in src/double.js', check_dispute: '' }, `sess-double-${k}`)
       }
@@ -560,6 +575,88 @@ test('a failed integration correction leaves the unit merged and flagged, since 
   assert.equal(state.units.cli.correction, 'failed')
   assert.match(state.units.cli.reason, /integration correction failed/)
 })
+
+for (const [answer, verdict, correctionFailed] of [
+  ['y', 'fix', true],
+  ['yes', 'blocked', false],
+  ['y', 'pass', true],
+  ['n', 'fix', true],
+]) {
+  test(`interactive ship on ${answer} with ${verdict} review and ${correctionFailed ? 'failed' : 'no failed'} correction`, { timeout: 300000 }, async t => {
+    const project = freshProject()
+    const git = gitIn(project)
+    const historyFile = path.join(home, 'projects', projectKey(project), 'history.jsonl')
+    const history = () => fs.existsSync(historyFile) ? fs.readFileSync(historyFile, 'utf8') : undefined
+    const agents = fakeAgents([], {
+      blockReview: verdict === 'blocked',
+      reviewFindsOnce: correctionFailed,
+      cliBreaksOnCorrection: correctionFailed,
+      // The successful correction starts a second review while the failed one remains flagged.
+      correctDoubleAlongsideCli: verdict === 'pass',
+    })
+    let output = ''
+    let atPrompt
+    const writeStdout = process.stdout.write.bind(process.stdout)
+    const stdout = t.mock.method(process.stdout, 'write', (chunk, ...args) => {
+      if (typeof chunk === 'string') output += chunk
+      return writeStdout(chunk, ...args)
+    })
+    const ask = async question => {
+      assert.match(question, /^Ship .*\[y\/N\]/i)
+      assert.equal(atPrompt, undefined)
+      const pending = runs().find(run => run.project === project && run.status === 'awaiting-approval')
+      assert.ok(pending, 'the run is saved before asking for approval')
+      const stateFile = path.join(home, 'runs', pending.runId, 'state.json')
+      atPrompt = {
+        output, head: git('rev-parse', 'HEAD'), refs: git('show-ref'),
+        worktrees: git('worktree', 'list', '--porcelain'), saved: fs.readFileSync(stateFile, 'utf8'),
+        history: history(),
+      }
+      return answer
+    }
+    let state
+    try {
+      state = await newRun({ project, brief: 'Build a doubling CLI', agents, interactive: true, ask })
+    } finally {
+      stdout.mock.restore()
+    }
+
+    assert.ok(atPrompt, 'the run asked for shipping approval')
+    assert.equal(state.review, verdict)
+    if (verdict !== 'pass') assert.match(atPrompt.output, new RegExp(`Warning:[^\\r\\n]*\\b${verdict}\\b`, 'i'))
+    if (correctionFailed) {
+      assert.equal(state.units.cli.correction, 'failed')
+      assert.match(atPrompt.output, /Needs you:[^\r\n]*\bcli\b[^\r\n]*correction failed/i)
+    }
+    if (answer !== 'n') {
+      assert.equal(state.status, 'shipped')
+      assert.equal(git('rev-parse', 'HEAD^'), atPrompt.head)
+      assert.ok(fs.existsSync(path.join(project, 'src', 'cli.js')))
+      return
+    }
+
+    const stateFile = path.join(home, 'runs', state.runId, 'state.json')
+    const saved = fs.readFileSync(stateFile, 'utf8')
+    assert.equal(state.status, 'awaiting-approval')
+    assert.equal(saved, atPrompt.saved)
+    assert.equal(history(), atPrompt.history)
+    assert.equal(git('rev-parse', 'HEAD'), atPrompt.head)
+    assert.equal(git('show-ref'), atPrompt.refs)
+    assert.equal(git('worktree', 'list', '--porcelain'), atPrompt.worktrees)
+    assert.equal(git('status', '--porcelain'), '')
+    const cli = fileURLToPath(new URL('../src/cli.mjs', import.meta.url))
+    const retry = spawnSync(process.execPath, [cli, 'ship', state.runId], { cwd: project, encoding: 'utf8', timeout: 30000 })
+    assert.ifError(retry.error)
+    const refusal = retry.stdout + retry.stderr
+    assert.ok(Number.isInteger(retry.status) && retry.status !== 0, refusal)
+    assert.ok(refusal.split(/[^\w-]+/).includes(state.review), refusal)
+    assert.match(refusal, /\bcli\b/)
+    assert.ok(refusal.includes(`devcrew ship ${state.runId} --force`), refusal)
+    assert.equal(fs.readFileSync(stateFile, 'utf8'), saved)
+    assert.equal(git('rev-parse', 'HEAD'), atPrompt.head)
+    assert.equal(git('show-ref'), atPrompt.refs)
+  })
+}
 
 test('a unit that fails the same way twice is replanned, and its dependents wait on the replacement', { timeout: 300000 }, async () => {
   const project = freshProject()

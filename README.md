@@ -390,7 +390,8 @@ A run like this takes about 5 minutes. It ends with `Ship devcrew/<run> into mas
 | `dc resume <run>` | Anywhere | Continues a crashed, interrupted or paused run, reusing every finished node |
 | `dc resume <run> -BudgetUsd 10` | Anywhere | Raises the cap and reopens the work the old cap skipped |
 | `dc resume <run> -Force` | Anywhere | Resumes even though the run's recorded process looks alive |
-| `dc ship <run>` | Anywhere; the run must be finished and the project on its base branch with no uncommitted changes | Squashes the run's merged work into one commit on your branch |
+| `dc ship <run>` | Anywhere; the run must be finished and the project on its base branch with no uncommitted changes | Squashes the run's merged work into one commit on your branch; refuses unless the review verdict is `pass` and no integration correction failed |
+| `dc ship <run> -Force` | The same | Ships despite the review verdict or a failed integration correction |
 | `dc drop <run>` | Anywhere | Deletes the run's branches and worktrees; the trace and report stay |
 | `dc accounts` (or `dc accounts list`) | Anywhere, or the project folder to include its config | Lists every account, on or off, with each usage window and when it resets, then who takes each role, best first |
 | `dc accounts -Folder <dir>` | Anywhere | The same for the project in `<dir>` |
@@ -500,7 +501,7 @@ devcrew first prints the crew (which account takes each role), any account that 
 7. **Final touches.** The outsider writes a walkthrough, and the learner turns accepted fixes into constraints for future runs.
 8. **Report and ship.** The report prints, followed by a `Needs you:` line naming units that are held, failed, blocked, skipped or paused, or whose integration correction failed, and a warning when the review verdict is not pass. An interactive run then asks `Ship ... ? [y/N]`.
 
-A run started without a terminal (from a script, CI or a background job) never asks: gaps become assumptions, a missing package means the test writer avoids it, and you ship with `dc ship <run>`.
+A run started without a terminal (from a script, CI or a background job) never asks: gaps become assumptions, a missing package means the test writer avoids it, and you ship with `dc ship <run>`, which needs `-Force` when the review did not pass or an integration correction failed.
 
 ### Lanes and What You Do by Hand
 
@@ -544,11 +545,13 @@ The review verdict is one of:
 | `checks green, review skipped` or `checks red, review skipped` | The budget ran out before the integration review |
 | `none` | The run never reached the integration review |
 
-Ship when the verdict is **pass**. On anything else, read the failed rows first: `dc ship` does not stop you.
+Ship when the verdict is **pass**. On anything else, read the failed rows first: `dc ship <run>` refuses until you add `-Force`.
 
 ### Shipping, Dropping and Resuming
 
 - `dc ship <run>` needs a run in `awaiting-approval`, and the project on its base branch (the branch the run started from) with no uncommitted changes. It squashes the merged units into one commit with the spec's message, or `added <units>, left <units> unshipped` when some units stayed out, records the shipped units for future rollback rates, and removes the run's branches and worktrees. It does not push.
+- `dc ship <run>` never asks. It refuses, and changes nothing, unless the review verdict is `pass` and no unit's integration correction failed. The refusal shows the verdict, the units whose correction failed, and the command that overrides it: `dc ship <run> -Force` (`devcrew ship <run> --force`). The run must still be finished, and the project clean and on its base branch.
+- At the end of an interactive run, answering `y` or `yes` to the ship question ships the run even when `dc ship <run>` would need `-Force`, because the warnings print before the question. Any other answer leaves the run in `awaiting-approval`.
 - `dc drop <run>` removes the run's branches and worktrees and records the drop in the project's history. The run folder, trace and report stay. Use it for runs you do not want.
 - `dc resume <run>` continues where the run stopped. Finished nodes are read back from disk, so nothing is paid for twice. Resuming a finished run only prints its report again, unless a larger budget reopens skipped work. A shipped or dropped run cannot be resumed.
 
@@ -1129,7 +1132,7 @@ Node folders in a run are named by step: `01-spec`, `02-acceptance`, `03-split-<
 | `Skipped ...: budget` | `dc resume <run> -BudgetUsd <more>` |
 | A unit `held` because the builder disputes a check | The test writer could not settle it, or its revision was undone because the check would have passed with no work done. Read the reason, then fix the test yourself or rerun with a clearer brief |
 | A unit `held` in the `hard` lane | Expected. Do that work by hand; ship the rest |
-| Review verdict `fix` or `blocked` | Read "Verification by criterion" before shipping, or drop the run |
+| Review verdict `fix` or `blocked` | Read "Verification by criterion", then ship with `dc ship <run> -Force` or drop the run |
 | `Check out master first (you are on ...)` on ship | Switch the project to the base branch |
 | `Run ... is failed. Finish it with devcrew resume ... first.` on ship | Only a finished run ships. Resume it, or drop it |
 | `The project has uncommitted changes` | Commit or stash, then ship or start the run again |
@@ -1152,7 +1155,7 @@ Node folders in a run are named by step: `01-spec`, `02-acceptance`, `03-split-<
 <!-- LIMITATIONS -->
 ## Limitations
 
-- `dc ship` ships a run whose review verdict is not pass; it does not ask. Check the verdict first.
+- `dc ship <run>` does not ask. It refuses a run whose review verdict is not `pass` or that has a failed integration correction, and `-Force` overrides both at once. Read the report before using it.
 - A held hard-lane unit has no "mark done" command. Do the work by hand and commit it, or start a new run.
 - A reviewer can mislabel a finding's basis. One labeled `defect` that is really beyond the request still gets a fix round, and one labeled `beyond` that is a real defect only reaches the report's optional polish.
 - The check on revised tests catches one that no longer needs the work, not one that merely asks for less. Read "Checks changed after work started" in the report before shipping.
