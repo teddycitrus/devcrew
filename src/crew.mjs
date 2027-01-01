@@ -1,4 +1,4 @@
-import { PROVIDERS, NODE_ROLES, rank, rolePool, builderPool, score, loadUsage, refreshCodexWindows, recordLimit, clearLimit, recordWindows, recordExtraUsage, billsExtra, markModelUnavailable, tierOf, NEARLY_OUT } from './accounts.mjs'
+import { PROVIDERS, NODE_ROLES, rank, rolePool, builderPool, score, loadUsage, refreshCodexWindows, recordLimit, clearLimit, recordSignedOut, clearSignedOut, recordWindows, recordExtraUsage, billsExtra, markModelUnavailable, tierOf, NEARLY_OUT } from './accounts.mjs'
 import { modelFor, ladderFor, usedShare } from './models.mjs'
 import { measuredStrengths } from './measure.mjs'
 import { calibratedScores } from './calibration.mjs'
@@ -227,6 +227,9 @@ export function createCrew({ roster, raw, cfg = {}, trace, say = () => {}, now =
       try {
         const r = await raw[acct.provider](args)
         if (cooling.delete(acct.id)) clearLimit(acct.id)
+        // The login works. usage.json is checked every time, since another run may have marked it.
+        clearSignedOut(acct.id)
+        delete usage[acct.id]?.signedOutAt
         failedAt.get(kindOf(req.node))?.delete(acct.id)
         noteWindows(acct, r.windows, r.extraUsage)
         if (r.model ?? args.model) t.models.add(r.model ?? args.model)
@@ -268,8 +271,9 @@ export function createCrew({ roster, raw, cfg = {}, trace, say = () => {}, now =
         limitErr = err
         down.set(acct.id, err.message)
         t.limited = err.message
-        // A signed-out login has no reset time to remember; the next run tries it again.
-        if (!err.signedOut) recordLimit(acct.id, err.message, now())
+        // A signed-out login has no reset time to remember, only since when; the next run tries it again.
+        if (err.signedOut) usage[acct.id] = { ...(usage[acct.id] ?? {}), signedOutAt: recordSignedOut(acct.id, now()).signedOutAt }
+        else recordLimit(acct.id, err.message, now())
         const next = allowFallback(acct, role) ? candidates(role, req).filter(a => !tried.includes(a.id))[0] : null
         trace?.log({ node: `${acct.id}-fallback`, at: req.node, account: acct.id, to: next?.id ?? null, reason: err.message, ...(err.signedOut ? { signedOut: true } : {}) })
         if (!next) throw err

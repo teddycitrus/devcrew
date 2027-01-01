@@ -10,7 +10,7 @@ import { runCheck, scopeCheck, commitMessage, classifyRed, TEST_FILE } from './c
 import { git, gitTry, isRepoRoot, isClean, commitAll, changedFiles, excludeArtifacts, ARTIFACTS } from './git.mjs'
 import { readConstraints, addConstraints, appendHistory, unitRollbacks, rollbackRateFor } from './memory.mjs'
 import { Trace, makeAgents, runProcess, resolveCli, BILLING_KEYS } from './harness.mjs'
-import { loadRoster, autoParallel, builderPool, ROLES } from './accounts.mjs'
+import { loadRoster, autoParallel, builderPool, signedOutLines, ROLES } from './accounts.mjs'
 import { createCrew } from './crew.mjs'
 import { overlay, steeringFor } from './overlay.mjs'
 import { budgetStatus, spendOf } from './budget.mjs'
@@ -221,6 +221,7 @@ async function execute({ state, agents: injected, interactive, ask }) {
   if (!state.crewShown) {
     say(`Crew (${roster.source === 'default' ? 'default' : roster.source}): ${ROLES.map(r => `${r} ${who(r)}`).join(', ')}.`)
     for (const [id, why] of crew.downList()) say(`  ${id} goes last: ${why}.`)
+    for (const line of signedOutLines(roster)) say(`  ${line}`)
     for (const p of overlay().problems) say(`  Harness overlay: ${p}; ignored.`)
     state.crewShown = true
   }

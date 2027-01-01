@@ -179,7 +179,8 @@ export function loadRoster(cfg = {}, { use = null } = {}) {
   return { source: fromProject ? 'project config' : file ? accountsFile() : 'default', accounts, roles, off }
 }
 
-// Usage memory across runs: when each account last hit its limit and when that limit resets.
+// Usage memory across runs: when each account last hit its limit, when that limit resets, and since when
+// its login has been signed out.
 const usageFile = () => path.join(dataRoot(), 'usage.json')
 export function loadUsage() { return readJson(usageFile(), {}) }
 
@@ -257,6 +258,47 @@ export function billsExtra(entry, cfg = {}, now = new Date()) {
 export function clearLimit(accountId) {
   const usage = loadUsage()
   if (usage[accountId]?.limitedUntil) { delete usage[accountId].limitedUntil; writeJson(usageFile(), usage) }
+}
+
+// A login that turned out to be signed out. This is not a usage limit: nothing that ranks or skips accounts
+// reads signedOutAt. A login that is still signed out keeps its first time, so "since" stays true.
+// Why it failed is in the run's trace.
+export function recordSignedOut(accountId, now = new Date()) {
+  const usage = loadUsage()
+  const prev = usage[accountId] ?? {}
+  if (prev.signedOutAt) return prev
+  usage[accountId] = { ...prev, signedOutAt: now.toISOString() }
+  writeJson(usageFile(), usage)
+  return usage[accountId]
+}
+
+export function clearSignedOut(accountId) {
+  const usage = loadUsage()
+  if (usage[accountId]?.signedOutAt) { delete usage[accountId].signedOutAt; writeJson(usageFile(), usage) }
+}
+
+// The command that signs an account in again, in the form PowerShell or sh takes, or null for a command
+// account. Single quotes keep the folder literal in both; PowerShell also ends a string at a curly quote.
+export function signInCommand(account, platform = process.platform) {
+  const [login, name, dir] = {
+    claude: ['claude auth login', 'CLAUDE_CONFIG_DIR', account.configDir],
+    codex: ['codex login', 'CODEX_HOME', account.home],
+    devin: ['devin auth login'],
+  }[account.provider] ?? [null]
+  if (!login || !dir) return login
+  if (platform === 'win32') return `$env:${name} = '${dir.replace(/['\u2018-\u201b]/g, '$&$&')}'; ${login}; Remove-Item Env:${name}`
+  return `${name}='${dir.replace(/'/g, "'\\''")}' ${login}`
+}
+
+const signInAgain = (account, platform) => {
+  const command = signInCommand(account, platform)
+  return command ? `sign in again with: ${command}` : 'sign in again with its own CLI'
+}
+
+// What a run says at its start about accounts an earlier run found signed out.
+export function signedOutLines(roster, { usage = loadUsage(), platform = process.platform } = {}) {
+  return roster.accounts.filter(a => usage[a.id]?.signedOutAt)
+    .map(a => `${a.label} was signed out last time and will still be tried. If you have not signed in since, ${signInAgain(a, platform)}`)
 }
 
 // When a usage limit resets, read from the provider's message: "resets 12:20pm", "try again at 3:05 PM",
@@ -387,8 +429,9 @@ export function explainRole(roster, role, { usage = loadUsage(), now = new Date(
 }
 
 // What `devcrew accounts` prints: each account, then who takes each role, best first.
-export function describeRoster(roster, { usage = loadUsage(), now = new Date(), measured = {}, calibrated = {} } = {}) {
+export function describeRoster(roster, { usage = loadUsage(), now = new Date(), measured = {}, calibrated = {}, platform = process.platform } = {}) {
   const opts = { usage, now, measured, calibrated }
+  const signedOut = id => (usage[id]?.signedOutAt ? `signed out since ${new Date(usage[id].signedOutAt).toLocaleString()}` : '')
   const lines = [`Accounts (${roster.source === 'default' ? 'default crew; run devcrew accounts detect --write to set your own' : roster.source}):`]
   const width = Math.max(...roster.accounts.map(a => a.id.length), ...(roster.off ?? []).map(id => id.length))
   for (const a of roster.accounts) {
@@ -398,10 +441,11 @@ export function describeRoster(roster, { usage = loadUsage(), now = new Date(), 
     const refused = usage[a.id]?.unavailableModels?.length ? `, cannot use ${usage[a.id].unavailableModels.join('/')}` : ''
     lines.push(`  on   ${a.id.padEnd(width)}  ${a.provider.padEnd(7)}  plan ${a.plan ?? 'unknown'}${a.model ? `, model ${a.model}` : ''}${a.roles ? `, only ${a.roles.join('/')}` : ''}${a.maxUsagePercent ? `, budget ${a.maxUsagePercent}% of a window` : ''}${where}${refused}${limit}`)
     lines.push(`       ${' '.repeat(width)}  ${usageLine(usage[a.id], now)}`)
+    if (signedOut(a.id)) lines.push(`       ${' '.repeat(width)}  ${signedOut(a.id)}; ${signInAgain(a, platform)}`)
   }
   for (const id of roster.off ?? []) {
     const until = usage[id]?.limitedUntil
-    lines.push(`  off  ${id.padEnd(width)}  ${usageLine(usage[id], now)}${until && new Date(until) > now ? `, limited until about ${new Date(until).toLocaleString()}` : ''}`)
+    lines.push(`  off  ${id.padEnd(width)}  ${usageLine(usage[id], now)}${until && new Date(until) > now ? `, limited until about ${new Date(until).toLocaleString()}` : ''}${signedOut(id) ? `, ${signedOut(id)}` : ''}`)
   }
   lines.push('', 'Roles, best first (model in brackets):')
   const named = (a, role) => {
