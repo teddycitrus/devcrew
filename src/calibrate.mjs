@@ -210,6 +210,15 @@ const blank = (c, job) => {
   return tally(Object.fromEntries(names.map(n => [n, false])))
 }
 
+// What a result lost its points for. A rejected correct build comes with the reason, because a good reason
+// means the case is wrong, not the account.
+function shortfall(result) {
+  if (result.accepts === false) return ' (its tests reject the correct build)'
+  if (result.clean && !result.ok) return ` (did not pass the correct build: ${(result.said || result.error || result.verdict).replace(/\s+/g, ' ').slice(0, 300)})`
+  const missed = Object.entries(result.items).filter(([, ok]) => !ok).map(([id]) => id)
+  return missed.length ? ` (missed ${missed.join(', ')})` : ''
+}
+
 async function measure({ account, roles, cases, only, repeats, fresh, agents, cfg, root, say }) {
   const usage = loadUsage()
   const trace = new Trace(ensureDir(path.join(root, account.id)))
@@ -269,8 +278,7 @@ async function measure({ account, roles, cases, only, repeats, fresh, agents, cf
       }
       kept[role].jobs[name] = { ...result, case: jobHash(c, job), ms: Date.now() - started }
       kept[role].save()
-      const missed = Object.entries(result.items).filter(([, ok]) => !ok).map(([id]) => id)
-      say(`  ${account.id} ${role} ${name}: ${result.ok} of ${result.n}${result.accepts === false ? ' (its tests reject the correct build)' : missed.length ? ` (missed ${missed.join(', ')})` : ''}, ${Math.round((Date.now() - started) / 1000)}s`)
+      say(`  ${account.id} ${role} ${name}: ${result.ok} of ${result.n}${shortfall(result)}, ${Math.round((Date.now() - started) / 1000)}s`)
     }
   }
   await Promise.all(Array.from({ length: PER_ACCOUNT }, lane))

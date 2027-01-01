@@ -796,6 +796,7 @@ The cases are in `bench/calibration/`: three benchmark briefs (an expression cal
 3. Results belong to the model that did the work (for a top Claude plan that is the main model in all three roles). A new Codex model or another plan puts the account back on its guess until you calibrate again. Claude's names stand for the newest model of a family, so after a new Claude release run `dc calibrate --fresh` yourself.
 4. An account that hits its usage limit stops there and keeps what it did; the next `dc calibrate` runs only what is missing, or what an edited case made out of date. A role counts once every job in it is done.
 5. An unusable answer counts against the account. A crash or a timeout is left ungraded.
+6. When a reviewer does not pass a correct build, its line says why; for tests that reject one, the suite is kept under `written` in that job's log folder. Read the reason before you trust the score: if it is right, the case is wrong. Fix the build and run `dc calibrate` again.
 
 Results are in `<data root>\calibration.json`, the prompts and answers in `<data root>\calibration\<time>\`. The other roles have no answer to grade, so they keep the guess. Calibration changes scores, not your accounts file: a `roles` list still decides the order, tests and reviews still go to a different provider than the builder first, and the summary names an account that builds as well as your listed builders but is not one of them. `measuredStrengths: false` turns this off too.
 

@@ -181,6 +181,16 @@ test('calibrate: an unusable answer counts against the account, a crash is left 
   assert.deepEqual(Object.entries(jobs).filter(([n]) => /clean/.test(n)).map(([n, j]) => `${n} ${j.ok}`).sort(), ['calc/clean#1 0', 'ledger/clean#1 1', 'ledger/clean#2 1'])
 })
 
+test('calibrate: a reviewer that does not pass the correct build is shown with its reason', async () => {
+  const lines = []
+  const finding = { unit: 'main', reason: 'The clock is\nread twice.', evidence: 'e', scope: 's', files: ['calc.py'], basis: 'request', cites: 'c' }
+  const run = answer => C.calibrate({ roster: roster({ id: 'max', provider: 'claude', plan: 'max' }), roles: ['reviewer'], cases: only('calc'), agents: { claude: async () => ({ answer }) }, fresh: true, say: line => lines.push(line) })
+  await run(verdict('fix', [finding]))
+  assert.ok(lines.some(l => l.includes('calc/clean#1: 0 of 1 (did not pass the correct build: The clock is read twice.),')), lines.join('\n'))
+  await run(verdict('blocked'))
+  assert.ok(lines.some(l => l.includes('calc/clean#1: 0 of 1 (did not pass the correct build: blocked),')), lines.join('\n'))
+})
+
 test('calibrate: a result is kept under the model that did the work', async () => {
   const seen = []
   const r = roster({ id: 'max', provider: 'claude', plan: 'max' })
