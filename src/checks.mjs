@@ -1,3 +1,4 @@
+import fs from 'node:fs'
 import path from 'node:path'
 import { runProcess } from './harness.mjs'
 import { changedFiles } from './git.mjs'
@@ -9,10 +10,39 @@ let counter = 0
 // A PowerShell check that reads $LASTEXITCODE or has an exit statement (not python's exit(3)).
 export const DECIDES_ITSELF = /\$LASTEXITCODE|(?:^|[;{}])\s*exit\b(?!\s*\()/i
 
+// Starting Windows PowerShell costs about half a second, and Windows starts only two or three a second
+// however many run at once. Nine in ten checks of recorded plans are a node or python command with plain
+// arguments, which PowerShell would pass on unchanged, so those start the program itself. Anything it
+// could read differently goes through it: quotes, wildcards, variables, operators, a dash argument with a
+// dot or colon in it (it splits those), or a tool that is not a plain .exe on PATH.
+const PLAIN = /^(node|python|python3|py)((?: +(?!-[^ ]*[.:])[\w./\\:=-]+)+)$/
+export function plainCommand(command, { env = process.env, windows = isWindows } = {}) {
+  const m = windows ? String(command).trim().match(PLAIN) : null
+  const file = m && onlyExe(m[1], env.PATH ?? env.Path ?? '')
+  return file ? [file, ...m[2].trim().split(/ +/)] : null
+}
+
+// The first folder on PATH that has the tool decides, as in PowerShell. A script or batch shim there (a
+// version manager, say) needs the shell.
+const found = new Map()
+function onlyExe(tool, pathList) {
+  const key = `${tool}|${pathList}`
+  if (!found.has(key)) {
+    const has = (dir, ext) => { try { return fs.lstatSync(path.join(dir, tool + ext)) !== null } catch { return false } }
+    const dir = pathList.split(';').map(d => d.trim().replace(/^"|"$/g, '')).filter(path.isAbsolute)
+      .find(d => ['.exe', '.ps1', '.com', '.bat', '.cmd'].some(ext => has(d, ext)))
+    found.set(key, dir && !['.ps1', '.com', '.bat', '.cmd'].some(ext => has(dir, ext)) ? path.join(dir, `${tool}.exe`) : null)
+  }
+  return found.get(key)
+}
+
 // Code node: a check is green only when its command exits 0. Nothing a model says counts here.
 export async function runCheck(cwd, check, { scratchDir, timeoutMs }) {
   let cmd
-  if (isWindows) {
+  const plain = plainCommand(check.command)
+  if (plain) {
+    cmd = [[plain[0]], plain.slice(1)]
+  } else if (isWindows) {
     const file = path.join(scratchDir, `check-${process.pid}-${++counter}.ps1`)
     // Like sh -c: a check that reads $LASTEXITCODE or calls exit decides its own result, so
     // "python x.py abc; if ($LASTEXITCODE -ne 2) { exit 1 }" passes when x.py exits 2.

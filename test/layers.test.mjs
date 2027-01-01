@@ -233,6 +233,37 @@ test('a PowerShell check that reads $LASTEXITCODE decides its own result, like s
   assert.ok(!DECIDES_ITSELF.test('python -c "exit(3)"') && DECIDES_ITSELF.test('x; exit $LASTEXITCODE'))
 })
 
+test('a plain node or python check skips PowerShell and comes out the same as through it', { skip: process.platform !== 'win32' }, async () => {
+  const { runCheck, plainCommand } = await import('../src/checks.mjs')
+  const { default: fs } = await import('node:fs')
+  const { default: path } = await import('node:path')
+  const cwd = tmpDir('devcrew-plain')
+  fs.writeFileSync(path.join(cwd, 'args.js'), 'console.log(JSON.stringify(process.argv.slice(2))); process.exit(Number(process.env.NOPE ?? process.argv.length - 2))')
+  const run = command => runCheck(cwd, { command }, { scratchDir: cwd, timeoutMs: 60000 })
+  const shells = () => fs.readdirSync(cwd).filter(f => f.endsWith('.ps1')).length
+  for (const args of ['a', '-3 --flag=x', 'C:/x/y.js .\\x\\y ../z', '-- -v 0x10 1kb 1.50', 'True null a=b tests.test_x --test-name=abc']) {
+    const command = `node args.js ${args}`
+    assert.ok(plainCommand(command), command)
+    const before = shells()
+    const direct = await run(command)
+    assert.equal(shells(), before, 'no PowerShell script was written')
+    // A trailing semicolon changes nothing for PowerShell but is not plain.
+    const shell = await run(`${command};`)
+    assert.equal(shells(), before + 1)
+    assert.deepEqual([direct.ok, direct.code, direct.output.trim()], [shell.ok, shell.code, shell.output.trim()], command)
+  }
+  // Anything PowerShell reads its own way goes through it.
+  for (const c of ['node a.js "b c"', "node a.js 'b'", 'node a.js *.js', 'node a.js $x', 'node a.js a,b', 'node a.js > x', 'node a.js; exit 1', 'node a.js -x.y', 'node a.js -x:y', 'npm test', 'node', 'node a.js @x', 'node a.js (1)', 'node a.js #x', 'node a.js {x}', 'node a.js `n', '& node a.js']) assert.equal(plainCommand(c), null, c)
+  // A version manager's shim comes first on PATH, so the shell must run it.
+  const shim = tmpDir('devcrew-shim')
+  fs.writeFileSync(path.join(shim, 'node.cmd'), '')
+  assert.equal(plainCommand('node a.js', { env: { PATH: `${shim};${process.env.PATH ?? process.env.Path}` } }), null)
+  assert.equal(plainCommand('node a.js', { env: { PATH: shim.slice(0, -1) } }), null, 'not on PATH')
+  assert.equal(plainCommand('node a.js', { windows: false }), null)
+  const gone = await run('node missing.js')
+  assert.deepEqual([gone.ok, gone.code, /Cannot find module/.test(gone.output)], [false, 1, true])
+})
+
 test('the cut validator rejects unit checks a headless worker could not run', async () => {
   const { validatePlan } = await import('../src/graph.mjs')
   const unit = command => ({ id: 'cli', lane: 'contained', goal: 'g', owns: ['double.py'], checks: [{ command }], depends_on: [] })
