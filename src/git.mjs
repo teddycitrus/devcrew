@@ -29,8 +29,10 @@ export async function commitAll(dir, message) {
   return true
 }
 
+// A rename counts as both files: git would list only the new one, and a file someone may not touch could
+// then be moved away unseen.
 export async function changedFiles(dir, base, head = 'HEAD') {
-  const out = await git(dir, 'diff', '--name-only', base, head)
+  const out = await git(dir, 'diff', '--no-renames', '--name-only', base, head)
   return out ? out.split(/\r?\n/).filter(Boolean) : []
 }
 

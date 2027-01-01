@@ -44,7 +44,7 @@
       ],
       "match": [
         "retr(y|ies)[^.]{0,120}\\b(not|never|neither|without|skip\\w*|bypass\\w*|exempt\\w*|ignor\\w*)\\b[^.]{0,100}(count|record|rate|limit|perSecond|history)",
-        "(limiter?|perSecond|history|window)[^.]{0,120}(ignor|omit|exclud|skip|miss)\\w*[^.]{0,60}retr(y|ies)",
+        "\\b(limit|limiter|perSecond|history|window)\\b[^.]{0,120}(ignor|omit|exclud|skip|miss)\\w*[^.]{0,60}retr(y|ies)",
         "more than perSecond",
         "only (first|initial)[^.]{0,40}attempts?[^.]{0,60}(count|record)"
       ]

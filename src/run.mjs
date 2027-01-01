@@ -513,8 +513,10 @@ async function execute({ state, agents: injected, interactive, ask }) {
       if (tree) {
         await commitWork(tree.dir, message)
         for (const f of await changedFiles(tree.dir, tree.base)) {
-          // A unit may own a whole folder with its tests in it, so a check counts as one wherever it is.
-          if (!isCheck(f) && !TEST_FILE.test(f) && known.some(u => matches(f, u.owns ?? []))) { say(`  The test writer changed ${f}, which is not a check, so that change is dropped.`); continue }
+          // A unit may own a whole folder with its tests in it, so a check counts as one wherever it is. So
+          // does a test the writer adds there, but not one the unit wrote: that is the unit's own file.
+          const added = TEST_FILE.test(f) && (await gitTry(tree.dir, 'cat-file', '-e', `${tree.base}:${f}`)).code !== 0
+          if (!isCheck(f) && !added && known.some(u => matches(f, u.owns ?? []))) { say(`  The test writer changed ${f}, which is not a check, so that change is dropped.`); continue }
           const from = path.join(tree.dir, f)
           const to = path.join(integ, f)
           if (fs.existsSync(from)) { ensureDir(path.dirname(to)); fs.copyFileSync(from, to) } else fs.rmSync(to, { force: true })

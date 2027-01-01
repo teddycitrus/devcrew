@@ -65,6 +65,7 @@ test('reviews: one finding names one bug, unless the two are one kind of mistake
     assert.deepEqual(fits, [b.id], `${c.id}: ${EXAMPLES[c.id][b.id]}`)
   }
   const caught = (id, ...said) => C.gradeReview(byId[id], verdict('fix', said.map(s => finding(s)))).items
+  assert.equal(caught('jobqueue', 'the rate limit ignores retries').retrylimit, true)
   const count = items => Object.values(items).filter(Boolean).length
   const both = 'retries neither count toward perSecond nor wait their turn: a retry and a queued job start at the same moment'
   assert.equal(count(caught('jobqueue', both)), 1, 'words that fit two bugs earn one')

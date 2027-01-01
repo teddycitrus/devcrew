@@ -264,6 +264,22 @@ test('a plain node or python check skips PowerShell and comes out the same as th
   assert.deepEqual([gone.ok, gone.code, /Cannot find module/.test(gone.output)], [false, 1, true])
 })
 
+test('a file moved out of where it belongs is out of scope, though the new place is the unit\'s own', async () => {
+  const { scopeCheck } = await import('../src/checks.mjs')
+  const { default: fs } = await import('node:fs')
+  const { default: path } = await import('node:path')
+  const { execFileSync } = await import('node:child_process')
+  const cwd = tmpDir('devcrew-move')
+  const git = (...a) => execFileSync('git', a, { cwd, encoding: 'utf8' }).trim()
+  git('init', '-q')
+  fs.mkdirSync(path.join(cwd, 'test')); fs.mkdirSync(path.join(cwd, 'src'))
+  fs.writeFileSync(path.join(cwd, 'test', 'a.test.js'), 'check one\ncheck two\ncheck three\n')
+  git('add', '-A'); git('commit', '-q', '-m', 'base')
+  const base = git('rev-parse', 'HEAD')
+  git('mv', 'test/a.test.js', 'src/a.js'); git('commit', '-q', '-m', 'moved')
+  assert.deepEqual((await scopeCheck(cwd, base, ['src/**'], ['test/a.test.js'])).violations, ['test/a.test.js'])
+})
+
 test('the cut validator rejects unit checks a headless worker could not run', async () => {
   const { validatePlan } = await import('../src/graph.mjs')
   const unit = command => ({ id: 'cli', lane: 'contained', goal: 'g', owns: ['double.py'], checks: [{ command }], depends_on: [] })

@@ -94,7 +94,10 @@ export function fakeAgents(calls, opts = {}) {
       }
       if (node === 'tests-revise') {
         prompts.testSeen = fs.readFileSync(path.join(cwd, 'test/cli.test.js'), 'utf8')
-        if (opts.writerAddsTest) write(cwd, 'src/cli/edge.test.js', '// a case of its own\n')
+        if (opts.writerAddsTest) {
+          write(cwd, 'src/cli/edge.test.js', '// a case of its own\n')
+          write(cwd, 'src/cli/own.test.js', '// the writer changed the unit\'s own test\n')
+        }
         prompts.revisedOn = fs.existsSync(path.join(cwd, 'src/cli.js')) ? fs.readFileSync(path.join(cwd, 'src/cli.js'), 'utf8') : null
         if (opts.writerEditsCode) write(cwd, 'src/cli.js', "process.stdout.write('12')\n")
         if (opts.writerKeeps) return codexOut({ files: [], results: [], notes: 'The request asks for 12 on 6, so the check stands.' })
@@ -228,6 +231,7 @@ export function fakeAgents(calls, opts = {}) {
           return claudeOut({ summary: 'cli', handoff: 'src/cli.js', check_dispute: 'the test should accept the word twelve' }, 'sess-cli-1')
         }
         if (opts.unitFixture) write(cwd, 'test/fixtures/input.json', '[6]\n')
+        if (opts.writerAddsTest) write(cwd, 'src/cli/own.test.js', '// the unit\'s own test\n')
         if (opts.builderEditsTest) write(cwd, 'test/cli.test.js', '// edited by the builder\n')
         if (opts.cliHangsOnce && k === 1) {
           write(cwd, 'src/cli.js', 'setInterval(() => {}, 1000)\n')

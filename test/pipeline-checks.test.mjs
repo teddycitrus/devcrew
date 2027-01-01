@@ -40,6 +40,7 @@ test('a check that contradicts itself goes from the disputing builder to the tes
   assert.match(gitIn(project)('show', `${state.branch}:src/cli.js`), /usage: cli <int>/, 'its edit to the code is dropped')
   assert.ok(!fs.existsSync(path.join(home, 'runs', state.runId, 'wt', '_ruling')))
   assert.match(gitIn(project)('show', `${state.branch}:src/cli/edge.test.js`), /a case of its own/, 'a new test in a folder the unit owns is kept')
+  assert.match(gitIn(project)('show', `${state.branch}:src/cli/own.test.js`), /the unit's own test/, 'a test the unit wrote stays as the unit wrote it')
   assert.equal(state.units.cli.status, 'merged')
   assert.match(state.units.cli.reason, /Held for a disputed check, then merged/)
   assert.ok(!calls.some(c => /unit:fix-/.test(c)), 'no fix unit rebuilds the held work')
