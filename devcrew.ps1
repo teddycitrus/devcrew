@@ -75,8 +75,9 @@ Build from one brief (automatic):
   dc resume <run> [-Force]       Continue a failed or interrupted run.
   dc trace <run>                 Nodes, attempts, gate decisions and cost.
   dc ship <run> [-Force]         Squash a finished run onto your branch. Refuses unless
-                                 the review verdict is pass and no integration
-                                 correction failed; -Force ships even then.
+                                 the review verdict is pass, every check is green and
+                                 no integration correction failed; -Force ships even
+                                 then.
   dc drop <run>                  Discard a run's branches and worktrees.
   dc accounts                    Show the accounts a run uses and who takes each role.
   dc accounts detect [-Write]    Find logged-in Codex, Claude and Devin CLIs; -Write

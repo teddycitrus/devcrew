@@ -8,16 +8,18 @@ import { readJson, readText, runsRoot } from './util.mjs'
 // attempts name their account and carry Claude dollars and tokens, or Codex tokens), next to where each
 // account's usage windows stand now. Benchmark runs are counted apart, so real work and evolve separate.
 
-export function spendSince({ days = 7, root = runsRoot(), evolveRoot = path.join(path.dirname(root), 'evolve'), now = new Date() } = {}) {
+export function spendSince({ days = 7, root = runsRoot(), evolveRoot = path.join(path.dirname(root), 'evolve'), calibrationRoot = path.join(path.dirname(root), 'calibration'), now = new Date() } = {}) {
   const since = now.getTime() - days * 86400000
   const empty = () => ({ runs: new Set(), attempts: 0, costUsd: 0, codexTokens: 0, claudeTokens: 0 })
   const real = {}
   const bench = {}
   const list = dir => { try { return fs.readdirSync(dir) } catch { return [] } }
-  // Each run's trace, then each evolve campaign's own trace (the improver's calls), which counts as benchmark spend.
+  // Each run's trace, then each evolve campaign's own trace (the improver's calls) and each account's trace
+  // of each calibration, which count as benchmark spend.
   const traces = [
     ...list(root).filter(n => /^\d{8}-\d{6}-[0-9a-f]{4}$/.test(n)).map(n => ({ name: n, dir: path.join(root, n) })),
     ...list(evolveRoot).filter(n => n.startsWith('evo-')).map(n => ({ name: n, dir: path.join(evolveRoot, n), campaign: true })),
+    ...list(calibrationRoot).flatMap(n => list(path.join(calibrationRoot, n)).map(a => ({ name: `calibration ${n}`, dir: path.join(calibrationRoot, n, a), campaign: true }))),
   ]
   for (const { name, dir, campaign } of traces) {
     const file = path.join(dir, 'trace.jsonl')
@@ -71,7 +73,7 @@ export function spendReport({ days = 7, usage = {}, roster = null, root, now = n
     '',
     ...table(real),
     '',
-    'Benchmark and evolve runs:',
+    'Benchmark, evolve and calibration runs:',
     '',
     ...table(bench),
     '',

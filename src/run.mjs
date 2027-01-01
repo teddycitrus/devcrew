@@ -238,16 +238,18 @@ async function execute({ state, agents: injected, interactive, ask }) {
   const checkOpts = { scratchDir: stage('checks'), timeoutMs: cfg.timeoutMinutes.check * 60000 }
   // A check that ran out of time before any work and again after it says the limit is too low for it, or
   // that it hangs, and no builder can fix either. It gets one run at three times the limit, and keeps that
-  // limit for the rest of the run if it finishes. Run 20270101-004802-000c used nearly all of its 10 minutes.
+  // limit for the rest of the run if it finishes. One that does not finish may be this attempt's own endless
+  // loop, so the next attempt gets a longer run too, and after two in vain the check is taken to hang. Run 20270101-004802-000c used nearly all of its 10 minutes.
   const runAll = async (cwd, checks, { extend = true } = {}) => {
     const out = []
     for (const c of checks) {
       const limit = state.checkLimits?.[c.command] ?? checkOpts.timeoutMs
       let r = await runCheck(cwd, c, { ...checkOpts, timeoutMs: limit })
-      if (extend && r.code === 'timeout' && state.slowBefore?.includes(c.command) && !state.checkLimits?.[c.command]) {
+      if (extend && r.code === 'timeout' && state.slowBefore?.includes(c.command) && !state.checkLimits?.[c.command] && (state.longRunsInVain?.[c.command] ?? 0) < 2) {
         say(`  ${c.command} ran out of time before any work too, so it gets one run of ${Math.round(limit * 3 / 60000)} minutes.`)
         r = await runCheck(cwd, c, { ...checkOpts, timeoutMs: limit * 3 })
-        state.checkLimits = { ...(state.checkLimits ?? {}), [c.command]: r.code === 'timeout' ? limit : limit * 3 }
+        if (r.code === 'timeout') state.longRunsInVain = { ...(state.longRunsInVain ?? {}), [c.command]: (state.longRunsInVain?.[c.command] ?? 0) + 1 }
+        else state.checkLimits = { ...(state.checkLimits ?? {}), [c.command]: limit * 3 }
         trace.log({ node: 'check-limit', command: c.command, ms: r.ms, finished: r.code !== 'timeout' })
         save()
       }
@@ -470,6 +472,8 @@ async function execute({ state, agents: injected, interactive, ask }) {
         await gitTry(project, 'worktree', 'remove', '--force', dir)
       }
     }
+    // A file no worker may change, because it judges their work.
+    const isCheck = f => protectedFiles.some(p => matches(f, [p])) || state.testWriterFiles.includes(f)
     // The work a dispute is about is held, so it is not on the integrated build. The test writer rules on a
     // scratch copy of that build with the held units merged in, where it can read the code and run the check.
     // In run 20270101-010455-fb70 it ruled without either and said it could not reproduce the failure.
@@ -481,8 +485,19 @@ async function execute({ state, agents: injected, interactive, ask }) {
       for (const u of units) {
         const branch = unitState[u.id]?.branch
         if (!branch) continue
-        if ((await gitTry(dir, 'merge', '--no-ff', '-q', '-m', `unit ${u.id} for a ruling`, branch)).code === 0) shown.push(u.id)
-        else await gitTry(dir, 'merge', '--abort')
+        const before = await git(dir, 'rev-parse', 'HEAD')
+        if ((await gitTry(dir, 'merge', '--no-ff', '-q', '-m', `unit ${u.id} for a ruling`, branch)).code !== 0) {
+          await gitTry(dir, 'merge', '--abort')
+          continue
+        }
+        // A held unit may have touched files it does not own, the checks among them. Those go back, or the
+        // builder's edit to a check would come out of here as the test writer's.
+        const strays = (await changedFiles(dir, before)).filter(f => !matches(f, u.owns) || isCheck(f))
+        for (const f of strays) {
+          if ((await gitTry(dir, 'checkout', before, '--', f)).code !== 0) fs.rmSync(path.join(dir, f), { force: true })
+        }
+        if (strays.length) await commitAll(dir, `files outside ${u.id} put back`)
+        shown.push(u.id)
       }
       return { dir, shown, base: await git(dir, 'rev-parse', 'HEAD') }
     }
@@ -498,9 +513,8 @@ async function execute({ state, agents: injected, interactive, ask }) {
       if (tree) {
         await commitWork(tree.dir, message)
         for (const f of await changedFiles(tree.dir, tree.base)) {
-          // A unit may own a whole folder with its tests in it, so a known check counts as one wherever it is.
-          const check = protectedFiles.some(p => matches(f, [p])) || state.testWriterFiles.includes(f)
-          if (!check && known.some(u => matches(f, u.owns ?? []))) { say(`  The test writer changed ${f}, which is not a check, so that change is dropped.`); continue }
+          // A unit may own a whole folder with its tests in it, so a check counts as one wherever it is.
+          if (!isCheck(f) && !TEST_FILE.test(f) && known.some(u => matches(f, u.owns ?? []))) { say(`  The test writer changed ${f}, which is not a check, so that change is dropped.`); continue }
           const from = path.join(tree.dir, f)
           const to = path.join(integ, f)
           if (fs.existsSync(from)) { ensureDir(path.dirname(to)); fs.copyFileSync(from, to) } else fs.rmSync(to, { force: true })
@@ -1233,6 +1247,7 @@ async function execute({ state, agents: injected, interactive, ask }) {
     const needsYou = known.filter(u => ['held', 'failed', 'blocked', 'skipped', 'paused'].includes(state.units[u.id]?.status) || state.units[u.id]?.correction)
     if (needsYou.length) say(`Needs you: ${needsYou.map(u => `${u.id} (${state.units[u.id]?.correction ? `merged, correction ${state.units[u.id].correction}` : state.units[u.id].status})`).join(', ')}. Shipping takes only merged work.`)
     if (state.review !== 'pass') say(`Warning: the review verdict is ${state.review}. Read the report before shipping.`)
+    if (redChecks(state).length) say(`Warning: red on the merged build: ${redChecks(state).join(', ')}. Read the report before shipping.`)
 
     if (interactive && ask) {
       const answer = (await ask(`Ship ${state.branch} into ${base} as "${state.commitMessage}"? [y/N] `)).trim().toLowerCase()
@@ -1265,20 +1280,27 @@ async function cleanup(state) {
   for (const b of branches) await gitTry(state.project, 'branch', '-D', b)
 }
 
-// Why a run needs --force to ship, or null when its review passed and no integration correction failed.
+// Checks red on the merged build when it was last tested. The review verdict alone does not say so: a
+// reviewer can pass a build whose red check nobody managed to fix.
+const redChecks = state => (state.integrationChecks ?? []).filter(c => !c.ok).map(c => c.command)
+
+// Why a run needs --force to ship, or null when its review passed, every check is green on the merged
+// build and no integration correction failed.
 function shipRefusal(runId, state) {
   const failed = Object.entries(state.units ?? {}).filter(([, u]) => u.correction === 'failed').map(([id]) => id)
-  if (state.review === 'pass' && !failed.length) return null
+  const red = redChecks(state)
+  if (state.review === 'pass' && !failed.length && !red.length) return null
   return [
     `Run ${runId} was not shipped.`,
     `Review verdict: ${state.review || 'missing'}.`,
+    ...(red.length ? [`Red on the merged build: ${red.join(', ')}.`] : []),
     ...(failed.length ? [`Failed integration corrections: ${failed.join(', ')}.`] : []),
     `Read the report first. To ship anyway: devcrew ship ${runId} --force`,
   ].join('\n')
 }
 
 // The single human approval: squash the merged build onto the base branch as one commit.
-// force skips only the review and correction guard.
+// force skips only the guard above.
 export async function ship(runId, { force = false } = {}) {
   const state = loadState(runId)
   if (state.status === 'shipped') throw new Error(`Run ${runId} already shipped as ${state.sha}.`)

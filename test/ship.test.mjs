@@ -17,7 +17,7 @@ const hasChanges = [
 ]
 const allCorrectionsFailed = hasChanges.map(unit => unit.id)
 
-function fixture({ review, failed = [], status = 'awaiting-approval', empty = false } = {}) {
+function fixture({ review, failed = [], red = [], status = 'awaiting-approval', empty = false } = {}) {
   const folder = tmpDir('devcrew-ship')
   const home = path.join(folder, 'home')
   const project = path.join(folder, 'project')
@@ -56,6 +56,7 @@ function fixture({ review, failed = [], status = 'awaiting-approval', empty = fa
   ]))
   fs.writeFileSync(stateFile, JSON.stringify({
     runId, project, base: 'main', branch, status, commitMessage, units, review,
+    integrationChecks: [{ command: 'node --test', ok: true }, ...red.map(command => ({ command, ok: false }))],
   }))
   fs.mkdirSync(path.dirname(historyFile), { recursive: true })
   const previousHistory = JSON.stringify({ event: 'dropped', run: '20261231-220500-acde' }) + '\n'
@@ -184,6 +185,16 @@ for (const [name, review, failed] of [
     assertShipped(ship(run, true), run)
   })
 }
+
+test('standalone ship refuses a passing review over a check that is red on the merged build', async () => {
+  const run = fixture({ review: 'pass', red: ['python -m unittest tests.test_total'] })
+  const before = snapshot(run)
+  const result = await shipWithoutInput(run)
+  assertRefused(result, run)
+  assert.match(result.output, /Red on the merged build: python -m unittest tests\.test_total\./)
+  assert.deepEqual(snapshot(run), before)
+  assertShipped(ship(run, true), run)
+})
 
 test('the PowerShell launcher refuses a blocked run and forwards -Force', windowsOnly, () => {
   const run = fixture({ review: 'blocked' })

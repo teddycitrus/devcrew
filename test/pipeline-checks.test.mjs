@@ -28,7 +28,7 @@ test('a unit held for a check that needed a parallel unit\'s work merges once th
 test('a check that contradicts itself goes from the disputing builder to the test writer, and the held work then merges', { timeout: 300000 }, async () => {
   const project = freshProject()
   const calls = []
-  const agents = fakeAgents(calls, { contradictoryTest: true, writerEditsCode: true })
+  const agents = fakeAgents(calls, { contradictoryTest: true, writerEditsCode: true, writerAddsTest: true })
   const state = await newRun({ project, brief: 'Build a doubling CLI', agents })
   const trace = fs.readFileSync(path.join(home, 'runs', state.runId, 'trace.jsonl'), 'utf8')
   assert.match(trace, /"node":"graph:cli","status":"held","reason":"[^"]*disputes a check/)
@@ -39,6 +39,7 @@ test('a check that contradicts itself goes from the disputing builder to the tes
   assert.match(agents.prompts['tests-revise'], /with the work of cli merged in/)
   assert.match(gitIn(project)('show', `${state.branch}:src/cli.js`), /usage: cli <int>/, 'its edit to the code is dropped')
   assert.ok(!fs.existsSync(path.join(home, 'runs', state.runId, 'wt', '_ruling')))
+  assert.match(gitIn(project)('show', `${state.branch}:src/cli/edge.test.js`), /a case of its own/, 'a new test in a folder the unit owns is kept')
   assert.equal(state.units.cli.status, 'merged')
   assert.match(state.units.cli.reason, /Held for a disputed check, then merged/)
   assert.ok(!calls.some(c => /unit:fix-/.test(c)), 'no fix unit rebuilds the held work')
@@ -46,7 +47,7 @@ test('a check that contradicts itself goes from the disputing builder to the tes
   assert.doesNotMatch(gitIn(project)('show', `${state.branch}:test/cli.test.js`), /output has a newline/)
   assert.equal(calls.filter(c => /unit:cli/.test(c)).length, 1, 'the builder is not asked to try a broken check twice')
   assert.match(agents.prompts.review, /Test files changed after work started[\s\S]*test\/cli\.test\.js/, 'the reviewer is told which checks moved')
-  assert.match(fs.readFileSync(path.join(home, 'runs', state.runId, 'report.md'), 'utf8'), /## Checks changed after work started\s+- test\/cli\.test\.js \(cli disputed a check/)
+  assert.match(fs.readFileSync(path.join(home, 'runs', state.runId, 'report.md'), 'utf8'), /## Checks changed after work started\s+- src\/cli\/edge\.test\.js, test\/cli\.test\.js \(cli disputed a check/)
 })
 
 test('a dispute the test writer rejects goes back to the builder with the ruling, and the unit must then pass', { timeout: 300000 }, async () => {
@@ -77,6 +78,26 @@ test('a revision that leaves a check passing with none of the work done is undon
   assert.match(state.units.cli.reason, /revision was undone: node test\/cli\.test\.js would have passed with none of the work done/)
   assert.match(gitIn(project)('show', `${state.branch}:test/cli.test.js`), /execFileSync/, 'the original check is back')
   assert.equal(state.checkRevisions, undefined)
+})
+
+test('a builder that edits the check it disputes does not get its edit in through the ruling', { timeout: 300000 }, async () => {
+  const project = freshProject()
+  const agents = fakeAgents([], { contradictoryTest: true, builderEditsTest: true })
+  const state = await newRun({ project, brief: 'Build a doubling CLI', agents })
+  assert.match(agents.prompts.testSeen, /execFileSync/)
+  assert.doesNotMatch(agents.prompts.testSeen, /edited by the builder/, 'the test writer sees its own test')
+  assert.doesNotMatch(gitIn(project)('show', `${state.branch}:test/cli.test.js`), /edited by the builder/)
+  assert.equal(state.units.cli.status, 'held')
+})
+
+test('an endless loop in one attempt does not cost a slow check its longer limit in the next', { timeout: 300000 }, async () => {
+  const project = freshProject()
+  write(project, '.devcrew/config.json', JSON.stringify({ timeoutMinutes: { check: 0.1 } }))
+  for (const a of [['init', '-q'], ['add', '-A'], ['commit', '-q', '-m', 'config']]) execFileSync('git', a, { cwd: project })
+  const state = await newRun({ project, brief: 'Build a doubling CLI', agents: fakeAgents([], { slowTest: 9000, cliHangsOnce: true }) })
+  const trace = fs.readFileSync(path.join(home, 'runs', state.runId, 'trace.jsonl'), 'utf8')
+  assert.deepEqual([...trace.matchAll(/"node":"check-limit"[^}]*"finished":(\w+)/g)].map(m => m[1]), ['false', 'true'])
+  assert.deepEqual([state.units.cli.status, state.units.cli.attempts], ['merged', 2])
 })
 
 test('a check that is slow with and without the work gets one longer run, and the builder is not blamed for the limit', { timeout: 300000 }, async () => {

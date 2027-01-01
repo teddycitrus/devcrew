@@ -393,16 +393,17 @@ export function makeAgents({ cfg, trace }) {
         return { answer, costUsd: 0, tokens: 0, turns: 0, denials, commands: [] }
       }
       const why = tail(`${r.stderr}\n${r.stdout}`.trim(), 300)
-      if (USAGE_LIMIT.test(why) || OUT_OF_QUOTA.test(why)) {
+      // Output from a run that exited cleanly is the model's reply, which may be about quotas or logins, so
+      // then only stderr can be the CLI speaking for the account.
+      const own = r.code === 0 ? tail(r.stderr.trim(), 300) : why
+      if (USAGE_LIMIT.test(why) || OUT_OF_QUOTA.test(own)) {
         throw new AgentError(`${account} hit its usage limit at ${node}: ${why}`, stageDir, { limited: true })
       }
-      // Output from a run that exited cleanly is the model's reply, so then only stderr can be the login.
-      const loginWhy = r.code === 0 ? tail(r.stderr.trim(), 300) : why
-      if (SIGNED_OUT.test(loginWhy)) throw new AgentError(signedOut(account, node, loginWhy), stageDir, { limited: true, signedOut: true })
+      if (SIGNED_OUT.test(own)) throw new AgentError(signedOut(account, node, own), stageDir, { limited: true, signedOut: true })
       // A refused tool call is refused again on retry, so it goes straight back to the crew.
       if (attempt === 2 || (denials.length && answer == null)) {
         const detail = denials.length && answer == null ? denials.slice(0, 3).join('; ') : problems.length ? problems.slice(0, 3).join('; ') : why
-        throw new AgentError(`${account} failed at ${node} (exit ${r.code}${r.timedOut ? ', timed out' : ''}): ${detail}`, stageDir, { denials, kind: failKind({ timedOut: r.timedOut, denials: answer == null ? denials : [], answered: answer != null }) })
+        throw new AgentError(`${account} failed at ${node} (exit ${r.code}${r.timedOut ? ', timed out' : ''}): ${detail}`, stageDir, { denials, kind: failKind({ timedOut: r.timedOut, denials: answer == null ? denials : [], answered: answer != null || r.code === 0 }) })
       }
       request = r.timedOut ? `${prompt}${lateNote(timeoutMs)}${answerRule}`
         : `${prompt}${answerRule}\n\nYour previous answer could not be used: ${problems.length ? problems.slice(0, 8).join('; ') : 'it held no JSON object'}. Do the task, then answer with only the JSON object.`

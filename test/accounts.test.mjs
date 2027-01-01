@@ -271,6 +271,10 @@ test('a command account runs any CLI, and an answer that misses the schema is se
   fs.writeFileSync(script, `console.error('warning: rejected a tool call that requires confirmation.\\nError: Agent error: Your daily usage quota has been exhausted. Visit https://app.devin.ai/settings/usage to purchase on-demand usage or turn on auto-reload.: {\\n  "cognition.ai/errorKind": "resource_exhausted",\\n  "cognition.ai/retryable": true\\n}'); process.exit(1)`)
   await assert.rejects(agents.command({ node: 'unit:x', stageDir: dir, cwd: dir, prompt: 'p', schema: WORKER, account: 'local', command: [process.execPath, script] }), e => e.limited === true && !e.kind)
 
+  // A reply about quotas from a run that exited cleanly is the model talking, so it gets the usual retry.
+  fs.writeFileSync(script, `console.log('Done. The handler now maps RESOURCE_EXHAUSTED to 429, so a quota exceeded error is retried.')`)
+  await assert.rejects(agents.command({ node: 'unit:x', stageDir: dir, cwd: dir, prompt: 'p', schema: WORKER, account: 'local', command: [process.execPath, script] }), e => e.limited === false && e.kind === 'invalid')
+
   // An expired login fails every retry the same way, so it takes the account out instead of failing the node.
   fs.writeFileSync(script, 'console.error("Failed to authenticate: OAuth session expired and could not be refreshed."); process.exit(1)')
   await assert.rejects(agents.command({ node: 'spec', stageDir: dir, cwd: dir, prompt: 'p', schema: WORKER, account: 'local', command: [process.execPath, script] }), e => e.limited === true && e.signedOut === true && /local is signed out at spec/.test(e.message))

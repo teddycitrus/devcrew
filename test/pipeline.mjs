@@ -33,7 +33,7 @@ export const CLI_STRICT = "const { double } = require('./double.js')\nconst n = 
 // opts: brokenTest, doubleWrongTimes, strayEdit, reviewFindsOnce, crashReview, cost, gaps, limitCli,
 // limitUnitReview, cliBreaksOnCorrection, doubleAlwaysWrong, reviewFindsTestGap, reviewFindsNew, limitFix,
 // ownsTestConfig, missingDep, unitFixture, codexLimitFrom, proLimitFrom, hardFinding, foreignTest, missingEdge,
-// slowTest, contradictoryTest, writerEditsCode, wrongDispute, writerKeeps, writerGuts, unitReviewBeyond, claudeReviewRan
+// slowTest, cliHangsOnce, contradictoryTest, builderEditsTest, writerEditsCode, writerAddsTest, wrongDispute, writerKeeps, writerGuts, unitReviewBeyond, claudeReviewRan
 export function fakeAgents(calls, opts = {}) {
   const count = {}
   const n = key => (count[key] = (count[key] ?? 0) + 1)
@@ -74,7 +74,7 @@ export function fakeAgents(calls, opts = {}) {
             unit('migrate', { lane: 'hard', lens: 'data', owns: ['db/schema.sql'], checks: [{ name: 'm', command: 'exit 1' }] }),
           ] : [
             unit('double', { lens: 'arithmetic' }),
-            unit('cli', { lane: 'wide', lens: 'command line contract', ...(opts.ownsTestConfig ? { owns: ['src/cli.js', 'requirements-test.txt'] } : opts.unitFixture ? { owns: ['src/cli.js', 'test/fixtures/input.json'] } : {}), depends_on: [{ unit: 'double', consumes: bad ? '' : 'double(n) exported from src/double.js' }] }),
+            unit('cli', { lane: 'wide', lens: 'command line contract', ...(opts.ownsTestConfig ? { owns: ['src/cli.js', 'requirements-test.txt'] } : opts.unitFixture ? { owns: ['src/cli.js', 'test/fixtures/input.json'] } : opts.writerAddsTest ? { owns: ['src/cli.js', 'src/cli/**'] } : {}), depends_on: [{ unit: 'double', consumes: bad ? '' : 'double(n) exported from src/double.js' }] }),
             unit('migrate', { lane: 'hard', lens: 'data', owns: ['db/schema.sql'], checks: [{ name: 'm', command: 'exit 1' }] }),
           ],
           test_files: ['test/double.test.js', 'test/cli.test.js'], rationale: 'Core function, then the CLI that reads it.',
@@ -93,6 +93,8 @@ export function fakeAgents(calls, opts = {}) {
         return codexOut({ files: ['test/double.test.js', 'test/cli.test.js'], results: [], notes: '' })
       }
       if (node === 'tests-revise') {
+        prompts.testSeen = fs.readFileSync(path.join(cwd, 'test/cli.test.js'), 'utf8')
+        if (opts.writerAddsTest) write(cwd, 'src/cli/edge.test.js', '// a case of its own\n')
         prompts.revisedOn = fs.existsSync(path.join(cwd, 'src/cli.js')) ? fs.readFileSync(path.join(cwd, 'src/cli.js'), 'utf8') : null
         if (opts.writerEditsCode) write(cwd, 'src/cli.js', "process.stdout.write('12')\n")
         if (opts.writerKeeps) return codexOut({ files: [], results: [], notes: 'The request asks for 12 on 6, so the check stands.' })
@@ -226,6 +228,11 @@ export function fakeAgents(calls, opts = {}) {
           return claudeOut({ summary: 'cli', handoff: 'src/cli.js', check_dispute: 'the test should accept the word twelve' }, 'sess-cli-1')
         }
         if (opts.unitFixture) write(cwd, 'test/fixtures/input.json', '[6]\n')
+        if (opts.builderEditsTest) write(cwd, 'test/cli.test.js', '// edited by the builder\n')
+        if (opts.cliHangsOnce && k === 1) {
+          write(cwd, 'src/cli.js', 'setInterval(() => {}, 1000)\n')
+          return claudeOut({ summary: 'cli', handoff: 'src/cli.js', check_dispute: '' }, 'sess-cli-1')
+        }
         if (opts.strayEdit && k === 1) write(cwd, 'README.md', 'stray edit outside scope\n')
         if (opts.strayEdit && k === 2) fs.rmSync(path.join(cwd, 'README.md'), { force: true })
         write(cwd, 'src/cli.js', opts.cliBreaksOnCorrection && k > 1 ? 'syntax error here(\n' : opts.reviewFindsOnce && k < 3 ? CLI_PLAIN : CLI_STRICT)
