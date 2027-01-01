@@ -5,8 +5,10 @@ import { newRun, resume, ship, drop, runs, traceSummary } from './run.mjs'
 import { execFileSync } from 'node:child_process'
 import { loadConfig, userConfigFile } from './config.mjs'
 import { spendReport } from './spend.mjs'
-import { loadRoster, describeRoster, refreshCodexWindows, loadUsage, detectAccounts, mergeDetected, accountsFile, MAX_ACCOUNTS, defaultSpec, setEnabled, keepOnly, setOrder } from './accounts.mjs'
+import { loadRoster, describeRoster, explainRole, refreshCodexWindows, loadUsage, detectAccounts, mergeDetected, accountsFile, MAX_ACCOUNTS, defaultSpec, setEnabled, keepOnly, setOrder } from './accounts.mjs'
 import { measuredStrengths } from './measure.mjs'
+import { calibratedScores } from './calibration.mjs'
+import { calibrate, calibrationSummary } from './calibrate.mjs'
 import { isWindows, readJson, say, writeJson } from './util.mjs'
 import { startCampaign, resumeCampaign, waitAndResume, campaigns, loadCampaign, promote, dropCampaign, reportMarkdown, DEFAULTS as EVOLVE, REPO_ROOT } from './evolve.mjs'
 import { loadTasks, runTask } from './bench.mjs'
@@ -34,6 +36,12 @@ devcrew accounts only <id,id>          Turn on just these accounts, and the rest
 devcrew accounts order <role|all> <id,id>
                                        Who goes first for a role, or for every role; auto goes back
                                        to ranking by plan and strengths.
+devcrew accounts why <role>            Show the order for a role and the arithmetic behind each score.
+devcrew calibrate [--accounts <id,id>] [--roles <role,role>] [--cases <id,id>] [--repeats <n>] [--fresh]
+                                       Measure reviewer, tester and builder on work with known
+                                       answers, and rank accounts on the results. Picks up where a
+                                       usage limit stopped it; --fresh measures everything again.
+devcrew calibrate show                 Show the last results.
 devcrew new --use <id,id> [brief]      Use only these accounts for this run, kept on resume.
 devcrew usage [--days <n>]             Spend per account over the last days (default 7), real runs
                                        and benchmark runs apart, and each account's usage windows.
@@ -75,6 +83,9 @@ function parse(argv) {
     else if (a === '--write') out.write = true
     else if (a === '--promote') out.promote = true
     else if (a === '--accounts') out.accounts = String(argv[++i]).split(',').map(x => x.trim()).filter(Boolean)
+    else if (a === '--roles') out.roles = String(argv[++i]).split(/[\s,]+/).filter(Boolean)
+    else if (a === '--cases') out.cases = String(argv[++i]).split(/[\s,]+/).filter(Boolean)
+    else if (a === '--fresh') out.fresh = true
     else if (a === '--generations') out.generations = Number(argv[++i])
     else if (a === '--tier') out.tier = argv[++i]
     else if (a === '--mode') out.mode = argv[++i]
@@ -194,10 +205,17 @@ async function accounts(sub, args, rest = []) {
     const project = path.resolve(args.folder ?? process.cwd())
     const cfg = loadConfig(project)
     const roster = loadRoster(cfg)
-    say(describeRoster(roster, { usage: refreshCodexWindows(roster, loadUsage()), measured: cfg.measuredStrengths === false ? {} : measuredStrengths() }))
+    say(describeRoster(roster, scoringFor(roster, cfg)))
     return
   }
-  if (sub !== 'detect') throw new Error('Use devcrew accounts, devcrew accounts on|off|only <id,id>, devcrew accounts order <role|all> <id,id>, or devcrew accounts detect [--write].')
+  if (sub === 'why') {
+    if (!rest[0]) throw new Error('Name a role: devcrew accounts why <role>.')
+    const cfg = loadConfig(path.resolve(args.folder ?? process.cwd()))
+    const roster = loadRoster(cfg)
+    say(explainRole(roster, rest[0], scoringFor(roster, cfg)))
+    return
+  }
+  if (sub !== 'detect') throw new Error('Use devcrew accounts, devcrew accounts on|off|only <id,id>, devcrew accounts order <role|all> <id,id>, devcrew accounts why <role>, or devcrew accounts detect [--write].')
   const found = detectAccounts({ which: onPath })
   if (!found.length) { say('No logged-in Codex, Claude or Devin CLI found.'); return }
   say('Found:')
@@ -215,7 +233,26 @@ Run devcrew accounts detect --write to save these to ${file}.`); return }
   say(`
 Saved ${merged.accounts.length} account(s) to ${file}.
 `)
-  say(describeRoster(loadRoster({}), { measured: measuredStrengths() }))
+  const roster = loadRoster({})
+  say(describeRoster(roster, scoringFor(roster, {})))
+}
+
+// What a run here would rank accounts by.
+function scoringFor(roster, cfg) {
+  const usage = refreshCodexWindows(roster, loadUsage())
+  const off = cfg.measuredStrengths === false
+  return { usage, measured: off ? {} : measuredStrengths(), calibrated: off ? {} : calibratedScores(roster.accounts, { usage }) }
+}
+
+async function calibrateCommand([sub], args) {
+  const roster = loadRoster(loadConfig(process.cwd()), { use: args.accounts ?? null })
+  if (sub && sub !== 'show') throw new Error('Use devcrew calibrate [flags], or devcrew calibrate show.')
+  if (sub === 'show') { say(calibrationSummary(roster) || 'Nothing measured yet. Run devcrew calibrate.'); return }
+  const repeats = args.repeats ?? 1
+  if (!Number.isInteger(repeats) || repeats < 1) throw new Error('--repeats must be a whole number of at least 1.')
+  const { done, summary } = await calibrate({ roster, roles: args.roles, only: args.cases, repeats, fresh: Boolean(args.fresh) })
+  say(`\n${summary || 'Nothing was measured.'}`)
+  if (done.some(d => d.stopped)) process.exitCode = 1
 }
 
 async function evolve([sub, id, candidate], args) {
@@ -296,6 +333,8 @@ async function main() {
     await evolve(rest, args)
   } else if (command === 'bench') {
     await bench(args)
+  } else if (command === 'calibrate') {
+    await calibrateCommand(rest, args)
   } else if (command === 'accounts') {
     await accounts(rest[0], args, rest.slice(1))
   } else if (command === 'usage') {
@@ -310,7 +349,7 @@ async function main() {
 }
 
 // Commands that run models for minutes or hours keep the computer from idling into sleep while they work.
-const release = ['new', 'resume', 'bench', 'evolve'].includes(process.argv[2]) ? keepAwake() : () => {}
+const release = ['new', 'resume', 'bench', 'evolve', 'calibrate'].includes(process.argv[2]) ? keepAwake() : () => {}
 main().catch(err => {
   process.stderr.write(`${err.message}\n`)
   process.exitCode = 1

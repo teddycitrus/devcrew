@@ -63,6 +63,10 @@ Build from one brief (automatic):
   dc accounts only max,devin     Use just these accounts from now on (off/on for one).
   dc accounts order builder devin,max
                                  Who goes first for a role (all for every role).
+  dc accounts why reviewer       The order for a role and the arithmetic behind it.
+  dc calibrate                   Measure each account on work with known answers, and
+                                 rank accounts on the results (show: the last ones).
+                                 --roles, --cases, --repeats and --fresh pass through.
   dc new -Use max,devin "..."    Use only these accounts for this one run.
   dc budget                      The budget a run would use, and where it is set.
   dc budget set usagePercent 90  Set a budget for every project (-Folder for one).
@@ -111,7 +115,7 @@ You can use dc, dcrew, or devc anywhere you would type devcrew.
     return
 }
 
-if ($Mode -in 'new', 'resume', 'trace', 'ship', 'drop', 'runs', 'accounts', 'evolve', 'bench', 'usage', 'budget') {
+if ($Mode -in 'new', 'resume', 'trace', 'ship', 'drop', 'runs', 'accounts', 'evolve', 'bench', 'usage', 'budget', 'calibrate') {
     $nodeArgs = @($cli, $Mode) + @($Rest | Where-Object { $_ })
     if ($Folder) {
         $target = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Folder)

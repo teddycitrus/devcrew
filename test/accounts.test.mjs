@@ -223,7 +223,7 @@ test('crew: a pinned account that is down hands the unit over with a self-contai
   assert.notEqual(out.account, 'max-2')
   const handed = calls.at(-1)
   assert.equal(handed.resume, undefined)
-  assert.equal(handed.prompt, 'full brief')
+  assert.match(handed.prompt, /^full brief\n\nTime: /)
 })
 
 test('node roles cover every node the run calls', () => {
@@ -267,12 +267,41 @@ test('a command account runs any CLI, and an answer that misses the schema is se
   fs.writeFileSync(script, 'console.error("Error: quota exceeded for this account"); process.exit(1)')
   await assert.rejects(agents.command({ node: 'spec', stageDir: dir, cwd: dir, prompt: 'p', schema: WORKER, account: 'local', command: [process.execPath, script] }), e => e.limited === true)
 
+  // Devin's own words, after a refused tool call: the quota is what ended it, not the refusal.
+  fs.writeFileSync(script, `console.error('warning: rejected a tool call that requires confirmation.\\nError: Agent error: Your daily usage quota has been exhausted. Visit https://app.devin.ai/settings/usage to purchase on-demand usage or turn on auto-reload.: {\\n  "cognition.ai/errorKind": "resource_exhausted",\\n  "cognition.ai/retryable": true\\n}'); process.exit(1)`)
+  await assert.rejects(agents.command({ node: 'unit:x', stageDir: dir, cwd: dir, prompt: 'p', schema: WORKER, account: 'local', command: [process.execPath, script] }), e => e.limited === true && !e.kind)
+
   // An expired login fails every retry the same way, so it takes the account out instead of failing the node.
   fs.writeFileSync(script, 'console.error("Failed to authenticate: OAuth session expired and could not be refreshed."); process.exit(1)')
   await assert.rejects(agents.command({ node: 'spec', stageDir: dir, cwd: dir, prompt: 'p', schema: WORKER, account: 'local', command: [process.execPath, script] }), e => e.limited === true && e.signedOut === true && /local is signed out at spec/.test(e.message))
   // A reply about login code that misses the schema is an ordinary failure, not a lost login.
   fs.writeFileSync(script, 'console.log("Done. Requests without a session now get 401 Unauthorized and the page says Not logged in.")')
   await assert.rejects(agents.command({ node: 'unit:auth', stageDir: dir, cwd: dir, prompt: 'p', schema: WORKER, account: 'local', command: [process.execPath, script] }), e => e.limited === false && !e.signedOut)
+})
+
+test('a call that runs out of time is told its limit, and the next attempt continues from what it left', async () => {
+  const dir = tmpDir('devcrew-late')
+  const script = path.join(dir, 'agent.mjs')
+  // Writes half the work and hangs, unless told an earlier attempt already did that.
+  fs.writeFileSync(script, [
+    "import fs from 'node:fs'",
+    'const prompt = fs.readFileSync(process.argv[2], "utf8")',
+    'if (/stopped after 1 minutes, before it answered/.test(prompt) && fs.existsSync("half.txt")) console.log(JSON.stringify({ summary: "finished", handoff: "", check_dispute: "" }))',
+    'else { fs.writeFileSync("half.txt", "half"); setTimeout(() => {}, 60000) }',
+  ].join('\n'))
+  const agents = makeAgents({ cfg: { globalInstructions: 'keep' }, trace: new Trace(dir) })
+  const r = await agents.command({ node: 'tests', stageDir: dir, cwd: dir, prompt: 'write tests', schema: WORKER, access: 'write', account: 'local', timeoutMs: 3000, command: [process.execPath, script, '{prompt_file}'] })
+  assert.equal(r.answer.summary, 'finished')
+
+  const seen = []
+  const raw = { claude: async req => { seen.push(req.prompt); if (req.account === 'a') throw new AgentError('too slow', dir, { kind: 'timeout' }); return { answer: {} } } }
+  const crew = createCrew({ roster: { accounts: ['a', 'b'].map(id => A.normalize({ id, provider: 'claude', plan: 'max' })), roles: { tester: ['a', 'b'] } }, raw })
+  await crew.ask({ node: 'tests', stageDir: dir, cwd: dir, prompt: 'write tests' })
+  assert.match(seen[0], /this call is stopped after 25 minutes/)
+  assert.doesNotMatch(seen[0], /earlier attempt/)
+  assert.match(seen[1], /An earlier attempt at this was stopped after 25 minutes/, 'the account that takes over continues too')
+  await crew.ask({ node: 'spec', stageDir: dir, cwd: dir, prompt: 'write a spec' })
+  assert.doesNotMatch(seen.at(-1), /Time:/, 'a call that edits nothing is not told')
 })
 
 test('signed-out messages from the CLIs are told apart from ordinary failures', async () => {

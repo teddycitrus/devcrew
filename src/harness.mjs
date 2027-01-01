@@ -128,6 +128,10 @@ export function nodeRules(cwd, { withProject = true } = {}) {
   return parts.join('\n\n')
 }
 
+// How Devin and other CLIs that report no usage windows say they are out of usage. Devin's words are "Your
+// daily usage quota has been exhausted", with errorKind resource_exhausted. Read as a crash or a refused
+// tool call, it would count against the account.
+export const OUT_OF_QUOTA = /out of credits|insufficient credits|quota (has been |is |was )?(exceeded|reached|exhausted|used up)|resource_exhausted/i
 export const USAGE_LIMIT = /usage limit|rate[ _-]?limit|limit reached|hit your ([\w-]+ ){0,3}limit|out of (extra )?usage/i
 // The CLI's login is gone or expired. Like a limit it says nothing about the work, and every retry fails
 // the same way until you sign in again, so the account is out of the run instead of failing the node.
@@ -226,6 +230,13 @@ export function claudeCommands(text) {
   return events ? [...ran.values()] : undefined
 }
 
+// What an agent that edits files is told about its time, and what the next attempt is told when one ran
+// out. In run 20270101-004802-000c the test writer had its files done, kept rerunning slow suites until
+// the 25 minute limit it did not know about, and the retry started over from the same prompt.
+const inMinutes = ms => `${Math.max(1, Math.round(ms / 60000))} minutes`
+export const timeNote = ms => `\n\nTime: this call is stopped after ${inMinutes(ms)}, and its answer is lost if it is not done by then. Run a slow command, such as a whole test suite, once near the end rather than after every edit.`
+export const lateNote = ms => `\n\nAn earlier attempt at this was stopped after ${inMinutes(ms)}, before it answered. Anything it wrote is still in the working directory. Continue from there, do only what is left, and answer well inside the limit.`
+
 export function makeAgents({ cfg, trace }) {
   const minutes = m => m * 60 * 1000
 
@@ -242,11 +253,14 @@ export function makeAgents({ cfg, trace }) {
     args.push('-')
     // A second Codex login lives in its own CODEX_HOME.
     const env = { ...OFFLINE_ENV, ...(home ? { CODEX_HOME: home } : {}) }
+    timeoutMs ??= minutes(cfg.timeoutMinutes?.codex ?? 25)
     let used = 0
+    let late = ''
     for (let attempt = 1; attempt <= 2; attempt++) {
       const started = Date.now()
       try { fs.rmSync(answerFile, { force: true }) } catch { /* fine */ }
-      const r = await runProcess(resolveCli('codex'), args, { cwd, input: prompt, env, unset: BILLING_KEYS, timeoutMs: timeoutMs ?? minutes(cfg.timeoutMinutes?.codex ?? 25) })
+      const r = await runProcess(resolveCli('codex'), args, { cwd, input: prompt + late, env, unset: BILLING_KEYS, timeoutMs })
+      if (r.timedOut) late = lateNote(timeoutMs)
       writeText(path.join(stageDir, 'events.jsonl'), r.stdout)
       writeText(path.join(stageDir, 'stderr.log'), r.stderr)
       const parsed = parseCodexEvents(r.stdout)
@@ -301,12 +315,14 @@ export function makeAgents({ cfg, trace }) {
     timeoutMs ??= minutes(cfg.timeoutMinutes?.builder ?? 40)
     let spent = 0
     let spentTokens = 0
+    let late = ''
     for (let attempt = 1; attempt <= 2; attempt++) {
       const started = Date.now()
       // Past its plan's window a login with extra usage turned on bills the card instead of stopping.
       // Unless the config allows that, the first sign of it ends the call.
       const watch = cfg.extraUsage === 'allow' ? undefined : text => USING_EXTRA.test(text)
-      const r = await runProcess(resolveCli('claude'), args, { cwd, input: prompt, env, unset: BILLING_KEYS, timeoutMs, watch })
+      const r = await runProcess(resolveCli('claude'), args, { cwd, input: prompt + late, env, unset: BILLING_KEYS, timeoutMs, watch })
+      if (r.timedOut) late = lateNote(timeoutMs)
       writeText(path.join(stageDir, 'result.json'), r.stdout)
       writeText(path.join(stageDir, 'stderr.log'), r.stderr)
       let result = null
@@ -358,12 +374,13 @@ export function makeAgents({ cfg, trace }) {
     const answerRule = schema
       ? `\n\nAnswer with only one JSON object, no prose and no code fences, matching this JSON schema:\n${JSON.stringify(schema)}`
       : ''
+    timeoutMs ??= minutes(40)
     let request = `${prompt}${answerRule}`
     for (let attempt = 1; attempt <= 2; attempt++) {
       writeText(path.join(stageDir, 'request.txt'), request)
       writeText(promptFile, request)
       const started = Date.now()
-      const r = await runProcess(program, args, { cwd, env: OFFLINE_ENV, unset, timeoutMs: timeoutMs ?? minutes(40) })
+      const r = await runProcess(program, args, { cwd, env: OFFLINE_ENV, unset, timeoutMs })
       writeText(path.join(stageDir, 'stdout.log'), r.stdout)
       writeText(path.join(stageDir, 'stderr.log'), r.stderr)
       const denials = (r.stderr.match(/rejected a tool call[^\r\n]*/gi) ?? []).map(d => `${who}: ${d}`)
@@ -376,7 +393,7 @@ export function makeAgents({ cfg, trace }) {
         return { answer, costUsd: 0, tokens: 0, turns: 0, denials, commands: [] }
       }
       const why = tail(`${r.stderr}\n${r.stdout}`.trim(), 300)
-      if (USAGE_LIMIT.test(why) || /out of credits|insufficient credits|quota (exceeded|reached)/i.test(why)) {
+      if (USAGE_LIMIT.test(why) || OUT_OF_QUOTA.test(why)) {
         throw new AgentError(`${account} hit its usage limit at ${node}: ${why}`, stageDir, { limited: true })
       }
       // Output from a run that exited cleanly is the model's reply, so then only stderr can be the login.
@@ -387,7 +404,8 @@ export function makeAgents({ cfg, trace }) {
         const detail = denials.length && answer == null ? denials.slice(0, 3).join('; ') : problems.length ? problems.slice(0, 3).join('; ') : why
         throw new AgentError(`${account} failed at ${node} (exit ${r.code}${r.timedOut ? ', timed out' : ''}): ${detail}`, stageDir, { denials, kind: failKind({ timedOut: r.timedOut, denials: answer == null ? denials : [], answered: answer != null }) })
       }
-      request = `${prompt}${answerRule}\n\nYour previous answer could not be used: ${problems.length ? problems.slice(0, 8).join('; ') : 'it held no JSON object'}. Do the task, then answer with only the JSON object.`
+      request = r.timedOut ? `${prompt}${lateNote(timeoutMs)}${answerRule}`
+        : `${prompt}${answerRule}\n\nYour previous answer could not be used: ${problems.length ? problems.slice(0, 8).join('; ') : 'it held no JSON object'}. Do the task, then answer with only the JSON object.`
     }
   }
 

@@ -1,0 +1,123 @@
+{
+  "task": "calc",
+  "owns": [
+    "calc.py"
+  ],
+  "probe": [
+    "python",
+    "-B",
+    "probe.py"
+  ],
+  "visible": {
+    "file": "test_calc.py",
+    "command": "python -m unittest test_calc"
+  },
+  "bugs": [
+    {
+      "id": "joined",
+      "file": "calc.py",
+      "about": "two numbers in a row are joined into one",
+      "edits": [
+        {
+          "find": "    tokens = []\n    i = 0\n",
+          "replace": "    expr = expr.replace(' ', '')\n    tokens = []\n    i = 0\n"
+        }
+      ],
+      "match": [
+        "two numbers",
+        "numbers in a row",
+        "1 2\\b",
+        "adjacent (number|integer|literal)",
+        "(strip|remov|delet|replac)\\w* (all |every )?(the )?spaces",
+        "replace\\(' ', ''\\)",
+        "(merg|join|concatenat)\\w*[^.]{0,60}(digit|number|literal|token)"
+      ]
+    },
+    {
+      "id": "crash",
+      "file": "calc.py",
+      "about": "the CLI prints a traceback for a division by zero instead of an error line",
+      "edits": [
+        {
+          "find": "    except (ValueError, ZeroDivisionError) as err:\n",
+          "replace": "    except ValueError as err:\n"
+        }
+      ],
+      "match": [
+        "traceback",
+        "uncaught",
+        "unhandled",
+        "(not|never|doesn't|does not|only) (caught|catch\\w*)[^.]{0,80}(ZeroDivisionError|ValueError)",
+        "ZeroDivisionError[^.]{0,80}(escap|propagat|leak)\\w*",
+        "(CLI|command line|main)[^.]{0,80}ZeroDivisionError"
+      ]
+    },
+    {
+      "id": "remainder",
+      "file": "calc.py",
+      "about": "the remainder takes its sign from both operands",
+      "edits": [
+        {
+          "find": "    if a < 0:\n        remainder = -remainder\n",
+          "replace": "    if (a < 0) != (b < 0):\n        remainder = -remainder\n"
+        }
+      ],
+      "match": [
+        "%\\s*\\(?-\\s*\\d",
+        "remainder",
+        "modul(o|us)"
+      ]
+    },
+    {
+      "id": "exponent",
+      "file": "calc.py",
+      "about": "1 and -1 accept a negative exponent",
+      "edits": [
+        {
+          "find": "    if exponent < 0:\n        raise ValueError('negative exponent')\n    return base ** exponent\n",
+          "replace": "    if exponent < 0 and base not in (1, -1):\n        raise ValueError('negative exponent')\n    return int(base ** exponent)\n"
+        }
+      ],
+      "match": [
+        "negative (exponent|power)",
+        "1\\)?\\s*\\^\\s*-"
+      ]
+    },
+    {
+      "id": "arguments",
+      "file": "calc.py",
+      "about": "extra command line arguments are ignored",
+      "edits": [
+        {
+          "find": "if len(argv) != 2:",
+          "replace": "if len(argv) < 2:"
+        }
+      ],
+      "match": [
+        "more than one",
+        "extra (command[- ]line )?arg",
+        "(two|multiple|additional|too many|several) (command[- ]line )?arg",
+        "len\\((sys\\.)?argv\\)",
+        "argument count"
+      ]
+    },
+    {
+      "id": "early",
+      "file": "calc.py",
+      "about": "a division by zero is reported for input that is malformed further on",
+      "edits": [
+        {
+          "find": "    # Parse to the end before computing, so malformed input that also divides by zero is a ValueError.\n    postfix = []\n    parse(tokenize(expr), postfix.append)\n    for item in postfix:\n        apply(values, item)\n",
+          "replace": "    parse(tokenize(expr), lambda item: apply(values, item))\n"
+        }
+      ],
+      "match": [
+        "1\\s*/\\s*0\\s*[+)(*]",
+        "1/0 [+*\\d]",
+        "(malformed|syntax|trailing|unbalanced|incomplete)[^.]{0,200}(ZeroDivision|by zero|zero divi)",
+        "(ZeroDivision|by zero|zero divi)[^.]{0,200}(malformed|syntax|trailing|unbalanced|incomplete)",
+        "(while|during|before)[^.]{0,40}pars"
+      ]
+    }
+  ]
+}

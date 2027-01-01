@@ -1,0 +1,108 @@
+{
+  "task": "ledger",
+  "owns": [
+    "ledger.js"
+  ],
+  "probe": [
+    "node",
+    "probe.js"
+  ],
+  "visible": {
+    "file": "ledger.test.js",
+    "command": "node --test ledger.test.js"
+  },
+  "bugs": [
+    {
+      "id": "order",
+      "file": "ledger.js",
+      "about": "a transfer checks funds before the target account",
+      "edits": [
+        {
+          "find": "      need(accounts, to)\n",
+          "replace": ""
+        },
+        {
+          "find": "      accounts.set(from, accounts.get(from) - cents)\n",
+          "replace": "      need(accounts, to)\n      accounts.set(from, accounts.get(from) - cents)\n"
+        }
+      ],
+      "match": [
+        "funds?\\b[^.]{0,80}before",
+        "before[^.]{0,80}\\bfunds",
+        "(missing|nonexistent|non-existent|unknown|absent)[^.]{0,40}(destination|target|recipient|to\\b)",
+        "(destination|target|recipient)[^.]{0,80}(exist|missing|check)",
+        "exits? (with )?5[^.]{0,60}(instead of|not|rather than|expected)[^.]{0,20}3"
+      ]
+    },
+    {
+      "id": "point",
+      "file": "ledger.js",
+      "about": "an amount ending in a dot is accepted",
+      "edits": [
+        {
+          "find": "const AMOUNT = /^[0-9]+(\\.[0-9]{1,2})?$/",
+          "replace": "const AMOUNT = /^[0-9]+(\\.[0-9]{0,2})?$/"
+        }
+      ],
+      "match": [
+        "\\b5\\.(?!\\d)",
+        "trailing (dot|decimal|period|point)",
+        "\\{0,2\\}",
+        "(dot|point|period)[^.]{0,40}(no|without|zero)[^.]{0,20}digit",
+        "\\b\\d+\\.[`'\"]"
+      ]
+    },
+    {
+      "id": "letters",
+      "file": "ledger.js",
+      "about": "account names may contain capital letters",
+      "edits": [
+        {
+          "find": "const NAME = /^[a-z0-9_]{1,32}$/",
+          "replace": "const NAME = /^[a-z0-9_]{1,32}$/i"
+        }
+      ],
+      "match": [
+        "upper[- ]?case",
+        "capital",
+        "case[- ]insensitive",
+        "/i\\b",
+        "\\bi flag"
+      ]
+    },
+    {
+      "id": "whole",
+      "file": "ledger.js",
+      "about": "a transfer of the whole balance is refused",
+      "edits": [
+        {
+          "find": "if (cents > accounts.get(from)) throw",
+          "replace": "if (cents >= accounts.get(from)) throw"
+        }
+      ],
+      "match": [
+        "(whole|entire|full|exact|equal)[^.]{0,60}balance",
+        "balance[^.]{0,60}(exactly|equal)",
+        ">="
+      ]
+    },
+    {
+      "id": "same",
+      "file": "ledger.js",
+      "about": "a transfer to the same account is checked after the accounts exist",
+      "edits": [
+        {
+          "find": "      if (from === to) throw usage('cannot transfer to the same account')\n      const accounts = load()\n      need(accounts, from)\n",
+          "replace": "      const accounts = load()\n      need(accounts, from)\n      if (from === to) throw usage('cannot transfer to the same account')\n"
+        }
+      ],
+      "match": [
+        "same[- ]account",
+        "same account",
+        "to itself",
+        "(zed|ghost|nobody|missing|nope|x|z|c) \\1\\b",
+        "from === to"
+      ]
+    }
+  ]
+}

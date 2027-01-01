@@ -1,0 +1,127 @@
+{
+  "task": "jobqueue",
+  "owns": [
+    "src/queue.js",
+    "README.md"
+  ],
+  "probe": [
+    "node",
+    "probe.js"
+  ],
+  "visible": {
+    "file": "test/queue.test.js",
+    "command": "node --test test/queue.test.js"
+  },
+  "bugs": [
+    {
+      "id": "backoff",
+      "file": "src/queue.js",
+      "about": "the third and later retries wait too little",
+      "edits": [
+        {
+          "find": "clock.now() + job.backoffMs * 2 ** (job.retried - 1)",
+          "replace": "clock.now() + job.backoffMs * job.retried"
+        }
+      ],
+      "match": [
+        "exponential",
+        "2\\s*(\\^|\\*\\*)\\s*\\(?n",
+        "linear",
+        "backoffMs \\* (job\\.)?retried",
+        "third (retry|wait|backoff)",
+        "retry (3|three)"
+      ]
+    },
+    {
+      "id": "retrylimit",
+      "file": "src/queue.js",
+      "about": "retries do not count toward the rate limit",
+      "edits": [
+        {
+          "find": "    if (perSecond !== undefined) {\n      starts.push",
+          "replace": "    if (perSecond !== undefined && job.retried === 0) {\n      starts.push"
+        }
+      ],
+      "match": [
+        "retr(y|ies)[^.]{0,120}(rate|limit|perSecond|window|count)",
+        "(rate|limit|perSecond)[^.]{0,120}retr(y|ies)"
+      ]
+    },
+    {
+      "id": "keywait",
+      "file": "src/queue.js",
+      "about": "a key is released while its job waits to retry",
+      "edits": [
+        {
+          "find": "    job.retried++\n    running--\n",
+          "replace": "    job.retried++\n    running--\n    release(job)\n"
+        },
+        {
+          "find": "    const list = keys.get(job.key)\n    list.splice(list.indexOf(job), 1)\n    if (!list.length) keys.delete(job.key)\n",
+          "replace": "    const list = (keys.get(job.key) ?? []).filter(other => other !== job)\n    if (list.length) keys.set(job.key, list)\n    else keys.delete(job.key)\n"
+        }
+      ],
+      "match": [
+        "key[^.]{0,160}(retry|retries|backoff)",
+        "(retry|retries|backoff)[^.]{0,160}\\bkey",
+        "same[- ]key"
+      ]
+    },
+    {
+      "id": "idlewait",
+      "file": "src/queue.js",
+      "about": "onIdle resolves while a job waits to retry",
+      "edits": [
+        {
+          "find": "const isIdle = () => unsettled === 0",
+          "replace": "const isIdle = () => running + waiting.length + retries.length === 0"
+        }
+      ],
+      "match": [
+        "onIdle",
+        "\\bidle\\b"
+      ]
+    },
+    {
+      "id": "zero",
+      "file": "src/queue.js",
+      "about": "perSecond 0 means no limit instead of an error",
+      "edits": [
+        {
+          "find": "if (perSecond !== undefined && (!Number.isInteger(perSecond) || perSecond < 1)) throw",
+          "replace": "if (perSecond && (!Number.isInteger(perSecond) || perSecond < 1)) throw"
+        }
+      ],
+      "match": [
+        "perSecond[^.]{0,30}\\b0\\b",
+        "\\bzero\\b",
+        "falsy"
+      ]
+    },
+    {
+      "id": "tie",
+      "file": "src/queue.js",
+      "about": "a job that has not started can go ahead of a retry that came due at the same moment as the rate limit",
+      "edits": [
+        {
+          "find": "    takeDue()\n    if (retries.length)",
+          "replace": "    if (retries.length)"
+        },
+        {
+          "find": "  // Moves retries whose wait is over to the ready list. Another timer due at the same moment may fire\n  // first, and the retry still goes ahead of jobs that have not started.\n",
+          "replace": "  // Moves retries whose wait is over to the ready list.\n"
+        }
+      ],
+      "match": [
+        "same (moment|time|instant|tick|ms|millisecond)",
+        "(simultaneous|coincid|tie\\b|ties\\b)",
+        "(fresh|new|unstarted|not[- ]started|waiting) jobs?[^.]{0,120}(ahead|before|first|overtak|slot)",
+        "(retry|retries)[^.]{0,120}(ahead of|priority|behind|overtaken)"
+      ]
+    }
+  ],
+  "tests": {
+    "file": "test/features.test.js",
+    "command": "node --test test/features.test.js"
+  }
+}

@@ -1,9 +1,11 @@
 import { PROVIDERS, NODE_ROLES, rank, rolePool, builderPool, score, loadUsage, refreshCodexWindows, recordLimit, clearLimit, recordWindows, recordExtraUsage, billsExtra, markModelUnavailable, tierOf, NEARLY_OUT } from './accounts.mjs'
 import { modelFor, ladderFor, usedShare } from './models.mjs'
 import { measuredStrengths } from './measure.mjs'
+import { calibratedScores } from './calibration.mjs'
 import { windowRise } from './budget.mjs'
 import { allowRules, denyRules } from './checks.mjs'
 import { isWindows } from './util.mjs'
+import { lateNote, timeNote } from './harness.mjs'
 
 export { NODE_ROLES }
 
@@ -25,7 +27,7 @@ const RUN_WRITERS = new Set(['tests', 'tests-fix', 'tests-revise', 'unit', 'revi
 export const roleOf = node => NODE_ROLES[kindOf(node)] ?? ['architect', 'read']
 const kindOf = node => String(node).split(':')[0]
 
-export function createCrew({ roster, raw, cfg = {}, trace, say = () => {}, now = () => new Date(), startWindows = null }) {
+export function createCrew({ roster, raw, cfg = {}, trace, say = () => {}, now = () => new Date(), startWindows = null, steady = process.env.DEVCREW_EVAL === '1' }) {
   const usage = refreshCodexWindows(roster, loadUsage())
   // Limits hit in this run exclude the account. Limits remembered from earlier runs only send it to the
   // back of the line: the reset time is often a guess, and a resume should still try it if nothing else can.
@@ -35,10 +37,12 @@ export function createCrew({ roster, raw, cfg = {}, trace, say = () => {}, now =
   // Accounts that failed a node kind in this run, for reasons other than a limit, go last for that kind.
   const failedAt = new Map()
   const tally = new Map(roster.accounts.map(a => [a.id, { calls: 0, costUsd: 0, tokens: 0, claudeTokens: 0, limited: null, models: new Set() }]))
-  // Benchmark runs keep models and ranking steady, so evolve compares harnesses, not usage levels.
-  const steady = process.env.DEVCREW_EVAL === '1'
+  // steady: benchmark and calibration runs keep models and ranking fixed, so they compare harnesses or
+  // accounts, not usage levels.
   // How each account has done each role in your recent runs; cfg.measuredStrengths: false turns it off.
   const measured = steady || cfg.measuredStrengths === false ? {} : measuredStrengths()
+  // What dc calibrate measured adjusts the built-in guess for that account and role.
+  const calibrated = steady || cfg.measuredStrengths === false ? {} : calibratedScores(roster.accounts, { usage })
   const modelUsage = () => (steady
     ? Object.fromEntries(Object.entries(usage).map(([id, u]) => [id, { unavailableModels: u.unavailableModels }]))
     : usage)
@@ -99,7 +103,7 @@ export function createCrew({ roster, raw, cfg = {}, trace, say = () => {}, now =
     else if (nearlyOut(a.id)) (steady ? outOfRun(a, nearlyOut(a.id)) : cooling.set(a.id, nearlyOut(a.id)))
     checkBudget(a)
   }
-  const opts = () => ({ usage: steady ? modelUsage() : usage, now: now(), measured })
+  const opts = () => ({ usage: steady ? modelUsage() : usage, now: now(), measured, calibrated })
   // Keep the in-memory view and usage.json in step with what the providers report.
   const noteWindows = (acct, windows, extra) => {
     if (extra && usage[acct.id]?.extraUsage !== extra.enabled) {
@@ -178,12 +182,15 @@ export function createCrew({ roster, raw, cfg = {}, trace, say = () => {}, now =
   }
 
   // Provider-specific arguments for one request.
-  const translate = (acct, role, access, req) => {
+  const translate = (acct, role, access, req, late) => {
     // The devcrew 2 key codex.model still pins every Codex account that sets no model of its own.
     const model = (acct.provider === 'codex' && !acct.model && cfg.codex?.model) || pickModel(acct, role, req)
     const base = { node: req.node, stageDir: req.stageDir, cwd: req.cwd, prompt: req.prompt, schema: req.schema, effort: req.effort, account: acct.id, model: model ?? undefined, timeoutMs: req.timeoutMs ?? (cfg.timeoutMinutes?.[role] ?? 25) * 60000 }
     const resumable = req.resume && req.pin === acct.id && PROVIDERS[acct.provider].resume
     if (req.resume && !resumable) base.prompt = req.freshPrompt ?? req.prompt
+    if (access === 'write') base.prompt += timeNote(base.timeoutMs)
+    // Another account ran out of time on this node, in the same working directory.
+    if (late) base.prompt += lateNote(base.timeoutMs)
     if (acct.provider === 'codex') return { ...base, home: acct.home, sandbox: access === 'write' ? 'workspace-write' : 'read-only' }
     if (acct.provider === 'claude') {
       const allowed = access === 'write' ? allowRules(req.checks ?? []) : []
@@ -201,6 +208,7 @@ export function createCrew({ roster, raw, cfg = {}, trace, say = () => {}, now =
     const [role, access] = req.role ? [req.role, req.access ?? roleOf(req.node)[1]] : roleOf(req.node)
     const tried = []
     let limitErr = null
+    let late = false
     for (;;) {
       const list = candidates(role, req).filter(a => !tried.includes(a.id))
       const acct = list[0]
@@ -215,7 +223,7 @@ export function createCrew({ roster, raw, cfg = {}, trace, say = () => {}, now =
       inflight.set(acct.id, (inflight.get(acct.id) ?? 0) + 1)
       const t = tally.get(acct.id)
       t.calls++
-      const args = translate(acct, role, access, req)
+      const args = translate(acct, role, access, req, late)
       try {
         const r = await raw[acct.provider](args)
         if (cooling.delete(acct.id)) clearLimit(acct.id)
@@ -247,6 +255,7 @@ export function createCrew({ roster, raw, cfg = {}, trace, say = () => {}, now =
         // everywhere stops after one pass. Errors without a kind come from devcrew itself and stop here.
         if (!err.limited) {
           if (!err.kind) throw err
+          late ||= err.kind === 'timeout'
           if (!failedAt.has(kindOf(req.node))) failedAt.set(kindOf(req.node), new Set())
           failedAt.get(kindOf(req.node)).add(acct.id)
           const next = allowFallback(acct, role) ? candidates(role, req).filter(a => !tried.includes(a.id))[0] : null
@@ -286,6 +295,8 @@ export function createCrew({ roster, raw, cfg = {}, trace, say = () => {}, now =
     windowsNow: () => Object.fromEntries(roster.accounts.map(a => [a.id, live(usage[a.id]?.windows)])),
     windowRises: () => Object.fromEntries(roster.accounts.map(a => [a.id, riseOf(a.id)])),
     measured,
+    // What this crew ranks accounts by, for code that ranks them outside it.
+    scoring: opts,
     roster,
   }
 }

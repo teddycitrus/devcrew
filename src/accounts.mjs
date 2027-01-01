@@ -34,8 +34,9 @@ export const NODE_ROLES = {
   walkthrough: ['outsider', 'none'], learn: ['learner', 'none'], improve: ['improver', 'write'],
 }
 
-// What each provider is good at, 0 to 10, and what its CLI supports. Scores are a starting
-// point; an account's `weight` scales them and `roles` restricts them.
+// What each provider is good at, 0 to 10, and what its CLI supports. Scores are guesses to start from:
+// dc calibrate measures them (src/calibration.mjs), an account's `weight` scales them and `roles`
+// restricts them.
 export const PROVIDERS = {
   codex: { label: 'Codex', schema: true, resume: false, scores: { architect: 9, tester: 9, reviewer: 9, builder: 7, outsider: 6, learner: 6, improver: 8 } },
   claude: { label: 'Claude', schema: true, resume: true, scores: { architect: 8, tester: 7, reviewer: 8, builder: 9, outsider: 8, learner: 8, improver: 9 } },
@@ -300,18 +301,27 @@ export function headroom(entry, now = new Date()) {
   return used == null || used <= 0.75 ? 1 : Math.max(0.35, 1 - (used - 0.75) * 2.6)
 }
 
-// How well an account fits a role right now: provider strength times plan, scaled by weight and by
-// how it has done in your runs, lowered by recent limit hits and by how much usage it has left.
+// How well an account fits a role right now: strength (calibrated, or the guess) times plan, scaled by
+// weight and by how it has done in your runs, lowered by recent limit hits and by how much usage it has left.
 // Zero when the account is restricted to other roles.
-export function score(account, role, { usage = {}, now = new Date(), measured = {} } = {}) {
-  if (account.roles && !account.roles.includes(role)) return 0
-  const base = PROVIDERS[account.provider].scores[role] ?? 0
+export function score(account, role, opts = {}) {
+  return scoreParts(account, role, opts).total
+}
+
+// The factors behind a score, for dc accounts why.
+export function scoreParts(account, role, { usage = {}, now = new Date(), measured = {}, calibrated = {} } = {}) {
+  const found = calibrated[account.id]?.[role]
+  const guess = PROVIDERS[account.provider].scores[role] ?? 0
+  const base = found?.score ?? guess
   const tier = tierOf(account)
   // A smaller plan lowers an account for heavy work without erasing what its provider is good at.
   const fit = LIGHT.has(role) ? 1.2 - tier * 0.6 : 0.5 + tier * 0.5
   const recent = (usage[account.id]?.hits ?? []).filter(t => now - new Date(t) < 864e5).length
   const shown = measured[account.id]?.[role]?.mult ?? 1
-  return base * fit * account.weight * shown * headroom(usage[account.id], now) * 0.85 ** Math.min(recent, 3)
+  const room = headroom(usage[account.id], now)
+  const limits = 0.85 ** Math.min(recent, 3)
+  const allowed = !account.roles || account.roles.includes(role)
+  return { base, guess, calibrated: Boolean(found), fit, weight: account.weight, record: shown, room, limits, allowed, total: allowed ? base * fit * account.weight * shown * room * limits : 0 }
 }
 
 // Accounts for a role, best first. An explicit roles list leads; every other account that may take
@@ -347,9 +357,38 @@ export function autoParallel(roster, opts = {}) {
   return Math.max(2, Math.min(8, pool.reduce((n, a) => n + Math.min(a.concurrency, 2), 0)))
 }
 
+// What `devcrew accounts why <role>` prints: the order for a role and the arithmetic behind it.
+export function explainRole(roster, role, { usage = loadUsage(), now = new Date(), measured = {}, calibrated = {} } = {}) {
+  if (!ROLES.includes(role)) throw new Error(`Unknown role ${role}. Roles: ${ROLES.join(', ')}.`)
+  const opts = { usage, now, measured, calibrated }
+  const named = roster.roles?.[role] ?? []
+  const width = Math.max(...roster.accounts.map(a => a.id.length))
+  const list = role === 'builder' ? builderPool(roster, opts) : rank(roster, role, opts)
+  const row = a => {
+    const p = scoreParts(a, role, opts)
+    if (!p.allowed) return `  ${a.id.padEnd(width)}  takes only ${a.roles.join('/')} work`
+    const parts = [
+      `${p.calibrated ? `calibrated ${p.base.toFixed(1)} (guess ${p.guess})` : `guess ${p.guess}`}`,
+      `plan ${p.fit.toFixed(2)}`,
+      ...(p.weight !== 1 ? [`weight ${p.weight}`] : []),
+      `record ${p.record.toFixed(2)}`,
+      `usage left ${p.room.toFixed(2)}`,
+      ...(p.limits < 1 ? [`recent limits ${p.limits.toFixed(2)}`] : []),
+    ]
+    return `  ${a.id.padEnd(width)}  ${p.total.toFixed(2)} = ${parts.join(' x ')}`
+  }
+  const lines = [`${role}: ${ROLE_WORK[role]}`, '', ...list.map(row), ...roster.accounts.filter(a => !list.includes(a)).map(row), '']
+  if (named.length && role === 'builder') lines.push(`Your accounts file names the builders (${named.join(', ')}). Each unit goes to the one with the highest score per unit it is already building.`)
+  else if (named.length) lines.push(`Your accounts file sets the order (${named.join(', ')}), so the scores decide nothing here until every named account is out of usage. To rank by score: dc accounts order ${role} auto`)
+  else if (role === 'builder') lines.push('Every account scoring at least half the best one builds. Each unit goes to the one with the highest score per unit it is already building.')
+  else lines.push('The highest score goes first.')
+  if (['tester', 'reviewer'].includes(role)) lines.push('An account on a different provider than the work it checks goes ahead of one on the same provider.')
+  return lines.join('\n')
+}
+
 // What `devcrew accounts` prints: each account, then who takes each role, best first.
-export function describeRoster(roster, { usage = loadUsage(), now = new Date(), measured = {} } = {}) {
-  const opts = { usage, now, measured }
+export function describeRoster(roster, { usage = loadUsage(), now = new Date(), measured = {}, calibrated = {} } = {}) {
+  const opts = { usage, now, measured, calibrated }
   const lines = [`Accounts (${roster.source === 'default' ? 'default crew; run devcrew accounts detect --write to set your own' : roster.source}):`]
   const width = Math.max(...roster.accounts.map(a => a.id.length), ...(roster.off ?? []).map(id => id.length))
   for (const a of roster.accounts) {
