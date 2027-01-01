@@ -58,6 +58,21 @@ test('reviews: a bug counts when a finding names it, and not when the harness wo
   assert.deepEqual(caught(verdict('fix', [finding('7%-2 prints -1', 'beyond'), finding('1 2 gives 12')])), ['joined'])
 })
 
+test('reviews: one finding names one bug, unless the two are one kind of mistake', () => {
+  // Each example finding fits its own bug's patterns and no other's.
+  for (const c of cases) for (const b of c.bugs) {
+    const fits = c.bugs.filter(x => x.match.some(m => new RegExp(m, 'i').test(EXAMPLES[c.id][b.id]))).map(x => x.id)
+    assert.deepEqual(fits, [b.id], `${c.id}: ${EXAMPLES[c.id][b.id]}`)
+  }
+  const caught = (id, ...said) => C.gradeReview(byId[id], verdict('fix', said.map(s => finding(s)))).items
+  const count = items => Object.values(items).filter(Boolean).length
+  const both = 'retries neither count toward perSecond nor wait their turn: a retry and a queued job start at the same moment'
+  assert.equal(count(caught('jobqueue', both)), 1, 'words that fit two bugs earn one')
+  assert.equal(count(caught('jobqueue', both, EXAMPLES.jobqueue.tie)), 2)
+  const order = 'errors come in the wrong order: the same-account check runs after the lookup, and funds are checked before the destination account exists'
+  assert.deepEqual([caught('ledger', order).order, caught('ledger', order).same], [true, true])
+})
+
 // An agent that does each job as told: how well is set per job.
 function agent({ catches = () => true, rejects = false, tests = 'good', builds = [], fail }) {
   const calls = []
@@ -153,7 +168,26 @@ test('calibrate: an unusable answer counts against the account, a crash is left 
   assert.ok(mine().complete)
   kind.current = 'exit'
   await C.calibrate({ roster: r, roles: ['builder'], cases: only('ledger'), agents: a, fresh: true, ...quiet })
-  assert.deepEqual([mine().jobs, mine().complete], [{}, false], 'measuring afresh forgets the old result, and a crash records none')
+  assert.equal(mine().complete, true, 'a crash while measuring afresh leaves the earlier result in place')
+  // Measuring one case afresh replaces its results, every repeat of them, and leaves the other case alone.
+  const both = [byId.calc, byId.ledger]
+  const passes = { claude: async () => ({ answer: verdict('pass') }) }
+  const fails = { claude: async () => ({ answer: verdict('blocked') }) }
+  const measure = opts => C.calibrate({ roster: r, roles: ['reviewer'], cases: both, ...quiet, ...opts })
+  await measure({ agents: passes, repeats: 2 })
+  await measure({ agents: fails, only: ['calc'], fresh: true })
+  const jobs = R.loadResults().results.max.reviewer.jobs
+  assert.deepEqual(Object.entries(jobs).filter(([n]) => /clean/.test(n)).map(([n, j]) => `${n} ${j.ok}`).sort(), ['calc/clean#1 0', 'ledger/clean#1 1', 'ledger/clean#2 1'])
+})
+
+test('calibrate: a result is kept under the model that did the work', async () => {
+  const seen = []
+  const r = roster({ id: 'max', provider: 'claude', plan: 'max' })
+  await C.calibrate({ roster: r, roles: ['reviewer'], cases: only('calc'), agents: { claude: async req => { seen.push(req.model); return { answer: verdict('pass') } } }, ...quiet })
+  assert.deepEqual([...new Set(seen)], ['opus'], 'the integration review runs on the main model')
+  assert.equal(R.loadResults().results.max.reviewer.model, 'opus')
+  const codex = A.normalize({ id: 'codex', provider: 'codex', plan: 'plus' })
+  assert.equal(R.planModel(codex, 'builder', {}, { codex: { model: 'gpt-pinned' } }), 'gpt-pinned')
 })
 
 test('calibrate: part of the cases is not a finished measurement, and editing a case redoes only the jobs it touches', async () => {

@@ -109,12 +109,29 @@ export async function probe(c, dir, bugId) {
   return r.code === 0 && !r.timedOut
 }
 
-// Which planted bugs a review names. A finding the harness would demote to polish does not count.
+// Which planted bugs a review names. A finding the harness would demote to polish does not count, and one
+// finding counts for one bug: reviewers are told to report one per defect, and the words of a finding can fit
+// the patterns of two bugs. So bugs and findings are paired off, as many pairs as can be made. A bug `with`
+// another is the same kind of mistake, and one finding may name both.
 export function gradeReview(c, review) {
   const scoped = scopeFindings(review).review
   const texts = scoped.verdict === 'fix' ? scoped.findings.map(f => [f.reason, f.evidence, f.scope, f.cites].join('\n')) : []
-  const items = Object.fromEntries(c.bugs.map(b => [b.id, texts.some(t => b.match.some(m => new RegExp(m, 'i').test(t)))]))
-  return { items, verdict: scoped.verdict, findings: texts.length }
+  const fits = c.bugs.map(b => texts.map((t, i) => (b.match.some(m => new RegExp(m, 'i').test(t)) ? i : -1)).filter(i => i >= 0))
+  const takenBy = new Map()
+  const pair = (bug, seen) => fits[bug].some(i => {
+    if (seen.has(i)) return false
+    seen.add(i)
+    if (takenBy.has(i) && !pair(takenBy.get(i), seen)) return false
+    takenBy.set(i, bug)
+    return true
+  })
+  c.bugs.forEach((_, bug) => pair(bug, new Set()))
+  const named = new Set(takenBy.values())
+  c.bugs.forEach((b, i) => {
+    const other = c.bugs.findIndex(x => x.id === b.with || x.with === b.id)
+    if (other >= 0 && named.has(other) && fits[i].some(f => fits[other].includes(f))) named.add(i)
+  })
+  return { items: Object.fromEntries(c.bugs.map((b, i) => [b.id, named.has(i)])), verdict: scoped.verdict, findings: texts.length }
 }
 
 const tally = items => ({ ok: Object.values(items).filter(Boolean).length, n: Object.keys(items).length, items })
@@ -208,22 +225,24 @@ async function measure({ account, roles, cases, only, repeats, fresh, agents, cf
   const queue = []
   const kept = {}
   for (const role of roles) {
-    const model = planModel(alone, role, usage)
+    const model = planModel(alone, role, usage, cfg)
     const set = casesHash(cases, role)
     const had = loadResults().results?.[account.id]?.[role]
-    const jobs = Object.fromEntries(Object.entries(!fresh && had?.model === model ? had.jobs : {}).filter(([name, r]) => current(name, r)))
+    const jobs = Object.fromEntries(Object.entries(had?.model === model ? had.jobs : {}).filter(([name, r]) => current(name, r)))
     // Complete once every job of the whole set has a result, whichever part of it this call runs.
     const save = () => saveResults({
       account: account.id, role, model, cases: set, jobs,
       complete: cases.every(c => ROLE_JOBS[role].every(job => Object.keys(jobs).some(n => n.startsWith(`${c.id}/${job}#`)))),
     })
     kept[role] = { jobs, save }
-    if (had && (fresh || had.cases !== set || had.model !== model)) save()
+    if (had && (had.cases !== set || had.model !== model)) save()
     for (let i = 1; i <= repeats; i++) for (const c of cases.filter(x => !only?.length || only.includes(x.id))) for (const job of ROLE_JOBS[role]) {
       const name = `${c.id}/${job}#${i}`
-      if (!jobs[name]) queue.push({ role, c, job, name })
+      if (fresh || !jobs[name]) queue.push({ role, c, job, name })
     }
   }
+  // With fresh, a job's earlier results give way to its first new one, so a stop midway loses nothing.
+  const redone = new Set()
   let stopped = null
   const lane = async () => {
     while (queue.length && !stopped) {
@@ -243,6 +262,11 @@ async function measure({ account, roles, cases, only, repeats, fresh, agents, cf
         if (!['invalid', 'denied'].includes(err.kind)) { say(`  ${account.id} ${role} ${name}: not graded (${err.message.slice(0, 200)})`); continue }
         result = { ...blank(c, job), error: err.message.slice(0, 300) }
       } finally { discard(repo) }
+      const prefix = `${c.id}/${job}#`
+      if (fresh && !redone.has(`${role} ${prefix}`)) {
+        redone.add(`${role} ${prefix}`)
+        for (const old of Object.keys(kept[role].jobs)) if (old.startsWith(prefix)) delete kept[role].jobs[old]
+      }
       kept[role].jobs[name] = { ...result, case: jobHash(c, job), ms: Date.now() - started }
       kept[role].save()
       const missed = Object.entries(result.items).filter(([, ok]) => !ok).map(([id]) => id)
@@ -254,13 +278,13 @@ async function measure({ account, roles, cases, only, repeats, fresh, agents, cf
   return { account: account.id, stopped, spent: crew.tallies()[0] }
 }
 
-export async function calibrate({ roster, roles = CALIBRATED_ROLES, only, repeats = 1, fresh = false, agents, cases = loadCases(), say = print } = {}) {
+export async function calibrate({ roster, roles = CALIBRATED_ROLES, only, repeats = 1, fresh = false, agents, cases = loadCases(), cfg: config, say = print } = {}) {
   const bad = roles.filter(r => !CALIBRATED_ROLES.includes(r))
   if (bad.length) throw new Error(`Calibration cannot grade ${bad.join(', ')}. Roles it can: ${CALIBRATED_ROLES.join(', ')}.`)
   const unknown = (only ?? []).filter(id => !cases.some(c => c.id === id))
   if (unknown.length) throw new Error(`No calibration case named ${unknown.join(', ')}. Cases: ${cases.map(c => c.id).join(', ')}.`)
   const root = ensureDir(path.join(dataRoot(), 'calibration', newRunId()))
-  const cfg = loadConfig(root)
+  const cfg = config ?? loadConfig(root)
   // An account limited to other roles never takes these, so there is nothing to learn from measuring it.
   const plan = roster.accounts
     .map(account => ({ account, roles: roles.filter(r => !account.roles || account.roles.includes(r)) }))
@@ -268,12 +292,12 @@ export async function calibrate({ roster, roles = CALIBRATED_ROLES, only, repeat
   if (!plan.length) throw new Error(`No enabled account takes ${roles.join(' or ')} work.`)
   say(`Measuring ${plan.map(x => x.account.id).join(', ')} on ${(only?.length ? only : cases.map(c => c.id)).join(', ')}. Logs: ${root}`)
   const done = await Promise.all(plan.map(x => measure({ ...x, cases, only, repeats, fresh, agents, cfg, root, say })))
-  return { done, summary: calibrationSummary(roster) }
+  return { done, summary: calibrationSummary(roster, { cfg }) }
 }
 
 // The measured rates and what they do to each score.
-export function calibrationSummary(roster, { results = loadResults().results ?? {}, usage = loadUsage() } = {}) {
-  const scores = calibratedScores(roster.accounts, { results, usage })
+export function calibrationSummary(roster, { results = loadResults().results ?? {}, usage = loadUsage(), cfg = {} } = {}) {
+  const scores = calibratedScores(roster.accounts, { results, usage, cfg })
   const lines = []
   for (const role of CALIBRATED_ROLES) {
     const rows = roster.accounts.filter(a => scores[a.id]?.[role]).sort((a, b) => scores[b.id][role].score - scores[a.id][role].score)

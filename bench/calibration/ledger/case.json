@@ -96,6 +96,7 @@
           "replace": "      const accounts = load()\n      need(accounts, from)\n      if (from === to) throw usage('cannot transfer to the same account')\n"
         }
       ],
+      "with": "order",
       "match": [
         "same[- ]account",
         "same account",

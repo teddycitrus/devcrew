@@ -7,9 +7,8 @@ import { readJson, readText } from './util.mjs'
 // on the judgment-heavy roles (spec, cut, review, improve) and its main model on the bulk work
 // (building, tests), a mid plan runs its main model on heavy roles, and light roles (outsider,
 // learner) get the cheaper everyday model, so premium usage goes where it matters. An account close
-// to its usage limit steps down one rung; a model the login turned down is skipped. The crew moves a
-// Claude account's integration review, split and replan from the top model to the main one
-// (src/crew.mjs pickModel).
+// to its usage limit steps down one rung; a model the login turned down is skipped. modelForNode moves a
+// Claude account's integration review, split and replan from the top model to the main one.
 
 const JUDGMENT = new Set(['architect', 'reviewer', 'improver'])
 const LIGHT = new Set(['outsider', 'learner'])
@@ -76,6 +75,21 @@ export function modelFor(account, role, { tierOf, usage = {}, now = new Date(), 
   if (used != null && used >= STEP_DOWN_AT && rungs.length > 1) rungs = rungs.slice(1)
   // Nothing left the login accepts: let the CLI pick its default.
   return rungs[0]
+}
+
+// The integration review runs only after every deterministic check is green and judges by running commands,
+// so on a Claude account it takes the main model where the plan would give it the top one. Split and replan
+// take it too: they cut an already written spec into units whose ownership the gate checks, so the top
+// model's rate buys little there. The spec keeps the top model. A model pinned on the account or for the
+// role still wins, and the devcrew 2 key codex.model pins every Codex account that sets none of its own.
+const MAIN_KINDS = new Set(['review', 'split', 'replan'])
+export function modelForNode(account, role, node, { cfg = {}, ...opts } = {}) {
+  if (account.provider === 'codex' && !account.model && cfg.codex?.model) return cfg.codex.model
+  const m = modelFor(account, role, opts)
+  if (account.provider !== 'claude' || !MAIN_KINDS.has(String(node).split(':')[0]) || account.model || account.models?.[role] || account.models?.heavy) return m
+  const ladder = ladderFor(account, opts)
+  const refused = new Set(opts.usage?.[account.id]?.unavailableModels ?? [])
+  return ladder && m === ladder.top && !refused.has(ladder.main) ? ladder.main : m
 }
 
 // A model the provider turned down for this login (not found, not on this plan).

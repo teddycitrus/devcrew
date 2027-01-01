@@ -43,8 +43,10 @@
         }
       ],
       "match": [
-        "retr(y|ies)[^.]{0,120}(rate|limit|perSecond|window|count)",
-        "(rate|limit|perSecond)[^.]{0,120}retr(y|ies)"
+        "retr(y|ies)[^.]{0,120}\\b(not|never|neither|without|skip\\w*|bypass\\w*|exempt\\w*|ignor\\w*)\\b[^.]{0,100}(count|record|rate|limit|perSecond|history)",
+        "(limiter?|perSecond|history|window)[^.]{0,120}(ignor|omit|exclud|skip|miss)\\w*[^.]{0,60}retr(y|ies)",
+        "more than perSecond",
+        "only (first|initial)[^.]{0,40}attempts?[^.]{0,60}(count|record)"
       ]
     },
     {
@@ -113,10 +115,10 @@
         }
       ],
       "match": [
-        "same (moment|time|instant|tick|ms|millisecond)",
-        "(simultaneous|coincid|tie\\b|ties\\b)",
-        "(fresh|new|unstarted|not[- ]started|waiting) jobs?[^.]{0,120}(ahead|before|first|overtak|slot)",
-        "(retry|retries)[^.]{0,120}(ahead of|priority|behind|overtaken)"
+        "retr(y|ies)[^.]{0,160}(same (moment|time|instant|tick|ms|millisecond)|simultaneous|coincid\\w*|\\btie[sd]?\\b)",
+        "(same (moment|time|instant|tick|ms|millisecond)|simultaneous|coincid\\w*|\\btie[sd]?\\b)[^.]{0,160}retr(y|ies)",
+        "(fresh|new|unstarted|not[- ]started|never[- ]started|waiting|queued) jobs?[^.]{0,160}(ahead of|before|first|overtak\\w*)[^.]{0,80}retr(y|ies)",
+        "retr(y|ies)[^.]{0,160}(behind|overtaken|after|loses)[^.]{0,80}(fresh|new|unstarted|not[- ]started|never[- ]started|waiting|queued)"
       ]
     }
   ],

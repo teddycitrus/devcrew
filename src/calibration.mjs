@@ -1,6 +1,6 @@
 import path from 'node:path'
 import { PROVIDERS, tierOf } from './accounts.mjs'
-import { modelFor } from './models.mjs'
+import { modelForNode } from './models.mjs'
 import { dataRoot, readJson, writeJson } from './util.mjs'
 
 // What devcrew calibrate measured, and how it changes the scores that rank accounts.
@@ -25,9 +25,12 @@ export function saveResults({ account, role, model, cases, jobs, complete = fals
   writeJson(calibrationFile(), all)
 }
 
-// The model an account's plan puts on a role, whatever its usage is today. Results belong to it: when the
-// pick changes (a new model, another plan), the account goes back to its guess until it is measured again.
-export const planModel = (account, role, usage = {}) => modelFor(account, role, { tierOf, usage: { [account.id]: { unavailableModels: usage[account.id]?.unavailableModels } } }) ?? 'default'
+// The node whose work each role is measured on.
+const MEASURED_NODE = { reviewer: 'review', tester: 'tests', builder: 'unit' }
+// The model an account's plan puts on that node, whatever its usage is today. Results belong to it: when the
+// pick changes (a new Codex model, another plan), the account goes back to its guess until it is measured
+// again.
+export const planModel = (account, role, usage = {}, cfg = {}) => modelForNode(account, role, MEASURED_NODE[role], { tierOf, cfg, usage: { [account.id]: { unavailableModels: usage[account.id]?.unavailableModels } } }) ?? 'default'
 
 // One account's rate in a role. A reviewer's is the mean of two shares, planted bugs caught and correct
 // builds passed, so neither passing everything nor rejecting everything scores well.
@@ -44,12 +47,12 @@ export function rateOf(jobs, role) {
 
 // Scores from finished measurements: { [account]: { [role]: { score, guess, rate, ok, n } } }. Only
 // accounts that did the same jobs on the same cases are compared, the newest case set first.
-export function calibratedScores(accounts, { results = loadResults().results ?? {}, usage = {} } = {}) {
+export function calibratedScores(accounts, { results = loadResults().results ?? {}, usage = {}, cfg = {} } = {}) {
   const out = {}
   for (const role of CALIBRATED_ROLES) {
     const done = accounts
       .map(a => ({ a, r: results[a.id]?.[role] }))
-      .filter(({ a, r }) => r?.complete && r.model === planModel(a, role, usage))
+      .filter(({ a, r }) => r?.complete && r.model === planModel(a, role, usage, cfg))
     const newest = done.map(({ r }) => r).sort((x, y) => String(y.at).localeCompare(String(x.at)))[0]?.cases
     const group = done.filter(({ r }) => r.cases === newest)
       .map(({ a, r }) => ({ a, guess: PROVIDERS[a.provider].scores[role] ?? 0, ...rateOf(r.jobs, role) }))

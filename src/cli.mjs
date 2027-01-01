@@ -26,8 +26,9 @@ devcrew resume <run> [--force] [budget flags]
                                        also reopens units and steps the old one skipped.
 devcrew trace <run>                    Show the path a run took: nodes, attempts, gates, cost.
 devcrew ship <run> [--force]           Squash the run's merged work onto your branch. Refuses unless
-                                       the review verdict is pass and no integration correction
-                                       failed; --force ships even then.
+                                       the review verdict is pass, every check is green on the
+                                       merged build and no integration correction failed; --force
+                                       ships even then.
 devcrew drop <run>                     Discard the run's branches and worktrees.
 devcrew runs                           List recent runs.
 devcrew accounts [--folder <dir>]      Show the accounts a run would use and who takes each role.
@@ -42,7 +43,8 @@ devcrew accounts why <role>            Show the order for a role and the arithme
 devcrew calibrate [--accounts <id,id>] [--roles <role,role>] [--cases <id,id>] [--repeats <n>] [--fresh]
                                        Measure reviewer, tester and builder on work with known
                                        answers, and rank accounts on the results. Picks up where a
-                                       usage limit stopped it; --fresh measures everything again.
+                                       usage limit stopped it; --fresh does every job again and
+                                       replaces each result as the new one comes in.
 devcrew calibrate show                 Show the last results.
 devcrew new --use <id,id> [brief]      Use only these accounts for this run, kept on resume.
 devcrew usage [--days <n>]             Spend per account over the last days (default 7), real runs
@@ -84,7 +86,7 @@ function parse(argv) {
     else if (a === '--force') out.force = true
     else if (a === '--write') out.write = true
     else if (a === '--promote') out.promote = true
-    else if (a === '--accounts') out.accounts = String(argv[++i]).split(',').map(x => x.trim()).filter(Boolean)
+    else if (a === '--accounts') out.accounts = String(argv[++i]).split(/[\s,]+/).filter(Boolean)
     else if (a === '--roles') out.roles = String(argv[++i]).split(/[\s,]+/).filter(Boolean)
     else if (a === '--cases') out.cases = String(argv[++i]).split(/[\s,]+/).filter(Boolean)
     else if (a === '--fresh') out.fresh = true
@@ -243,16 +245,17 @@ Saved ${merged.accounts.length} account(s) to ${file}.
 function scoringFor(roster, cfg) {
   const usage = refreshCodexWindows(roster, loadUsage())
   const off = cfg.measuredStrengths === false
-  return { usage, measured: off ? {} : measuredStrengths(), calibrated: off ? {} : calibratedScores(roster.accounts, { usage }) }
+  return { usage, measured: off ? {} : measuredStrengths(), calibrated: off ? {} : calibratedScores(roster.accounts, { usage, cfg }) }
 }
 
 async function calibrateCommand([sub], args) {
-  const roster = loadRoster(loadConfig(process.cwd()), { use: args.accounts ?? null })
+  const cfg = loadConfig(process.cwd())
+  const roster = loadRoster(cfg, { use: args.accounts ?? null })
   if (sub && sub !== 'show') throw new Error('Use devcrew calibrate [flags], or devcrew calibrate show.')
-  if (sub === 'show') { say(calibrationSummary(roster) || 'Nothing measured yet. Run devcrew calibrate.'); return }
+  if (sub === 'show') { say(calibrationSummary(roster, { cfg }) || 'Nothing measured yet. Run devcrew calibrate.'); return }
   const repeats = args.repeats ?? 1
   if (!Number.isInteger(repeats) || repeats < 1) throw new Error('--repeats must be a whole number of at least 1.')
-  const { done, summary } = await calibrate({ roster, roles: args.roles, only: args.cases, repeats, fresh: Boolean(args.fresh) })
+  const { done, summary } = await calibrate({ roster, cfg, roles: args.roles, only: args.cases, repeats, fresh: Boolean(args.fresh) })
   say(`\n${summary || 'Nothing was measured.'}`)
   if (done.some(d => d.stopped)) process.exitCode = 1
 }

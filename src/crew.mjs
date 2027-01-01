@@ -1,5 +1,5 @@
 import { PROVIDERS, NODE_ROLES, rank, rolePool, builderPool, score, loadUsage, refreshCodexWindows, recordLimit, clearLimit, recordSignedOut, clearSignedOut, recordWindows, recordExtraUsage, billsExtra, markModelUnavailable, tierOf, NEARLY_OUT } from './accounts.mjs'
-import { modelFor, ladderFor, usedShare } from './models.mjs'
+import { modelForNode, usedShare } from './models.mjs'
 import { measuredStrengths } from './measure.mjs'
 import { calibratedScores } from './calibration.mjs'
 import { windowRise } from './budget.mjs'
@@ -42,7 +42,7 @@ export function createCrew({ roster, raw, cfg = {}, trace, say = () => {}, now =
   // How each account has done each role in your recent runs; cfg.measuredStrengths: false turns it off.
   const measured = steady || cfg.measuredStrengths === false ? {} : measuredStrengths()
   // What dc calibrate measured adjusts the built-in guess for that account and role.
-  const calibrated = steady || cfg.measuredStrengths === false ? {} : calibratedScores(roster.accounts, { usage })
+  const calibrated = steady || cfg.measuredStrengths === false ? {} : calibratedScores(roster.accounts, { usage, cfg })
   const modelUsage = () => (steady
     ? Object.fromEntries(Object.entries(usage).map(([id, u]) => [id, { unavailableModels: u.unavailableModels }]))
     : usage)
@@ -167,24 +167,11 @@ export function createCrew({ roster, raw, cfg = {}, trace, say = () => {}, now =
     return [...list.filter(ok), ...list.filter(a => limited(a) && !failed(a)), ...list.filter(failed)]
   }
 
-  // The integration review runs only after every deterministic check is green and judges by running
-  // commands, so on a Claude account it takes the main model where the plan would give it the top one.
-  // A model pinned on the account or for the reviewer still wins; other providers are unchanged.
-  // Split and replan also take the main model: they cut an already written spec into units whose
-  // ownership the gate checks, so the top model's rate buys little there. The spec keeps the top model.
-  const MAIN_KINDS = new Set(['review', 'split', 'replan'])
-  const pickModel = (acct, role, req) => {
-    const m = modelFor(acct, role, { tierOf, usage: modelUsage(), now: now() })
-    if (acct.provider !== 'claude' || !MAIN_KINDS.has(kindOf(req.node)) || acct.model || acct.models?.[role] || acct.models?.heavy) return m
-    const ladder = ladderFor(acct)
-    const refused = new Set(modelUsage()[acct.id]?.unavailableModels ?? [])
-    return ladder && m === ladder.top && !refused.has(ladder.main) ? ladder.main : m
-  }
+  const pickModel = (acct, role, req) => modelForNode(acct, role, req.node, { tierOf, usage: modelUsage(), now: now(), cfg })
 
   // Provider-specific arguments for one request.
   const translate = (acct, role, access, req, late) => {
-    // The devcrew 2 key codex.model still pins every Codex account that sets no model of its own.
-    const model = (acct.provider === 'codex' && !acct.model && cfg.codex?.model) || pickModel(acct, role, req)
+    const model = pickModel(acct, role, req)
     const base = { node: req.node, stageDir: req.stageDir, cwd: req.cwd, prompt: req.prompt, schema: req.schema, effort: req.effort, account: acct.id, model: model ?? undefined, timeoutMs: req.timeoutMs ?? (cfg.timeoutMinutes?.[role] ?? 25) * 60000 }
     const resumable = req.resume && req.pin === acct.id && PROVIDERS[acct.provider].resume
     if (req.resume && !resumable) base.prompt = req.freshPrompt ?? req.prompt

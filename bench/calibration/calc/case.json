@@ -26,11 +26,12 @@
       "match": [
         "two numbers",
         "numbers in a row",
-        "1 2\\b",
+        "\\b1 2\\b",
         "adjacent (number|integer|literal)",
         "(strip|remov|delet|replac)\\w* (all |every )?(the )?spaces",
         "replace\\(' ', ''\\)",
-        "(merg|join|concatenat)\\w*[^.]{0,60}(digit|number|literal|token)"
+        "(merg|join|concatenat)\\w*[^.]{0,60}(digit|number|literal|token|integer)",
+        "(digit|number|literal|integer)s?[^.]{0,60}(merg|join|concatenat)\\w*"
       ]
     },
     {
@@ -64,8 +65,8 @@
       ],
       "match": [
         "%\\s*\\(?-\\s*\\d",
-        "remainder",
-        "modul(o|us)"
+        "(remainder|modul(o|us)|%)[^.]{0,140}\\b(sign|divisor|left operand|negative right)",
+        "\\b(sign|divisor|negative right)[^.]{0,140}(remainder|modul(o|us))"
       ]
     },
     {
@@ -116,7 +117,7 @@
         "1/0 [+*\\d]",
         "(malformed|syntax|trailing|unbalanced|incomplete)[^.]{0,200}(ZeroDivision|by zero|zero divi)",
         "(ZeroDivision|by zero|zero divi)[^.]{0,200}(malformed|syntax|trailing|unbalanced|incomplete)",
-        "(while|during|before)[^.]{0,40}pars"
+        "(ZeroDivision|by zero|evaluat\\w*|comput\\w*)[^.]{0,60}(while|during|before)[^.]{0,40}pars"
       ]
     }
   ]
