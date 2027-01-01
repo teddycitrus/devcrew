@@ -34,7 +34,7 @@ const CLI_STRICT = "const { double } = require('./double.js')\nconst n = Number(
 // opts: brokenTest, doubleWrongTimes, strayEdit, reviewFindsOnce, crashReview, cost, gaps, limitCli,
 // limitUnitReview, cliBreaksOnCorrection, doubleAlwaysWrong, reviewFindsTestGap, reviewFindsNew, limitFix,
 // ownsTestConfig, missingDep, unitFixture, codexLimitFrom, proLimitFrom, hardFinding, foreignTest, missingEdge,
-// contradictoryTest, wrongDispute, writerKeeps, writerGuts, unitReviewBeyond, claudeReviewRan
+// slowTest, contradictoryTest, writerEditsCode, wrongDispute, writerKeeps, writerGuts, unitReviewBeyond, claudeReviewRan
 function fakeAgents(calls, opts = {}) {
   const count = {}
   const n = key => (count[key] = (count[key] ?? 0) + 1)
@@ -87,11 +87,15 @@ function fakeAgents(calls, opts = {}) {
 ` : DOUBLE_TEST)
         if (opts.ownsTestConfig) write(cwd, 'requirements-test.txt', 'none\n')
         // contradictoryTest: the cli test wants '12\n' and then asserts the same output has no newline.
+        // slowTest: the cli test sleeps that long first, so it takes the same time with and without the work.
+        const sleep = opts.slowTest ? `Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ${opts.slowTest})\n` : ''
         const contradiction = "assert.ok(!execFileSync(process.execPath, ['src/cli.js', '6'], { encoding: 'utf8' }).includes('\\n'), 'output has a newline')\n"
-        write(cwd, 'test/cli.test.js', opts.brokenTest ? "const assert = require('assert'\nassert.ok(\n" : opts.missingDep ? `require('leftpad')\n${CLI_TEST}` : opts.contradictoryTest ? `${CLI_TEST}${contradiction}` : CLI_TEST)
+        write(cwd, 'test/cli.test.js', opts.brokenTest ? "const assert = require('assert'\nassert.ok(\n" : opts.missingDep ? `require('leftpad')\n${CLI_TEST}` : opts.contradictoryTest ? `${CLI_TEST}${contradiction}` : sleep + CLI_TEST)
         return codexOut({ files: ['test/double.test.js', 'test/cli.test.js'], results: [], notes: '' })
       }
       if (node === 'tests-revise') {
+        prompts.revisedOn = fs.existsSync(path.join(cwd, 'src/cli.js')) ? fs.readFileSync(path.join(cwd, 'src/cli.js'), 'utf8') : null
+        if (opts.writerEditsCode) write(cwd, 'src/cli.js', "process.stdout.write('12')\n")
         if (opts.writerKeeps) return codexOut({ files: [], results: [], notes: 'The request asks for 12 on 6, so the check stands.' })
         if (opts.writerGuts) {
           write(cwd, 'test/cli.test.js', "require('assert').ok(true)\n")
@@ -285,13 +289,17 @@ test('a unit held for a check that needed a parallel unit\'s work merges once th
 test('a check that contradicts itself goes from the disputing builder to the test writer, and the held work then merges', { timeout: 300000 }, async () => {
   const project = freshProject()
   const calls = []
-  const agents = fakeAgents(calls, { contradictoryTest: true })
+  const agents = fakeAgents(calls, { contradictoryTest: true, writerEditsCode: true })
   const state = await newRun({ project, brief: 'Build a doubling CLI', agents })
   const trace = fs.readFileSync(path.join(home, 'runs', state.runId, 'trace.jsonl'), 'utf8')
   assert.match(trace, /"node":"graph:cli","status":"held","reason":"[^"]*disputes a check/)
   assert.match(trace, /"node":"tests-dispute","units":\["cli"\],"changed":true/)
   assert.match(agents.prompts['tests-revise'], /unit cli \(build cli\)[\s\S]*dispute: test\/cli\.test\.js wants the output 12 and a newline/)
   assert.match(agents.prompts['tests-revise'], /Never weaken a check the request supports/)
+  assert.match(agents.prompts.revisedOn, /usage: cli <int>/, 'the test writer rules with the disputed code in front of it')
+  assert.match(agents.prompts['tests-revise'], /with the work of cli merged in/)
+  assert.match(gitIn(project)('show', `${state.branch}:src/cli.js`), /usage: cli <int>/, 'its edit to the code is dropped')
+  assert.ok(!fs.existsSync(path.join(home, 'runs', state.runId, 'wt', '_ruling')))
   assert.equal(state.units.cli.status, 'merged')
   assert.match(state.units.cli.reason, /Held for a disputed check, then merged/)
   assert.ok(!calls.some(c => /unit:fix-/.test(c)), 'no fix unit rebuilds the held work')
@@ -314,6 +322,7 @@ test('a dispute the test writer rejects goes back to the builder with the ruling
   assert.match(second, /The request asks for 12 on 6, so the check stands/)
   assert.equal(state.units.cli.status, 'merged')
   assert.equal(state.units.cli.attempts, 2)
+  assert.match(agents.prompts.revisedOn, /twelve/)
   assert.equal(state.checkRevisions, undefined, 'no check changed')
   assert.equal(state.review, 'pass')
 })
@@ -329,6 +338,21 @@ test('a revision that leaves a check passing with none of the work done is undon
   assert.match(state.units.cli.reason, /revision was undone: node test\/cli\.test\.js would have passed with none of the work done/)
   assert.match(gitIn(project)('show', `${state.branch}:test/cli.test.js`), /execFileSync/, 'the original check is back')
   assert.equal(state.checkRevisions, undefined)
+})
+
+test('a check that is slow with and without the work gets one longer run, and the builder is not blamed for the limit', { timeout: 300000 }, async () => {
+  const project = freshProject()
+  // 6 seconds per check, and a cli test that takes 9.
+  write(project, '.devcrew/config.json', JSON.stringify({ timeoutMinutes: { check: 0.1 } }))
+  for (const a of [['init', '-q'], ['add', '-A'], ['commit', '-q', '-m', 'config']]) execFileSync('git', a, { cwd: project })
+  const calls = []
+  const state = await newRun({ project, brief: 'Build a doubling CLI', agents: fakeAgents(calls, { slowTest: 9000 }) })
+  const trace = fs.readFileSync(path.join(home, 'runs', state.runId, 'trace.jsonl'), 'utf8')
+  assert.match(trace, /"node":"check-limit","command":"node test\/cli\.test\.js","ms":\d+,"finished":true/)
+  assert.equal(trace.match(/"node":"check-limit"/g).length, 1, 'the longer limit is kept, not found again each time')
+  assert.equal(state.units.cli.status, 'merged')
+  assert.equal(state.units.cli.attempts, 1)
+  assert.equal(state.review, 'pass')
 })
 
 test('a unit review that returns work over input nobody asked about is a pass with a note', { timeout: 300000 }, async () => {

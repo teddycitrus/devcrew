@@ -6,7 +6,7 @@ import { loadConfig } from './config.mjs'
 import { validatePlan, schedule, foreignReferences } from './graph.mjs'
 import { matches } from './glob.mjs'
 import { gate, envelope } from './gate.mjs'
-import { runChecks, scopeCheck, commitMessage, classifyRed, TEST_FILE } from './checks.mjs'
+import { runCheck, scopeCheck, commitMessage, classifyRed, TEST_FILE } from './checks.mjs'
 import { git, gitTry, isRepoRoot, isClean, commitAll, changedFiles, excludeArtifacts, ARTIFACTS } from './git.mjs'
 import { readConstraints, addConstraints, appendHistory, unitRollbacks, rollbackRateFor } from './memory.mjs'
 import { Trace, makeAgents, runProcess, resolveCli, BILLING_KEYS } from './harness.mjs'
@@ -207,8 +207,8 @@ async function execute({ state, agents: injected, interactive, ask }) {
   const crew = createCrew({ roster, raw, cfg, trace, say, startWindows: state.windowsAtStart ?? null })
   // Where every account's usage windows stood when the run began, so its rise is measured from there.
   if (!state.windowsAtStart) state.windowsAtStart = crew.windowsAtStart()
-  if (cfg.maxParallel === 'auto') cfg.maxParallel = autoParallel(roster)
-  const builders = builderPool(roster)
+  if (cfg.maxParallel === 'auto') cfg.maxParallel = autoParallel(roster, crew.scoring())
+  const builders = builderPool(roster, crew.scoring())
   // The architect cuts the plan knowing how much building capacity there is; tests and reviews come
   // from a different provider than the main builder where the roster allows it.
   const builderNote = `${builders.length} builder account(s) (${builders.map(a => a.label).join(', ')}) can run up to ${cfg.maxParallel} units at once.`
@@ -235,6 +235,25 @@ async function execute({ state, agents: injected, interactive, ask }) {
   const save = () => writeJson(path.join(runDir, 'state.json'), state)
   const stage = name => ensureDir(path.join(runDir, name))
   const checkOpts = { scratchDir: stage('checks'), timeoutMs: cfg.timeoutMinutes.check * 60000 }
+  // A check that ran out of time before any work and again after it says the limit is too low for it, or
+  // that it hangs, and no builder can fix either. It gets one run at three times the limit, and keeps that
+  // limit for the rest of the run if it finishes. Run 20270101-004802-000c used nearly all of its 10 minutes.
+  const runAll = async (cwd, checks, { extend = true } = {}) => {
+    const out = []
+    for (const c of checks) {
+      const limit = state.checkLimits?.[c.command] ?? checkOpts.timeoutMs
+      let r = await runCheck(cwd, c, { ...checkOpts, timeoutMs: limit })
+      if (extend && r.code === 'timeout' && state.slowBefore?.includes(c.command) && !state.checkLimits?.[c.command]) {
+        say(`  ${c.command} ran out of time before any work too, so it gets one run of ${Math.round(limit * 3 / 60000)} minutes.`)
+        r = await runCheck(cwd, c, { ...checkOpts, timeoutMs: limit * 3 })
+        state.checkLimits = { ...(state.checkLimits ?? {}), [c.command]: r.code === 'timeout' ? limit : limit * 3 }
+        trace.log({ node: 'check-limit', command: c.command, ms: r.ms, finished: r.code !== 'timeout' })
+        save()
+      }
+      out.push(r)
+    }
+    return out
+  }
   const budgetNow = () => budgetStatus(trace, cfg.budget, { codexUsdPerMTok: cfg.codexUsdPerMTok })
   const skip = what => {
     const reason = `Skipped ${what}: ${budgetNow().reasons.join('; ')}`
@@ -381,10 +400,12 @@ async function execute({ state, agents: injected, interactive, ask }) {
     for (let fix = 0; !state.testsChecked && !Object.keys(state.units).length; fix++) {
       const problems = []
       const redNow = new Set()
+      const slow = new Set()
       for (const u of plan.units.filter(x => x.lane !== 'hard')) {
-        for (const c of await runChecks(integ, u.checks, checkOpts)) {
+        for (const c of await runAll(integ, u.checks, { extend: false })) {
           if (c.ok) { say(`  Note: ${u.id}'s check "${c.command}" passes before any work, so it cannot fail it.`); continue }
           redNow.add(c.command)
+          if (c.code === 'timeout') slow.add(c.command)
           const verdict = classifyRed(c, { testFiles: protectedFiles, owned: plan.units.flatMap(x => x.owns) })
           if (verdict.wrong) problems.push({ unit: u.id, command: c.command, why: verdict.why, output: tail(c.output, 600) })
         }
@@ -397,6 +418,7 @@ async function execute({ state, agents: injected, interactive, ask }) {
       trace.log({ node: `precheck-${fix + 1}`, problems: problems.map(p => `${p.command}: ${p.why}`) })
       state.testProblems = problems
       state.redBefore = [...redNow]
+      state.slowBefore = [...slow]
       save()
       if (!problems.length) break
       problems.forEach(p => say(`  ${p.command} fails for the wrong reason: ${p.why}.`))
@@ -442,19 +464,47 @@ async function execute({ state, agents: injected, interactive, ask }) {
         const seen = new Set()
         const checks = plan.units.filter(u => u.lane !== 'hard').flatMap(u => u.checks)
           .filter(c => state.redBefore.includes(c.command) && !seen.has(c.command) && seen.add(c.command))
-        return (await runChecks(dir, checks, checkOpts)).filter(c => c.ok).map(c => c.command)
+        return (await runAll(dir, checks, { extend: false })).filter(c => c.ok).map(c => c.command)
       } finally {
         await gitTry(project, 'worktree', 'remove', '--force', dir)
       }
     }
+    // The work a dispute is about is held, so it is not on the integrated build. The test writer rules on a
+    // scratch copy of that build with the held units merged in, where it can read the code and run the check.
+    // In run 20270101-010455-fb70 it ruled without either and said it could not reproduce the failure.
+    const rulingTree = async units => {
+      const dir = path.join(wtRoot, '_ruling')
+      await gitTry(project, 'worktree', 'remove', '--force', dir)
+      await git(project, 'worktree', 'add', '-q', '--detach', dir, state.branch)
+      const shown = []
+      for (const u of units) {
+        const branch = unitState[u.id]?.branch
+        if (!branch) continue
+        if ((await gitTry(dir, 'merge', '--no-ff', '-q', '-m', `unit ${u.id} for a ruling`, branch)).code === 0) shown.push(u.id)
+        else await gitTry(dir, 'merge', '--abort')
+      }
+      return { dir, shown, base: await git(dir, 'rev-parse', 'HEAD') }
+    }
     // One revision of the checks by the test writer. It is undone when it leaves a check that passes with
     // none of the work done; one that stands is listed in the report and named to the integration reviewer.
-    const reviseChecks = async ({ name, prompt, message, why }) => {
+    // `tree` runs it in another checkout (see rulingTree), whose test changes are then brought over.
+    const reviseChecks = async ({ name, prompt, message, why, tree = null }) => {
       const before = await git(integ, 'rev-parse', 'HEAD')
       const prior = { testWriterFiles: state.testWriterFiles, protectedFiles: state.protectedFiles }
       const answer = await node(name, dir => call({
-        node: 'tests-revise', stageDir: dir, cwd: integ, prompt, schema: S.TESTS, effort: cfg.effort.tests, avoid: mainBuilders(),
+        node: 'tests-revise', stageDir: dir, cwd: tree?.dir ?? integ, prompt, schema: S.TESTS, effort: cfg.effort.tests, avoid: mainBuilders(),
       }).then(r => r.answer), { cache: false })
+      if (tree) {
+        await commitWork(tree.dir, message)
+        for (const f of await changedFiles(tree.dir, tree.base)) {
+          // A unit may own a whole folder with its tests in it, so a known check counts as one wherever it is.
+          const check = protectedFiles.some(p => matches(f, [p])) || state.testWriterFiles.includes(f)
+          if (!check && known.some(u => matches(f, u.owns ?? []))) { say(`  The test writer changed ${f}, which is not a check, so that change is dropped.`); continue }
+          const from = path.join(tree.dir, f)
+          const to = path.join(integ, f)
+          if (fs.existsSync(from)) { ensureDir(path.dirname(to)); fs.copyFileSync(from, to) } else fs.rmSync(to, { force: true })
+        }
+      }
       protectedFiles = await writerCommit(message)
       const notes = String(answer.notes ?? '').trim()
       if ((await git(integ, 'rev-parse', 'HEAD')) === before) return { changed: false, notes }
@@ -564,7 +614,7 @@ async function execute({ state, agents: injected, interactive, ask }) {
           unitState[u.id] = st
           save()
         }
-        const checks = await runChecks(st.wt, u.checks, checkOpts)
+        const checks = await runAll(st.wt, u.checks)
         // Gate on blast radius: only a hard-lane unit may touch a hard-lane unit's files, and it never runs
         // automatically. Fixes, corrections and replans included.
         const fenced = u.lane === 'hard' ? protectedFiles : [...protectedFiles, ...known.filter(k => k.lane === 'hard').flatMap(k => k.owns ?? [])]
@@ -751,7 +801,7 @@ async function execute({ state, agents: injected, interactive, ask }) {
         if (scope.violations.length) continue
         const head = await git(integ, 'rev-parse', 'HEAD')
         if (!(await mergeUnit(u, st)).ok) continue
-        const checks = await runChecks(integ, u.checks, checkOpts)
+        const checks = await runAll(integ, u.checks)
         // Judged as one attempt on this evidence: the earlier attempts' failures were the disputed check.
         const lines = diffLines(await git(st.wt, 'diff', '--numstat', st.base, 'HEAD'))
         const trajectory = summarize([{ green: checks.every(c => c.ok), diffLines: lines, outside: 0 }], { maxDiffLines: cfg.maxDiffLines })
@@ -826,15 +876,20 @@ async function execute({ state, agents: injected, interactive, ask }) {
       save()
       const disputes = openDisputes.map(u => ({ unit: u.id, goal: u.goal, checks: u.checks.map(c => c.command), dispute: state.units[u.id].reason.replace(/^.*?disputes a check: /, '') }))
       let ruling = null
+      let tree = null
       try {
+        tree = await rulingTree(openDisputes)
         ruling = await reviseChecks({
+          tree,
           name: round === 1 ? '05-tests-dispute' : `05-tests-ruling-${round}`, message: 'revised disputed acceptance tests',
-          prompt: P.testsDispute({ disputes, brief, specOut, criteria, plan, protectedFiles }),
+          prompt: P.testsDispute({ disputes, brief, specOut, criteria, plan, protectedFiles, shown: tree.shown }),
           why: `${openDisputes.map(u => u.id).join(', ')} disputed a check: ${disputes.map(d => d.dispute).join(' | ').slice(0, 400)}`,
         })
       } catch (err) {
         if (err.limited) pause(err)
         else say(`  The test writer could not judge the disputes: ${err.message}`)
+      } finally {
+        if (tree) await gitTry(project, 'worktree', 'remove', '--force', tree.dir)
       }
       const changed = Boolean(ruling?.changed)
       trace.log({ node: 'tests-dispute', units: openDisputes.map(u => u.id), changed, kept: Boolean(ruling && !changed && !ruling.undone), ...(ruling?.undone ? { undone: ruling.undone } : {}) })
@@ -871,7 +926,7 @@ async function execute({ state, agents: injected, interactive, ask }) {
       const seen = new Set()
       const allChecks = [...specOut.global_checks, ...merged().flatMap(u => u.checks)].filter(c => !seen.has(c.command) && seen.add(c.command))
       say(`Running ${allChecks.length} check(s) on the merged build.`)
-      const results = await runChecks(integ, allChecks, checkOpts)
+      const results = await runAll(integ, allChecks)
       trace.log({ node: `integration-checks-${round}`, results: results.map(c => ({ command: c.command, ok: c.ok })) })
       state.integrationChecks = results.map(c => ({ command: c.command, ok: c.ok }))
       if (budgetNow().over) {

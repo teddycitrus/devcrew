@@ -254,8 +254,13 @@ ${SHELL}
 Run each check again and return the files you changed, each outcome, and notes.`
 }
 
-export function testsDispute({ disputes, brief, specOut, criteria, plan, protectedFiles }) {
-  return `A builder could not get a check you wrote to pass and says the check itself is wrong. Workers may not change tests, so the dispute comes to you, the node that wrote them. The builder's work has been tried on the fully merged build and the check still fails there.
+export function testsDispute({ disputes, brief, specOut, criteria, plan, protectedFiles, shown = [] }) {
+  const missing = disputes.map(d => d.unit).filter(id => !shown.includes(id))
+  const where = [
+    shown.length ? `The working directory is that build with the work of ${shown.join(', ')} merged in, so you can read the code and see the check fail.` : '',
+    missing.length ? `The work of ${missing.join(', ')} conflicts with it and is not in the working directory.` : '',
+  ].filter(Boolean).join(' ')
+  return `A builder could not get a check you wrote to pass and says the check itself is wrong. Workers may not change tests, so the dispute comes to you, the node that wrote them. The builder's work has been tried on the fully merged build and the check still fails there. ${where}
 
 ${disputes.map(d => `- unit ${d.unit} (${d.goal})\n  checks: ${d.checks.join(' ; ')}\n  dispute: ${d.dispute}`).join('\n')}
 

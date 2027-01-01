@@ -13,8 +13,8 @@ export function gate({ lane, checks = [], scope = { changed: [], violations: [] 
   if (red.length) {
     return {
       decision: 'return',
-      reason: `${red.map(c => c.command).join(', ')} failed`,
-      evidence: red.map(c => `${c.command} exited ${c.code}: ${c.output.trim().split('\n').slice(-6).join(' | ')}`).join('\n'),
+      reason: red.map(c => `${c.command} ${c.code === 'timeout' ? 'did not finish in time' : 'failed'}`).join(', '),
+      evidence: red.map(c => `${c.command} ${c.code === 'timeout' ? `was stopped after ${Math.round((c.ms ?? 0) / 60000)} minutes` : `exited ${c.code}`}: ${c.output.trim().split('\n').slice(-6).join(' | ')}`).join('\n'),
     }
   }
   if (scope.violations.length) {
