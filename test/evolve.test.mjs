@@ -52,8 +52,9 @@ function fakeBench() {
 // The harness behaves by what its overlay says: input validation fixes beta and the held-out task, a
 // "BREAK" in the spec guidance breaks alpha, and medium builder effort halves the cost. fallbackOn(candidate,
 // task) marks runs where an account hit its limit and another took over.
-function fakeRunTask(calls, { limitOnce, fallbackOn = () => false } = {}) {
+function fakeRunTask(calls, { limitOnce, fallbackOn = () => false, flip = () => null } = {}) {
   let limited = !limitOnce
+  const nth = {}
   return async ({ task, harnessRoot, out }) => {
     calls.push(`${path.basename(harnessRoot)}:${task.id}`)
     const steering = JSON.parse(fs.readFileSync(path.join(harnessRoot, 'harness', 'steering.json'), 'utf8'))
@@ -63,7 +64,10 @@ function fakeRunTask(calls, { limitOnce, fallbackOn = () => false } = {}) {
       return { taskId: task.id, success: false, fraction: 0, checks: [], costUsd: 0, tokens: 0, infra: true, limited: true, error: 'usage limit' }
     }
     const validates = /validate input/i.test(steering.unit ?? '')
-    const pass = task.id === 'alpha' ? !/BREAK/.test(steering.spec ?? '') : task.id === 'gamma' ? false : validates
+    const side = validates ? 'changed' : 'start'
+    nth[`${side}:${task.id}`] = (nth[`${side}:${task.id}`] ?? 0) + 1
+    // flip(side, task, n) overrides the nth run of a task, for runs that go the other way by luck.
+    const pass = flip(side, task.id, nth[`${side}:${task.id}`]) ?? (task.id === 'alpha' ? !/BREAK/.test(steering.spec ?? '') : task.id === 'gamma' ? false : validates)
     fs.mkdirSync(path.join(out, 'run'), { recursive: true })
     fs.writeFileSync(path.join(out, 'run', 'report.md'), `# ${task.id}\n${pass ? 'merged' : 'held: bad input not rejected'}\n`)
     const fell = fallbackOn(path.basename(harnessRoot), task.id)
@@ -203,6 +207,31 @@ test('evolve: a flip where a run fell through to another account is confounded, 
   assert.match(index, /\| beta \| fail 0\/1 \| pass\* \|/)
   assert.match(index, /Confounded: beta\./)
   await E.dropCampaign(state.id)
+})
+
+test('evolve: one lucky run does not promote, one unlucky held-out run does not block, and a win too dear to settle waits', { timeout: 120000 }, async () => {
+  const run = async (flip, budgetUsd = 100) => {
+    const calls = []
+    const state = await E.startCampaign({ root: fakeRepo(), tasks: fakeBench(), generations: 1, budgetUsd, realRuns: 0, deps: { propose: scriptedImprover([]), runTask: fakeRunTask(calls, { flip }), say: () => {} } })
+    const report = fs.readFileSync(path.join(home, 'evolve', state.id, 'report.md'), 'utf8')
+    await E.dropCampaign(state.id)
+    return { state, calls, report }
+  }
+  // The change does nothing for beta: both sides pass it two times in three, and the start was unlucky first.
+  const lucky = await run((side, task, n) => (task === 'beta' ? (side === 'start' ? n > 1 : n !== 2) : task === 'omega' ? true : null))
+  assert.equal(lucky.state.best, 'c0001')
+  assert.deepEqual([lucky.state.candidates.c0001.results.beta.n, lucky.state.candidates.c0000.results.beta.n], [3, 3])
+  assert.equal(lucky.state.promotable, false)
+  assert.match(lucky.report, /beta \(search\) c0001 2 of 3, start 2 of 3/)
+  // A real fix for beta whose first held-out run fails, and whose next two pass.
+  const unlucky = await run((side, task, n) => (task === 'omega' ? side === 'start' || n > 1 : null))
+  assert.equal(unlucky.state.candidates.c0001.results.omega.n, 3)
+  assert.equal(unlucky.state.promotable, true)
+  // The same fix failing held out every time still blocks it.
+  assert.equal((await run((side, task) => (task === 'omega' ? side === 'start' : null))).state.promotable, false)
+  const poor = await run(() => null, 9)
+  assert.equal(poor.state.promotable, false)
+  assert.match(poor.report, /beta \(search\) c0001 1 of 1, start 0 of 1, not settled/)
 })
 
 test('evolve: the budget stops new generations but leaves room to finish the held-out check', { timeout: 120000 }, async () => {
@@ -641,4 +670,20 @@ test('a campaign paused on a usage window waits for the reset and resumes, but n
   out = await E.waitAndResume({ ...paused, paused: 'max is signed out at spec' }, deps(fiveHour, () => assert.fail('must not resume')))
   assert.equal(out.status, 'paused')
   assert.equal(clock, t0.getTime())
+})
+
+test('a disagreement is settled by the majority of three runs a side, and a rerouted run never settles', () => {
+  const tasks = [{ id: 'x', split: 'search' }, { id: 'y', split: 'search' }, { id: 'h', split: 'heldout' }]
+  const r = (fraction, n = 1, more = {}) => ({ fraction, success: fraction > 0.5, n, ...more })
+  const a = { results: { x: r(1), y: r(1), h: r(0) } }
+  const b = { results: { x: r(0), y: r(1), h: r(1) } }
+  assert.deepEqual(E.unsettled(a, b, tasks, 'search'), ['x'])
+  assert.deepEqual(E.unsettled(a, b, tasks, 'heldout'), ['h'])
+  const three = { results: { x: r(2 / 3, 3), y: r(1) } }
+  const never = { results: { x: r(0, 3), y: r(1) } }
+  assert.deepEqual(E.unsettled(three, never, tasks, 'search'), [])
+  assert.equal(E.settledScore(three, tasks), 1, 'passed in most of its runs')
+  assert.equal(E.settledScore(never, tasks), 0.5)
+  const rerouted = { results: { x: r(2 / 3, 3, { fallbacks: { count: 1, nodes: ['review'] } }), y: r(1) } }
+  assert.deepEqual(E.unsettled(rerouted, never, tasks, 'search'), ['x'])
 })

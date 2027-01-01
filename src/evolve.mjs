@@ -276,6 +276,28 @@ export function mergeRuns(have, runs, split) {
   }
 }
 
+// One run of a task is one draw, and the pick is the best of several noisy scores, so a task where the pick
+// and the starting harness disagree is run again until each side has CONFIRM_RUNS, and the majority settles
+// it. Campaign evo-20261202-081425-3761 turned down a sound candidate over one unlucky held-out run that two
+// reruns by hand both passed; a lucky run would promote an unsound one the same way.
+export const CONFIRM_RUNS = 3
+// Held-out reruns may pass the campaign budget, like the held-out check itself, but for this many tasks at most.
+export const CONFIRM_HELDOUT = 2
+// The tasks where candidate `a` and `b` disagree on too few runs. One where a run fell through to another
+// account stays on the list whatever its count, since account availability may explain it.
+export function unsettled(a, b, tasks, split) {
+  return tasks.filter(t => t.split === split).map(t => t.id).filter(id => {
+    const x = a.results?.[id], y = b.results?.[id]
+    return x && y && !x.infra && !y.infra && Math.abs((x.fraction ?? 0) - (y.fraction ?? 0)) > 1e-9
+      && ((x.n ?? 1) < CONFIRM_RUNS || (y.n ?? 1) < CONFIRM_RUNS || hadFallback(x) || hadFallback(y))
+  })
+}
+// The mean score with settled tasks counted by their majority: one passed in most of its runs counts in full.
+export function settledScore(c, tasks, split = 'search') {
+  const rs = tasks.filter(t => t.split === split).map(t => c.results?.[t.id]).filter(Boolean)
+  return rs.length ? rs.reduce((s, r) => s + ((r.n ?? 1) >= CONFIRM_RUNS && r.success ? 1 : r.fraction), 0) / rs.length : null
+}
+
 // Stage one screens on a small batch: the tasks the candidate named in target_tasks, then the parent's
 // failures (where a change can show), plus one task it passes (where a change can break something). With
 // `rand`, the passing tasks are shuffled, so the candidates of a parent that passes everything are not all
@@ -574,11 +596,11 @@ export async function runCampaign(state, deps = {}) {
   // The held-out check runs two candidates on every held-out task, so new generations stop early enough to
   // leave that much budget, estimated from the mean cost of the runs so far. The check itself always finishes.
   const heldoutCount = tasks.filter(t => t.split === 'heldout').length
-  const reserve = () => {
+  const meanRun = () => {
     const rs = Object.values(state.candidates).flatMap(c => Object.values(c.results ?? {}))
-    const mean = rs.length ? rs.reduce((x, r) => x + r.costUsd, 0) / rs.length : cfg.taskBudgetUsd
-    return 2 * heldoutCount * mean
+    return rs.length ? rs.reduce((x, r) => x + r.costUsd, 0) / rs.length : cfg.taskBudgetUsd
   }
+  const reserve = () => 2 * heldoutCount * meanRun()
   const noRoomForGeneration = () => over() || state.spent.usd + reserve() >= cfg.budgetUsd
   const runTask = deps.runTask ?? (async (args) => {
     const { drop } = await import('./run.mjs')
@@ -617,14 +639,14 @@ export async function runCampaign(state, deps = {}) {
     return true
   }
   // More runs of one task, merged into its result, until it has `total` (target tasks need two a side).
-  const addRuns = async (c, wt, id, total) => {
+  const addRuns = async (c, wt, id, total, { why = 'a named task', always = false } = {}) => {
     const have = c.results[id]
     if (!have || have.infra || (have.n ?? 1) >= total) return true
     const task = tasks.find(t => t.id === id)
     const runs = []
     for (let k = have.n ?? 1; k < total; k++) {
-      if (over()) return false
-      say(`  ${c.id} on ${id} (run ${k + 1}, a named task)...`)
+      if (!always && over()) return false
+      say(`  ${c.id} on ${id} (run ${k + 1}, ${why})...`)
       const r = await runTask({ task, harnessRoot: wt, out: path.join(dir, 'candidates', c.id, 'tasks', `${id}-run${k + 1}`), budgetUsd: cfg.taskBudgetUsd, accounts: cfg.accounts })
       state.spent.usd += r.costUsd
       state.spent.tokens += r.tokens
@@ -789,6 +811,39 @@ export async function runCampaign(state, deps = {}) {
 
     // Held-out confirmation: the pick and the starting harness on tasks no selection step has seen.
     state.best = pickBest(state, tasks, cfg)
+    // Settles the tasks where the pick and the starting harness disagree, and returns those left open. On
+    // search tasks the reruns must leave the held-out check its budget; what does not fit stays open. Held out,
+    // only a task the pick did worse on can change the answer, so only those run again.
+    const settle = async split => {
+      const pair = [state.candidates[state.best], state.candidates.c0000]
+      const held = split === 'heldout'
+      const ids = state.best === 'c0000' ? [] : unsettled(...pair, tasks, split)
+        .filter(id => !held || pair[0].results[id].fraction < pair[1].results[id].fraction)
+      let now = ids.filter(id => !pair.some(c => hadFallback(c.results[id])))
+      if (held) now = now.slice(0, CONFIRM_HELDOUT)
+      else {
+        let spend = state.spent.usd + reserve()
+        now = now.filter(id => {
+          const cost = pair.reduce((s, c) => s + Math.max(0, CONFIRM_RUNS - (c.results[id].n ?? 1)) * meanRun(), 0)
+          if (spend + cost > cfg.budgetUsd) return false
+          spend += cost
+          return true
+        })
+      }
+      if (now.length) {
+        say(`Running ${now.join(', ')} again: ${state.best} and the starting harness disagree there.`)
+        for (const c of pair) {
+          const wt = path.join(wtRoot, `${held ? 'heldout-' : ''}settle-${c.id}`)
+          await checkout(state.root, wt, c.commit)
+          try { for (const id of now) await addRuns(c, wt, id, CONFIRM_RUNS, { why: 'to settle a disagreement', always: held }) } finally { await gitTry(state.root, 'worktree', 'remove', '--force', wt) }
+          recordOutcome(c)
+        }
+      }
+      state.settled = [...(state.settled ?? []), ...ids.map(id => ({ id, split, best: [pair[0].results[id].wins ?? Number(pair[0].results[id].success), pair[0].results[id].n ?? 1], start: [pair[1].results[id].wins ?? Number(pair[1].results[id].success), pair[1].results[id].n ?? 1] }))]
+      return unsettled(...pair, tasks, split)
+    }
+    state.settled = []
+    const openSearch = await settle('search')
     const heldout = tasks.filter(t => t.split === 'heldout').map(t => t.id)
     if (heldout.length && state.best !== 'c0000') {
       for (const id of [state.best, 'c0000']) {
@@ -801,6 +856,7 @@ export async function runCampaign(state, deps = {}) {
         } finally { await gitTry(state.root, 'worktree', 'remove', '--force', wt) }
         recordOutcome(c)
       }
+      await settle('heldout')
     }
     const hb = summarize(state.candidates[state.best], tasks, cfg, 'heldout')
     const h0 = summarize(state.candidates.c0000, tasks, cfg, 'heldout')
@@ -809,8 +865,9 @@ export async function runCampaign(state, deps = {}) {
     // A score win must hold on the held-out tasks; a cost win must also show there, with the held-out
     // tasks cheaper on the whole (geometric mean below 1) under the same per-task pairing.
     const bestC = state.candidates[state.best]
-    const scoreWin = sb && s0 && sb.score > s0.score + 1e-9
+    // A score win also needs every disagreement behind it settled, so one lucky run never promotes.
     const base = state.candidates.c0000
+    const scoreWin = sb && s0 && !openSearch.length && settledScore(bestC, tasks) > settledScore(base, tasks) + 1e-9
     const byTotal = reliablyCheaper(costRatios(bestC, base, tasks, cfg))
     const byStage = !byTotal && cheaperWhereClaimed(bestC, base, tasks, cfg)
     const byTarget = !byTotal && !byStage && targetedWin(bestC, base, tasks, cfg)
@@ -822,7 +879,7 @@ export async function runCampaign(state, deps = {}) {
     // A cost win shows held out as a lower whole-run cost; one won on named stages as cheaper stages held
     // out with the whole run cheaper over every task (stageWinHolds).
     state.promotable = Boolean(state.best !== 'c0000' && (scoreWin || costWin)
-      && (!heldout.length || (hb?.complete && h0?.complete && hb.score >= h0.score - 1e-9
+      && (!heldout.length || (hb?.complete && h0?.complete && settledScore(bestC, tasks, 'heldout') >= settledScore(base, tasks, 'heldout') - 1e-9
         && (!costWin || (byStage ? stageWinHolds(bestC, base, tasks, cfg)
           // A targeted fix names search tasks, so held out it need only not cost more beyond noise.
           : byTarget ? heldRatios.length > 0 && geoMean(heldRatios) <= 1.1
@@ -862,6 +919,7 @@ export function reportMarkdown(state, tasks, cfg) {
     `Starting harness: search ${f(summarize(state.candidates.c0000, tasks, cfg))}; held-out ${f(state.heldout?.baseline)}.`,
     `Best (${state.best}, ${cfg.mode} mode): search ${f(summarize(best, tasks, cfg))}; held-out ${f(state.heldout?.best)}.`,
     ...(state.heldout?.costRatio != null ? [`Held-out cost over the starting harness, geometric mean per task: ${state.heldout.costRatio.toFixed(2)}${state.heldout.stageRatio != null ? `; in the stages it named, ${state.heldout.stageRatio.toFixed(2)}` : ''}${state.heldout.allRatio != null ? `. Whole-run cost over every task, search and held out: ${state.heldout.allRatio.toFixed(2)}` : ''}.`] : []),
+    ...(state.settled?.length ? [`Tasks where the two disagreed, passes over runs: ${state.settled.map(x => `${x.id} (${x.split}) ${state.best} ${x.best.join(' of ')}, start ${x.start.join(' of ')}${Math.min(x.best[1], x.start[1]) < CONFIRM_RUNS ? ', not settled, so it cannot count as a win' : ''}`).join('; ')}.`] : []),
     lineage.length ? `Lineage: ${lineage.map(id => `${id} (${state.candidates[id].intent?.kind}: ${String(state.candidates[id].intent?.hypothesis ?? '').slice(0, 140)})`).join(' -> ')}` : 'No candidate beat the starting harness.',
     '',
     state.promotable
