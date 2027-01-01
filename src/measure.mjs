@@ -7,12 +7,17 @@ import { readJson, readText, runsRoot } from './util.mjs'
 // Benchmark runs (DEVCREW_EVAL) are left out, since evolve candidates change the prompts on purpose.
 //
 // Outcomes per role:
-//   builder    a unit attempt the gate merged (success) or returned (failure)
+//   builder    a unit attempt the gate merged (success) or returned (failure), except attempts returned on
+//              a check the builder disputed: those wait for the ruling (see below)
 //   architect  a plan the validator accepted or sent back
 //   tester     tests that passed or failed the "fails for the right reason" precheck
 //   every role a call that failed for the account's own reason (crash, refusal, no usable answer,
 //              timeout) and moved to another account counts as a failure; for roles without a
 //              quality signal (reviewer, outsider, learner, improver) an answered call is a success
+//
+// A disputed check is settled before anyone is blamed for it. If the test writer then changed the check,
+// the fault counts against whoever wrote it; if it kept the check, the builder's returns count after all;
+// if the unit merged once other work was in, or nobody ruled, they count against no one.
 //
 // The result is a multiplier per account and role, the account's smoothed success rate over the
 // rate of every account in that role, so it says who does better than the others, clamped to
@@ -29,6 +34,11 @@ export function outcomesFromTrace(text) {
   const out = []
   const last = new Map()
   let lastTester = null
+  // Who wrote the checks the units are judged on; a later revision does not change that.
+  let writer = null
+  // Per unit: the builder outcomes returned on a red check, and those set aside once it disputed the check.
+  const returned = new Map()
+  const disputed = new Map()
   for (const line of String(text ?? '').split(/\r?\n/)) {
     let ev
     try { ev = JSON.parse(line) } catch { continue }
@@ -38,14 +48,31 @@ export function outcomesFromTrace(text) {
         last.set(ev.node, ev.agent)
         const role = roleOfNode(ev.node)
         if (role === 'tester') lastTester = ev.agent
+        if (ev.node === 'tests' || ev.node === 'tests-fix') writer = ev.agent
         if (role && !QUALITY.has(role)) out.push({ account: ev.agent, role, ok: true })
       }
       continue
     }
     const node = String(ev.node ?? '')
     if (node.startsWith('gate:') && (ev.decision === 'merge' || ev.decision === 'return')) {
-      const account = last.get(`unit:${node.slice(5)}`)
-      if (account) out.push({ account, role: 'builder', ok: ev.decision === 'merge' })
+      const unit = node.slice(5)
+      const account = last.get(`unit:${unit}`)
+      if (!account) continue
+      const outcome = { account, role: 'builder', ok: ev.decision === 'merge' }
+      out.push(outcome)
+      if (!outcome.ok && (ev.checks ?? []).some(c => !c.ok)) returned.set(unit, [...(returned.get(unit) ?? []), outcome])
+    } else if (node.startsWith('graph:') && ev.status === 'held' && /disputes a check/.test(ev.reason ?? '')) {
+      const unit = node.slice(6)
+      const aside = returned.get(unit) ?? []
+      for (const o of aside) out.splice(out.indexOf(o), 1)
+      returned.delete(unit)
+      disputed.set(unit, aside)
+    } else if (node === 'tests-dispute' && Array.isArray(ev.units)) {
+      for (const unit of ev.units) {
+        if (ev.changed) { if (writer) out.push({ account: writer, role: 'tester', ok: false }) }
+        else if (ev.kept) out.push(...(disputed.get(unit) ?? []))
+        disputed.delete(unit)
+      }
     } else if (node === 'validate-plan' && Array.isArray(ev.errors)) {
       const account = last.get('split')
       if (account) out.push({ account, role: 'architect', ok: !ev.errors.length })

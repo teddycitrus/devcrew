@@ -231,6 +231,23 @@ test('measure: outcomes come from gate decisions, plan validation, test precheck
   ])
 })
 
+test('measure: a disputed check is settled before anyone is blamed for it', () => {
+  const red = [{ command: 'node --test', ok: false }]
+  const trace = (...after) => [
+    line({ node: 'tests', agent: 'codex', attempt: 1, ok: true }),
+    line({ node: 'unit:a', agent: 'max', attempt: 1, ok: true }),
+    line({ node: 'gate:a', attempt: 1, decision: 'return', checks: red }),
+    line({ node: 'graph:a', status: 'held', reason: 'Max disputes a check: it contradicts itself' }),
+    ...after.map(line),
+  ].join('\n')
+  const ruling = o => [{ node: 'tests-revise', agent: 'max', attempt: 1, ok: true }, { node: 'tests-dispute', units: ['a'], ...o }]
+  assert.deepEqual(S.outcomesFromTrace(trace()), [], 'nobody ruled, so it counts against no one')
+  assert.deepEqual(S.outcomesFromTrace(trace({ node: 'recheck:a', decision: 'merge' })), [])
+  assert.deepEqual(S.outcomesFromTrace(trace(...ruling({ changed: true, kept: false }))), [{ account: 'codex', role: 'tester', ok: false }], 'the writer of the broken check, not the one who fixed it')
+  assert.deepEqual(S.outcomesFromTrace(trace(...ruling({ changed: false, kept: true }))), [{ account: 'max', role: 'builder', ok: false }])
+  assert.deepEqual(S.outcomesFromTrace(trace(...ruling({ changed: false, kept: false, undone: ['node --test'] }))), [])
+})
+
 test('measure: an account that does better than the others in a role ranks higher, within bounds', () => {
   const outcomes = []
   for (let i = 0; i < 30; i++) outcomes.push({ account: 'good', role: 'builder', ok: true }, { account: 'bad', role: 'builder', ok: i % 2 === 0 })
