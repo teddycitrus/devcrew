@@ -13,6 +13,7 @@ class LedgerError extends Error {
 }
 const usage = message => new LedgerError(2, message)
 
+// Balances are BigInt cents, exact at any size. JSON has no such number, so the file holds them as digits.
 function load() {
   let text
   try {
@@ -21,12 +22,12 @@ function load() {
     if (err.code === 'ENOENT') return new Map()
     throw err
   }
-  return new Map(Object.entries(JSON.parse(text)))
+  return new Map(Object.entries(JSON.parse(text)).map(([name, cents]) => [name, BigInt(cents)]))
 }
 
 function save(accounts) {
   const temp = `${FILE}.${process.pid}.tmp`
-  fs.writeFileSync(temp, JSON.stringify(Object.fromEntries(accounts), null, 2))
+  fs.writeFileSync(temp, JSON.stringify(Object.fromEntries([...accounts].map(([name, cents]) => [name, String(cents)])), null, 2))
   fs.renameSync(temp, FILE)
 }
 
@@ -38,13 +39,13 @@ function checkName(name) {
 function parseAmount(text) {
   if (!AMOUNT.test(text)) throw usage(`invalid amount: ${JSON.stringify(text)}`)
   const [whole, fraction = ''] = text.split('.')
-  const cents = Number(whole) * 100 + Number(fraction.padEnd(2, '0'))
-  if (cents === 0) throw usage('the amount must be greater than zero')
+  const cents = BigInt(whole + fraction.padEnd(2, '0'))
+  if (cents === 0n) throw usage('the amount must be greater than zero')
   return cents
 }
 
 function format(cents) {
-  return `${Math.floor(cents / 100)}.${String(cents % 100).padStart(2, '0')}`
+  return `${cents / 100n}.${String(cents % 100n).padStart(2, '0')}`
 }
 
 function need(accounts, name) {
@@ -58,7 +59,7 @@ const COMMANDS = {
       checkName(name)
       const accounts = load()
       if (accounts.has(name)) throw new LedgerError(4, `account ${name} already exists`)
-      accounts.set(name, 0)
+      accounts.set(name, 0n)
       save(accounts)
     },
   },
